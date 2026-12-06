@@ -10,18 +10,9 @@ prompts, handlers, and policies to downstream packages.
 
 ## Features
 
-- Markdown process specs with YAML frontmatter, typed inputs, dependencies, steps,
-  outputs, fan-out, and composite processes
-- Local Python and shell handlers plus Claude Code, Codex, Gemini, and pi CLI adapters
-- Resumable DAG execution with fingerprints, completion validation, overrides, and
-  structured `.state` and `.logs` artifacts
-- RunPool concurrency, retry, resource-pressure, credential-pool, and ledger-backed
-  resource observability controls
-- Optional GCP Batch dispatch and Secret Manager integration
-- A packaged Metabrowser plugin for process specs, plans, traces, logs, and resource
-  reports
-- Self-documenting: bundled manuals via `metaproc help` and a generated portable Agent
-  Skill installed by `metaproc skill`
+The [feature guide](src/metaproc/docs/features.md) maps workflow tasks to built-in
+features, from reading a roster and passing files between steps to recovering a run or
+comparing results. Run `metaproc help features` to read the same table in the CLI.
 
 ## Installation
 
