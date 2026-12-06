@@ -9,6 +9,9 @@ development series.
 
 ### Added
 
+- **Workflow feature guide in README and CLI help.** Added
+  [features.md](src/metaproc/docs/features.md) mapping workflow tasks to built-in
+  features and manuals, also available via `metaproc help features`.
 - **Agent, code and composite steps can repeat in the same workspace.** Set
   `repeat.max_iterations`, `repeat.max_duration_s`, or an absolute `repeat.deadline`. A
   repeated child process can retry a failed review without rerunning its writer.

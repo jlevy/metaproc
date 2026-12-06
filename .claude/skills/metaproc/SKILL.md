@@ -89,6 +89,7 @@ kickoff sequence and defer to the metaproc CLI for execution.
 
 Available via `metaproc help <topic>`, in recommended reading order:
 
+- **features** (~0.6k words): Find the built-in feature and manual for a workflow task.
 - **concepts** (~8.1k words): Start here. Vocabulary, ownership boundaries, step modes, optimization loops.
 - **design** (~23.0k words): How Metaproc is built: spec format, runtime artifacts, adapters, robustness.
 - **framework** (~7.3k words): Background theory: the general model beneath any process framework, and Metaproc's mapping.
