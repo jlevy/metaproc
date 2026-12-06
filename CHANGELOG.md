@@ -9,6 +9,8 @@ development series.
 
 ### Added
 
+- [Feature guide](src/metaproc/docs/features.md) mapping workflow tasks to built-in
+  features and manuals, also available via `metaproc help features`.
 - **Code handlers can report the model calls they make.**
   `StepContext.record_usage(provider=, product=, model=, input_tokens=, output_tokens=, ...)`
   appends a `UsageEvent` under the step and item to the run’s resource ledger, so a

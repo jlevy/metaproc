@@ -49,11 +49,17 @@ class Topic:
         return f"{self.doc}.md"
 
 
-# Ordered deliberately: the three-document reading path first, then the reference
+# Ordered deliberately: the feature guide and core reading path first, then the reference
 # documents, then the operator runbooks, then the component architecture references.
 # `metaproc help` prints them in this order, so the listing doubles as the
 # recommended reading order.
 TOPIC_REGISTRY: tuple[Topic, ...] = (
+    Topic(
+        "features",
+        "features",
+        "Find the built-in feature and manual for a workflow task.",
+        550,
+    ),
     Topic(
         "concepts",
         "metaproc-concepts",
@@ -173,7 +179,7 @@ class HelpTopics:
 
     Retained for its established shape. Topics added by the documentation
     reorganization are served through :func:`topic_markdown`, which reads any
-    registry entry on demand: at seventeen topics a field-per-topic dataclass would
+    registry entry on demand: a field-per-topic dataclass would
     read every document to serve one, and cannot express a hyphenated topic name at
     all.
     """
