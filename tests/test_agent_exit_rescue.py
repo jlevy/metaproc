@@ -116,7 +116,6 @@ def _run(
     *,
     outputs: dict[str, IOSpec],
     variant: str | None = None,
-    retained_output: str | None = None,
 ) -> tuple[bool, Path, _Out, dict[str, str]]:
     runs_dir = tmp_path / "runs"
     run_id = "exit-rescue-run"
@@ -139,7 +138,6 @@ def _run(
         outputs=outputs,
         variant=variant,
         artifact_namespace=variant,
-        retained_output=retained_output,
     )
     variables = {"RUNS_DIR": str(runs_dir), "RUN_ID": run_id}
     out = _Out()
@@ -176,14 +174,13 @@ def test_only_validated_agent_attempt_replaces_retained_result(
         succeeded, state_dir, _, _ = _run(
             tmp_path,
             outputs={"summary": IOSpec(path="{{run.dir}}/summary.md", kind="file")},
-            retained_output="summary",
         )
         assert succeeded == (exit_code == 0)
         result = read_result_at(state_dir)
-        assert result and result.retained_sha256
+        assert result and result.output_sha256
         if succeeded:
             digest = file_sha256(summary)
-        assert result.retained_sha256 == digest
+        assert result.output_sha256 == {"summary": digest}
 
 
 class TestARescuedExit:

@@ -577,32 +577,36 @@ generated runbook in place.
 
 ### Use the last successful file after a failed retry
 
-Suppose `draft` writes a proposal several times and `finalize` reads it once.
-If a retry overwrites the file and fails, you can still finalize the most recent
-validated proposal. Before the first run, opt in on the input of `finalize`:
+When a scalar code or agent step succeeds, Metaproc automatically keeps a copy of each
+required, unconditional file output and records its SHA-256 in `result.yaml`. This
+applies to `run-process` and to `run-step` when it waits for and validates the result.
+It excludes mapped steps, directories, streams and optional or conditional outputs.
+
+Budget one extra copy per file and space for both versions while replacing it.
+Metaproc removes the previous copies after publishing the new result.
+Failed retries leave the last successful files and all attempt records in place.
+Older runs without saved copies need a new successful producer attempt.
+
+Ordinary inputs still require the producer to succeed.
+If a retry of `draft` overwrites its proposal and fails, you can opt in to recovery on
+the input of `finalize` even after the failure.
 
 ```yaml
 inputs:
   text: {ref: draft.proposal, select: last_successful}
 ```
 
-Declare `draft.proposal` as a required `kind: file` output.
-Read `step.inputs["text"].path` in the Python handler.
-Metaproc saves a separate copy in each successful attempt’s directory, so budget one
-file per success. Treat that copy as read-only.
-
-After a failed or interrupted retry, run `run-process` with the same `RUN_ID` and
-`--only finalize`. The failed attempt stays visible and the working file stays
-untouched. The usual dependency rules still apply to a full run and to other inputs.
+Use `run-process` with the same `RUN_ID` and `--only finalize`. Read
+`step.inputs["text"].path` in the Python handler and treat it as read-only.
+The failed attempt stays visible and the working file stays untouched.
+The usual dependency rules still apply to a full run and to other inputs.
 Metaproc verifies the producer fingerprint, attempt identity and file digest before
 running or reusing the consumer.
 Missing or damaged evidence stops selection even with `--force`. The consumer’s
 `result.yaml` records the selected attempt, path and SHA-256. A new successful attempt
 causes the consumer to run again.
 
-This option supports one unconditional file per scalar code or agent producer and one
-selected input per scalar Python handler.
-Use `run-process --only` for either step.
+Each scalar Python handler can select one input this way.
 
 ### When a collected input changes
 

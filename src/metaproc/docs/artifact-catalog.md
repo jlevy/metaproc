@@ -31,12 +31,13 @@ for the helper that expresses each one and for the check that enforces it.
 | Softschema MD | 6 | `<run>/` and `<run>/<artifact-tree>/` (post-run human reports) |
 | Plain text | ~5 | `<run>/.logs/` (subprocess captures and prompt snapshots) |
 
-## State artifacts (YAML)
+## State artifacts
 
-Durable engine bookkeeping under `<run>/.state/`. Machine-internal records; agents must
-not hand-edit them. Every one is published atomically through `metaproc.io`’s
-`atomic_write_text` / `atomic_output_file`; none uses `backup_suffix`, because a backup
-makes the destination briefly absent and several of these are polled continuously.
+Durable engine bookkeeping under `<run>/.state/`. Agents must leave these internal
+records and retained files untouched.
+Metaproc publishes them atomically through `metaproc.io` without `backup_suffix`,
+because a backup makes the destination briefly absent and several of these are polled
+continuously.
 
 | Filename | Path | Schema (Pydantic) | Lifecycle | Writer | Primary readers |
 | --- | --- | --- | --- | --- | --- |
@@ -53,7 +54,8 @@ makes the destination briefly absent and several of these are polled continuousl
 | `attempt.yaml` (legacy latest-launch snapshot) | `<run>/.state/tasks/<step>/<item>/` | `AttemptRecord` | atomic, replaced on launch | `io/state_io.py:write_attempt_at` | compatibility readers, operator inspection |
 | `attempt.yaml` (per-attempt fact) | `<run>/.state/tasks/<step>/<item>/attempts/<attempt-id>/` | `TaskAttemptRecord` (`metaproc:TaskAttemptRecord/0.1`) | atomic before launch; one terminal update after attempt-owned validation | `io/state_io.py:start_attempt_at`, transition helpers | replay, scheduler, operator inspection |
 | `accepted-anomalies.yaml` (per-attempt evidence) | `<run>/.state/tasks/<step>/<item>/attempts/<attempt-id>/` | `TaskAttemptAnomaliesRecord` (`metaproc:TaskAttemptAnomalies/0.1`) | atomic before the successful terminal attempt update; absent for clean and unsuccessful attempts | `io/state_io.py:end_attempt_at` | attempt-history projection, replay, operator inspection |
-| `result.yaml` (per-task) | `<run>/.state/tasks/<step>/<item>/` | `ResultRecord`; a mapped `mode: code` item also records `item_inputs`, the digests of its bound fields and input files | atomic, once at completion | `io/state_io.py:write_result_at` | engine, downstream steps, resume reuse check (`commands/run_process.py:_changed_item_inputs`) |
+| `result.yaml` (per-task) | `<run>/.state/tasks/<step>/<item>/` | `ResultRecord` with `output_sha256` for retained files, `selected_input` for an explicit selection and `item_inputs` for mapped code input digests | atomic, once at completion | `io/state_io.py:write_result_at` | engine, downstream steps, resume reuse check (`commands/run_process.py:_changed_item_inputs`) |
+| `retained-*` | `<run>/.state/tasks/<step>/attempts/<attempt-id>/` | [last successful scalar files](metaproc-operator-reference.md#use-the-last-successful-file-after-a-failed-retry) | copied atomically after validation, superseded copies removed after result publication | `engine/retained_outputs.py:complete_validated_step` | `select: last_successful` inputs |
 | `manual-ack.yaml` (per-task) | `<run>/.state/tasks/<step>/<item>/` | `ManualAckRecord` | atomic, on operator command | `io/state_io.py:write_manual_ack_at` | engine |
 | `collected-inputs.yaml` (per-step) | `<run>/.state/tasks/<step>/` | `CollectedInputsRecord` (`metaproc:CollectedInputs/0.1`) | atomic, each time the step is handed its `collect:` documents, rewritten only when its contents change; digest of each collected document’s outcome projection | `io/state_io.py:write_collected_inputs_at` | engine resume reuse check (`engine/collected_inputs.py:changed_collected_inputs`) |
 | `runpool-status.yaml` | `<run>/.state/` or `<run>/.state/steps/<step>/` | `RunPoolStatus` | atomic, rewritten each tick | `runpool/status.py:write_status` | human, `metaproc pool`, metabrowser |

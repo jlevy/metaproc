@@ -175,8 +175,7 @@ class StepDetails(BaseModel):
 
     inputs: dict[str, IOSpec] = Field(default_factory=dict)
     outputs: dict[str, IOSpec] = Field(default_factory=dict)
-    selected_source: str | None = None
-    retained_output: str | None = None
+    selected_source: tuple[str, str] | None = None
     output_root: str | None = None
     with_: dict[str, str] = Field(default_factory=dict, alias="with")
 

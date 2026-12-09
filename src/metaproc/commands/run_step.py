@@ -52,6 +52,7 @@ from metaproc.engine.resource_sampling import (
     run_sampled_step_command,
     sample_step_resources,
 )
+from metaproc.engine.retained_outputs import complete_validated_step
 from metaproc.engine.runtime import (
     launch_step,
     prepare_step,
@@ -153,7 +154,7 @@ def run_step(
     if target is None:
         available = [s.step_id for s in resolved.steps]
         raise CLIError(f"step '{step}' not found. Available: {', '.join(available)}")
-    if target.selected_source or target.retained_output:
+    if target.selected_source:
         raise CLIError(f"last_successful requires run-process --only {step} for run-scoped state")
 
     step_def = find_step_def(spec, step)
@@ -475,19 +476,13 @@ def run_step(
                 )
                 exit_code = 1
             else:
-                completed = mark_completed_at(state_dir)
-                write_result_at(
+                complete_validated_step(
+                    target,
                     state_dir,
-                    ResultRecord(
-                        run_id=run_id,
-                        step_id=step,
-                        attempt_id=completed.attempt_id,
-                        state="completed",
-                        validated=True,
-                        outputs=resolve_record_output_paths(effective_outputs, variables),
-                        published_at=datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S"),
-                        step_hash=step_hash,
-                    ),
+                    running_record,
+                    variables,
+                    artifact_dir,
+                    step_hash=step_hash,
                 )
         else:
             mark_completed_at(state_dir)
@@ -655,22 +650,13 @@ def run_step(
                 )
                 exit_code = 1
             else:
-                completed = mark_completed_at(
+                complete_validated_step(
+                    target,
                     state_dir,
-                    running_record=running_record,
-                )
-                write_result_at(
-                    state_dir,
-                    ResultRecord(
-                        run_id=run_id,
-                        step_id=step,
-                        attempt_id=completed.attempt_id,
-                        state="completed",
-                        validated=True,
-                        outputs=resolve_record_output_paths(effective_outputs, variables),
-                        published_at=datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S"),
-                        step_hash=step_hash,
-                    ),
+                    running_record,
+                    variables,
+                    artifact_dir,
+                    step_hash=step_hash,
                 )
         else:
             mark_failed_at(

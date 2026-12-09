@@ -182,7 +182,7 @@ from metaproc.engine.resource_sampling import (
     sample_step_resources,
 )
 from metaproc.engine.resource_snapshot import build_resource_run_snapshot
-from metaproc.engine.retained_outputs import retain_output, select_output
+from metaproc.engine.retained_outputs import complete_validated_step, select_output
 from metaproc.engine.retry import (
     FailureClass,
     RetryVerdict,
@@ -2692,7 +2692,7 @@ def _verify_ancestors(
             continue
         for dep in step.needs:
             if dep in omitted:
-                if dep == step.selected_source:
+                if step.selected_source and dep == step.selected_source[0]:
                     # Verify this edge under the run lease, after lost attempts reconcile.
                     continue
                 dep_target = step_map.get(dep)
@@ -2954,24 +2954,15 @@ async def _execute_code_step(
             )
             return False
 
-    output_paths = resolve_record_output_paths(effective_outputs, variables)
-    digest = retain_output(target, state_dir, running_record, output_paths, artifact_dir)
-    completed = mark_completed_at(state_dir, running_record=running_record)
-    write_result_at(
+    complete_validated_step(
+        target,
         state_dir,
-        ResultRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt_id=completed.attempt_id,
-            state="completed",
-            validated=True,
-            outputs=output_paths,
-            retained_sha256=digest,
-            selected_input=selected_input,
-            published_at=_now_iso(),
-            step_hash=step_hash,
-            item_inputs=item_inputs,
-        ),
+        running_record,
+        variables,
+        artifact_dir,
+        step_hash=step_hash,
+        item_inputs=item_inputs,
+        selected_input=selected_input,
     )
     return True
 
@@ -4313,24 +4304,14 @@ async def _execute_agent_step(
     finally:
         auth_events.close()
 
-    output_paths = resolve_record_output_paths(effective_outputs, step_vars)
-    digest = retain_output(target, state_dir, running_record, output_paths, artifact_dir)
-    completed = mark_completed_at(
-        state_dir, running_record=running_record, anomalies=accepted_anomalies
-    )
-    write_result_at(
+    complete_validated_step(
+        target,
         state_dir,
-        ResultRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt_id=completed.attempt_id,
-            state="completed",
-            validated=True,
-            outputs=output_paths,
-            retained_sha256=digest,
-            published_at=_now_iso(),
-            step_hash=step_hash,
-        ),
+        running_record,
+        step_vars,
+        artifact_dir,
+        step_hash=step_hash,
+        anomalies=accepted_anomalies,
     )
     return True
 
@@ -6545,9 +6526,10 @@ async def _orchestrate(
                 continue
             target = step_map[step_id]
             if target.selected_source:
+                producer, output_name = target.selected_source
                 try:
                     selected = select_output(
-                        run_dir, run_id, collection_step_map[target.selected_source]
+                        run_dir, run_id, collection_step_map[producer], output_name
                     )
                 except CLIError as exc:
                     # Record the refusal through the normal step failure path below.

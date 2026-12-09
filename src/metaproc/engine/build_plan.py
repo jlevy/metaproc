@@ -523,8 +523,8 @@ def _validate_io_ref_compatibility(
         raise ValueError(msg)
 
 
-def _plan_retention(step: ProcessStep, steps: dict[str, ResolvedStep]) -> None:
-    """Infer retention from the consumer's ref while the full graph is available."""
+def _plan_selection(step: ProcessStep, steps: dict[str, ResolvedStep]) -> None:
+    """Keep the producer identity on the consumer after resolving its ref to a path."""
     if any(port.select for port in step.outputs.values()):
         raise ValueError(f"step '{step.id}': select only applies to input refs")
     consumer = steps[step.id]
@@ -541,22 +541,14 @@ def _plan_retention(step: ProcessStep, steps: dict[str, ResolvedStep]) -> None:
             raise ValueError(f"{context} requires a scalar Python handler as consumer")
         if producer.fan_out or producer.mode not in {"code", "agent"}:
             raise ValueError(f"{context} requires a scalar code or agent producer")
-        if (
-            output.kind != "file"
-            or output.optional
-            or output.condition
-            or port.optional
-            or port.condition
-        ):
+        if not output.required_file or not output.path or not port.required_file:
             raise ValueError(f"{context} requires an unconditional, required file")
         if (port.contract and port.contract != output.contract) or (
             port.format and port.format != output.format
         ):
             raise ValueError(f"{context} requires the producer's format and contract")
-        if consumer.selected_source or producer.retained_output not in (None, name):
-            raise ValueError(
-                f"{context} supports one selected input and one retained file per step"
-            )
+        if consumer.selected_source:
+            raise ValueError(f"{context} supports one selected input per step")
         # Compare resolved paths so a process dep cannot alias the mutable output.
         live = {normalize_path_key(p.path) for p in producer.outputs.values() if p.path}
         if any(
@@ -564,8 +556,7 @@ def _plan_retention(step: ProcessStep, steps: dict[str, ResolvedStep]) -> None:
             for p in consumer.inputs.values()
         ):
             raise ValueError(f"{context} cannot mix selected and ordinary refs to '{source}'")
-        consumer.selected_source = source
-        producer.retained_output = name
+        consumer.selected_source = (source, name)
 
 
 def _resolve_step_inputs(
@@ -1394,7 +1385,7 @@ def build_plan(
         authored_step = steps_by_id.get(resolved.step_id)
         if authored_step is None:
             continue
-        _plan_retention(authored_step, resolved_by_id)
+        _plan_selection(authored_step, resolved_by_id)
         resolved.produced_refs = _resolve_produced_refs(
             authored_step,
             resolved_deps=resolved_deps,

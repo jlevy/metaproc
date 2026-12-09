@@ -75,10 +75,8 @@ class ResolvedStep(BaseModel):
     with_: dict[str, str] = Field(default_factory=dict, alias="with")
     inputs: dict[str, IOSpec] = Field(default_factory=dict)
     outputs: dict[str, IOSpec] = Field(default_factory=dict)
-    selected_source: str | None = None
-    """Producer step for a last_successful input, before its ref became a path."""
-    retained_output: str | None = None
-    """Name of the file a downstream last_successful input needs preserved."""
+    selected_source: tuple[str, str] | None = None
+    """Producer step and output name for a last_successful input."""
     env: dict[str, str] = Field(default_factory=dict)
     needs: list[str] = Field(default_factory=list)
     on_failure: Literal["block", "continue"] = "block"

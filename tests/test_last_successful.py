@@ -14,7 +14,7 @@ from metaproc.io.state_io import (
     read_result_at,
     read_status_at,
 )
-from metaproc.paths import step_task_state_dir
+from metaproc.paths import ATTEMPTS_SUBDIR, step_task_state_dir
 
 _PROCESS = """\
 ---
@@ -101,6 +101,9 @@ def test_resume_after_overwrite(process: Path) -> None:
     assert consumer and consumer.selected_input
     assert consumer.selected_input.attempt_id == attempts[1].attempt_id
     assert consumer.selected_input.sha256 == file_sha256(process / "report.txt")
+    assert list((producer / ATTEMPTS_SUBDIR).glob("*/retained-*")) == [
+        process / consumer.selected_input.path
+    ]
 
 
 def test_failed_first_attempt(process: Path) -> None:
@@ -153,15 +156,71 @@ def test_interrupted_overwrite(process: Path) -> None:
     assert read_attempt_history_at(producer)[-1].disposition == "lost"
 
 
-def test_ordinary_ref_stays_strict(process: Path) -> None:
+def test_automatic_retention_allows_late_opt_in(process: Path) -> None:
     spec = process.parent.parent / "revisions.process.md"
     spec.write_text(_PROCESS.replace(", select: last_successful", ""))
     draft(process, "A")
     previous = read_result_at(step_task_state_dir(process, "draft"))
-    assert previous and previous.retained_sha256 is None
+    assert previous and previous.output_sha256 == {"proposal": file_sha256(process / "draft.txt")}
     draft(process, "C")
     assert invoke(process, "--only", "finalize").exit_code != 0
     assert not (process / "report.txt").exists()
+    spec.write_text(_PROCESS)
+    result = invoke(process, "--only", "finalize")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert (process / "report.txt").read_text() == "A"
+
+
+def test_retain_each_file_without_a_consumer(process: Path) -> None:
+    root = process.parent.parent
+    spec = root / "revisions.process.md"
+    spec.write_text(
+        _PROCESS.split("    - id: finalize")[0]
+        + """\
+        other: {path: "{{run.dir}}/other/draft.txt", kind: file}
+        folder: {path: "{{run.dir}}/other", kind: directory}
+---
+"""
+    )
+    (root / "handlers.py").write_text(
+        _HANDLERS.replace(
+            '    if value == "C":',
+            '    other = Path(step.outputs["other"].path)\n'
+            "    other.parent.mkdir(exist_ok=True)\n"
+            "    other.write_text(value.lower())\n"
+            '    if value == "C":',
+        )
+    )
+    draft(process, "A")
+    draft(process, "B")
+    producer = step_task_state_dir(process, "draft")
+    record = read_result_at(producer)
+    assert record and record.output_sha256 == {
+        "proposal": file_sha256(process / "draft.txt"),
+        "other": file_sha256(process / "other/draft.txt"),
+    }
+    saved = (producer / ATTEMPTS_SUBDIR).glob("*/retained-*")
+    assert sorted(path.read_text() for path in saved) == ["B", "b"]
+
+
+@pytest.mark.parametrize("operation", ["copyfile_atomic", "file_sha256"])
+def test_failed_retention_preserves_last_success(
+    process: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    draft(process, "A")
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError("retention failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f"metaproc.engine.retained_outputs.{operation}", fail)
+        (process.parent.parent / "value").write_text("B")
+        failed = invoke(process, "--only", "draft", "--force")
+        assert failed.exit_code != 0 and "retention failed" in failed.output
+    producer = step_task_state_dir(process, "draft")
+    assert len(list((producer / ATTEMPTS_SUBDIR).glob("*/retained-*"))) == 1
+    assert invoke(process, "--only", "finalize").exit_code == 0
+    assert (process / "report.txt").read_text() == "A"
 
 
 @pytest.mark.parametrize(
@@ -192,9 +251,8 @@ def test_live_dependency_cannot_alias_selected_file(process: Path) -> None:
     assert result.exit_code != 0 and "cannot mix" in str(result.exception), result.exception
 
 
-def test_standalone_step_cannot_bypass_selection(process: Path) -> None:
-    draft(process, "C")
-    result = CliRunner().invoke(
+def run_step(process: Path, step: str) -> Result:
+    return CliRunner().invoke(
         app,
         [
             "run-step",
@@ -204,8 +262,22 @@ def test_standalone_step_cannot_bypass_selection(process: Path) -> None:
             "--var",
             f"RUN_ID={process.name}",
             "--step",
-            "finalize",
+            step,
         ],
     )
+
+
+def test_standalone_producer_also_retains_files(process: Path) -> None:
+    (process.parent.parent / "value").write_text("A")
+    result = run_step(process, "draft")
+    assert result.exit_code == 0, (result.output, result.exception)
+    draft(process, "C")
+    assert invoke(process, "--only", "finalize").exit_code == 0
+    assert (process / "report.txt").read_text() == "A"
+
+
+def test_standalone_step_cannot_bypass_selection(process: Path) -> None:
+    draft(process, "C")
+    result = run_step(process, "finalize")
     assert not (process / "report.txt").exists()
     assert result.exit_code != 0 and "--only" in str(result.exception)
