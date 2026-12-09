@@ -330,6 +330,8 @@ def _project_step_details(
         prompt_prefix=step.prompt_prefix,
         inputs=_clone_io_map(step.inputs),
         outputs=_clone_io_map(step.outputs),
+        selected_source=step.selected_source,
+        retained_output=step.retained_output,
         output_root=step.output_root,
         with_=dict(step.with_),  # pyright: ignore[reportCallIssue]  # alias="with" populated by name
         adapter=_project_adapter(step.adapter),
