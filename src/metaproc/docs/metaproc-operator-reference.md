@@ -575,6 +575,35 @@ Use `--from <step> --force` to re-run the consumer and its downstream after edit
 generated runbook in place.
 `--from` alone only narrows the walk: a completed step it selects is still reused.
 
+### Use the last successful file after a failed retry
+
+Suppose `draft` writes a proposal several times and `finalize` reads it once.
+If a retry overwrites the file and fails, you can still finalize the most recent
+validated proposal. Before the first run, opt in on the input of `finalize`:
+
+```yaml
+inputs:
+  text: {ref: draft.proposal, select: last_successful}
+```
+
+Declare `draft.proposal` as a required `kind: file` output.
+Read `step.inputs["text"].path` in the Python handler.
+Metaproc saves a separate copy in each successful attempt’s directory, so budget one
+file per success. Treat that copy as read-only.
+
+After a failed or interrupted retry, run `run-process` with the same `RUN_ID` and
+`--only finalize`. The failed attempt stays visible and the working file stays
+untouched. The usual dependency rules still apply to a full run and to other inputs.
+Metaproc verifies the producer fingerprint, attempt identity and file digest before
+running or reusing the consumer.
+Missing or damaged evidence stops selection even with `--force`. The consumer’s
+`result.yaml` records the selected attempt, path and SHA-256. A new successful attempt
+causes the consumer to run again.
+
+This option supports one unconditional file per scalar code or agent producer and one
+selected input per scalar Python handler.
+Use `run-process --only` for either step.
+
 ### When a collected input changes
 
 A step that declares a `collect:` input is handed a fan-in document that the

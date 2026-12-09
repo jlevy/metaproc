@@ -23,7 +23,8 @@ import pytest
 from metaproc.adapters.registry import ADAPTER_REGISTRY
 from metaproc.commands.run_process import _execute_agent_step, _ScalarLaunchResult
 from metaproc.engine.pathing import compute_task_state_dir
-from metaproc.io.state_io import read_attempt_history_at
+from metaproc.io.digests import file_sha256
+from metaproc.io.state_io import read_attempt_history_at, read_result_at
 from metaproc.models.authored import IOSpec, ProcessDefaults, ProcessSpec, ProcessStep, RetryPolicy
 from metaproc.models.plan import ResolvedAdapter, ResolvedStep
 
@@ -115,6 +116,7 @@ def _run(
     *,
     outputs: dict[str, IOSpec],
     variant: str | None = None,
+    retained_output: str | None = None,
 ) -> tuple[bool, Path, _Out, dict[str, str]]:
     runs_dir = tmp_path / "runs"
     run_id = "exit-rescue-run"
@@ -137,6 +139,7 @@ def _run(
         outputs=outputs,
         variant=variant,
         artifact_namespace=variant,
+        retained_output=retained_output,
     )
     variables = {"RUNS_DIR": str(runs_dir), "RUN_ID": run_id}
     out = _Out()
@@ -159,6 +162,28 @@ def _run(
 @pytest.fixture(autouse=True)
 def _register_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(ADAPTER_REGISTRY, ADAPTER_TYPE, _StubAdapter())
+
+
+def test_only_validated_agent_attempt_replaces_retained_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    summary = tmp_path / "runs" / "exit-rescue-run" / "summary.md"
+    digest = None
+    for exit_code, text in [(0, "first"), (1, "partial")]:
+        _install_launch(
+            monkeypatch, exit_code=exit_code, kill_reason=None, claim=None, writes={summary: text}
+        )
+        succeeded, state_dir, _, _ = _run(
+            tmp_path,
+            outputs={"summary": IOSpec(path="{{run.dir}}/summary.md", kind="file")},
+            retained_output="summary",
+        )
+        assert succeeded == (exit_code == 0)
+        result = read_result_at(state_dir)
+        assert result and result.retained_sha256
+        if succeeded:
+            digest = file_sha256(summary)
+        assert result.retained_sha256 == digest
 
 
 class TestARescuedExit:

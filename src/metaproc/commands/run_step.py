@@ -153,6 +153,8 @@ def run_step(
     if target is None:
         available = [s.step_id for s in resolved.steps]
         raise CLIError(f"step '{step}' not found. Available: {', '.join(available)}")
+    if target.selected_source or target.retained_output:
+        raise CLIError(f"last_successful requires run-process --only {step} for run-scoped state")
 
     step_def = find_step_def(spec, step)
     merged = merge_defaults(step_def, spec.defaults)

@@ -342,6 +342,7 @@ class IOSpec(BaseModel):
 
     path: str | None = None
     ref: str | None = None
+    select: Literal["last_successful"] | None = None
     type: str | None = None
     kind: Literal["file", "directory", "stream"] | None = None
     format: str | None = None
