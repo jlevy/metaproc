@@ -342,6 +342,7 @@ class IOSpec(BaseModel):
 
     path: str | None = None
     ref: str | None = None
+    select: Literal["last_successful"] | None = None
     type: str | None = None
     kind: Literal["file", "directory", "stream"] | None = None
     format: str | None = None
@@ -410,6 +411,11 @@ class IOSpec(BaseModel):
     )
 
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
+
+    @property
+    def required_file(self) -> bool:
+        """Whether this port unconditionally declares a file (the default kind)."""
+        return self.kind in (None, "file") and not self.optional and not self.condition
 
     @model_validator(mode="after")
     def validate_io_source(self) -> IOSpec:

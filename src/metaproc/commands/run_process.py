@@ -182,6 +182,7 @@ from metaproc.engine.resource_sampling import (
     sample_step_resources,
 )
 from metaproc.engine.resource_snapshot import build_resource_run_snapshot
+from metaproc.engine.retained_outputs import complete_validated_step, select_output
 from metaproc.engine.retry import (
     FailureClass,
     RetryVerdict,
@@ -268,6 +269,7 @@ from metaproc.models.runtime import (
     InputBindingsRecord,
     OutputFailure,
     ResultRecord,
+    SelectedInput,
     StatusRecord,
 )
 from metaproc.paths import (
@@ -2690,6 +2692,9 @@ def _verify_ancestors(
             continue
         for dep in step.needs:
             if dep in omitted:
+                if step.selected_source and dep == step.selected_source[0]:
+                    # Verify this edge under the run lease, after lost attempts reconcile.
+                    continue
                 dep_target = step_map.get(dep)
                 dep_outputs = dep_target.outputs if dep_target else None
                 dep_is_fan_out = dep_target.fan_out is not None if dep_target else False
@@ -2734,11 +2739,20 @@ async def _execute_code_step(
     run_dir: Path,
     run_id: str,
     execution_context: RunExecutionContext | None = None,
+    selected_input: SelectedInput | None = None,
     out: Any,
 ) -> bool:
     """Execute a mode:code step. Returns True on success."""
     step_id = target.step_id
     step_hash = fingerprint_step(target)
+    if selected_input is not None:
+        inputs = {
+            name: port.model_copy(update={"path": str(run_dir / selected_input.path)})
+            if port.select
+            else port
+            for name, port in target.inputs.items()
+        }
+        target = target.model_copy(update={"inputs": inputs})
     try:
         validate_step_inputs_exist(target.inputs, variables, context=f"step '{step_id}'")
         # Digest what this item reads before it runs, so the record names the inputs the
@@ -2940,20 +2954,15 @@ async def _execute_code_step(
             )
             return False
 
-    completed = mark_completed_at(state_dir, running_record=running_record)
-    write_result_at(
+    complete_validated_step(
+        target,
         state_dir,
-        ResultRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt_id=completed.attempt_id,
-            state="completed",
-            validated=True,
-            outputs=resolve_record_output_paths(effective_outputs, variables),
-            published_at=_now_iso(),
-            step_hash=step_hash,
-            item_inputs=item_inputs,
-        ),
+        running_record,
+        variables,
+        artifact_dir,
+        step_hash=step_hash,
+        item_inputs=item_inputs,
+        selected_input=selected_input,
     )
     return True
 
@@ -4295,21 +4304,14 @@ async def _execute_agent_step(
     finally:
         auth_events.close()
 
-    completed = mark_completed_at(
-        state_dir, running_record=running_record, anomalies=accepted_anomalies
-    )
-    write_result_at(
+    complete_validated_step(
+        target,
         state_dir,
-        ResultRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt_id=completed.attempt_id,
-            state="completed",
-            validated=True,
-            outputs=resolve_record_output_paths(effective_outputs, step_vars),
-            published_at=_now_iso(),
-            step_hash=step_hash,
-        ),
+        running_record,
+        step_vars,
+        artifact_dir,
+        step_hash=step_hash,
+        anomalies=accepted_anomalies,
     )
     return True
 
@@ -5876,6 +5878,7 @@ async def _execute_step(
     *,
     spec: ProcessSpec,
     step_map: dict[str, ResolvedStep] | None = None,
+    selected_input: SelectedInput | None = None,
     chains_by_member: dict[str, list[str]] | None = None,
     step_def: ProcessStep,
     target: ResolvedStep,
@@ -5970,6 +5973,7 @@ async def _execute_step(
             )
         async with _leaf_slot(execution_context, target):
             return await _execute_code_step(
+                selected_input=selected_input,
                 spec=spec,
                 step_def=step_def,
                 target=target,
@@ -6273,6 +6277,8 @@ async def _orchestrate(
     )
 
     blocked_steps: set[str] = set()
+    selected_inputs: dict[str, SelectedInput] = {}
+    selection_errors: dict[str, CLIError] = {}
 
     async def _run_one_step(
         step_id: str,
@@ -6350,6 +6356,7 @@ async def _orchestrate(
         success = await _execute_step(
             spec=spec,
             step_map=collection_step_map,
+            selected_input=selected_inputs.get(step_id),
             chains_by_member=collection_chains_by_member,
             step_def=step_def,
             target=target,
@@ -6417,6 +6424,8 @@ async def _orchestrate(
         """Make expected executor refusals durable without inventing an attempt."""
         step_start = time.monotonic()
         try:
+            if step_id in selection_errors:
+                raise selection_errors[step_id]
             return await _run_one_step(step_id, peer_allowed_targets=peer_allowed_targets)
         except CLIError as exc:
             elapsed = time.monotonic() - step_start
@@ -6516,6 +6525,25 @@ async def _orchestrate(
                 out.progress(f"  Step '{step_id}': satisfied via override — skipping")
                 continue
             target = step_map[step_id]
+            if target.selected_source:
+                producer, output_name = target.selected_source
+                try:
+                    selected = select_output(
+                        run_dir, run_id, collection_step_map[producer], output_name
+                    )
+                except CLIError as exc:
+                    # Record the refusal through the normal step failure path below.
+                    selection_errors[step_id] = exc
+                    runnable.append(step_id)
+                    continue
+                selected_inputs[step_id] = selected
+                previous = read_result_at(paths_mod.step_task_state_dir(run_dir, step_id))
+                if previous is None or previous.selected_input != selected:
+                    step_force = True
+                out.progress(
+                    f"  Step '{step_id}': selected {selected.step_id}.{selected.output_name} "
+                    f"from {selected.attempt_id}"
+                )
             # A consumer whose collected fan-in documents changed since it last ran
             # (a resume finished items that had failed) is invalidated with everything
             # downstream before the completion check, so that check sees it as not
@@ -6723,6 +6751,14 @@ async def _orchestrate(
         errors=_process_step_errors(step_states),
     )
 
+    # A partial launch can succeed using an omitted producer's earlier output.
+    # Keep its failure in process status and events, and never pardon an active failure.
+    recovered = {
+        value.step_id
+        for sid, value in selected_inputs.items()
+        if step_states[sid].get("state") == "completed" and value.step_id not in active_ids
+    }
+    failed_steps = [sid for sid in failed_steps if sid not in recovered]
     if failed_steps:
         failures = []
         for step_id in failed_steps:

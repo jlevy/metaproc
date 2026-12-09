@@ -268,6 +268,17 @@ class ItemInputDigests(BaseModel):
     """
 
 
+class SelectedInput(BaseModel):
+    """Which successful attempt supplied a file to a consumer."""
+
+    step_id: str
+    output_name: str
+    attempt_id: str = Field(pattern=typed_id_pattern("att"))
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    path: str
+    """Run-relative path to the retained file."""
+
+
 class ResultRecord(BaseModel):
     """Validated outcome — written to .state/result.yaml after output check."""
 
@@ -279,6 +290,9 @@ class ResultRecord(BaseModel):
     outputs: dict[str, str] = Field(default_factory=dict)
     published_at: str = ""
     step_hash: str | None = None
+    output_sha256: dict[str, str] | None = None
+    """Digest of each retained file by output name. Absent on older results."""
+    selected_input: SelectedInput | None = None
     item_inputs: ItemInputDigests | None = None
     """Input digests of a mapped code item, or ``None`` for any other task and for a
     result written before this field existed, which keeps its key-based reuse."""

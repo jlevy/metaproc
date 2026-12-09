@@ -523,6 +523,42 @@ def _validate_io_ref_compatibility(
         raise ValueError(msg)
 
 
+def _plan_selection(step: ProcessStep, steps: dict[str, ResolvedStep]) -> None:
+    """Keep the producer identity on the consumer after resolving its ref to a path."""
+    if any(port.select for port in step.outputs.values()):
+        raise ValueError(f"step '{step.id}': select only applies to input refs")
+    consumer = steps[step.id]
+    for port in step.inputs.values():
+        if not port.select:
+            continue
+        context = f"step '{step.id}' select: last_successful"
+        if not port.ref or is_dep_ref(port.ref):
+            raise ValueError(f"{context} requires a step output ref")
+        source, name = _parse_symbolic_ref(port.ref, context=context)
+        producer = steps[source]
+        output = producer.outputs[name]
+        if consumer.fan_out or not consumer.handler or consumer.mode != "code":
+            raise ValueError(f"{context} requires a scalar Python handler as consumer")
+        if producer.fan_out or producer.mode not in {"code", "agent"}:
+            raise ValueError(f"{context} requires a scalar code or agent producer")
+        if not output.required_file or not output.path or not port.required_file:
+            raise ValueError(f"{context} requires an unconditional, required file")
+        if (port.contract and port.contract != output.contract) or (
+            port.format and port.format != output.format
+        ):
+            raise ValueError(f"{context} requires the producer's format and contract")
+        if consumer.selected_source:
+            raise ValueError(f"{context} supports one selected input per step")
+        # Compare resolved paths so a process dep cannot alias the mutable output.
+        live = {normalize_path_key(p.path) for p in producer.outputs.values() if p.path}
+        if any(
+            not p.select and p.path and normalize_path_key(p.path) in live
+            for p in consumer.inputs.values()
+        ):
+            raise ValueError(f"{context} cannot mix selected and ordinary refs to '{source}'")
+        consumer.selected_source = (source, name)
+
+
 def _resolve_step_inputs(
     step: ProcessStep,
     params: dict[str, str],
@@ -1344,10 +1380,12 @@ def build_plan(
     # narrower view would call a path unproduced that the run does in fact write first.
     needs_by_step = {resolved.step_id: resolved.needs for resolved in resolved_steps}
     steps_by_id = {authored.id: authored for authored in spec.steps}
+    resolved_by_id = {step.step_id: step for step in resolved_steps}
     for resolved in resolved_steps:
         authored_step = steps_by_id.get(resolved.step_id)
         if authored_step is None:
             continue
+        _plan_selection(authored_step, resolved_by_id)
         resolved.produced_refs = _resolve_produced_refs(
             authored_step,
             resolved_deps=resolved_deps,

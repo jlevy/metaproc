@@ -391,8 +391,8 @@ def test_state_tree_snapshot_matches_expected_shape(smoke_run: Path) -> None:
     state_root = smoke_run / STATE_DIR
     state_files = sorted(
         re.sub(
-            r"/attempts/att-[^/]+/attempt\.yaml$",
-            "/attempts/<attempt-id>/attempt.yaml",
+            r"/attempts/att-[^/]+/",
+            "/attempts/<attempt-id>/",
             str(path.relative_to(state_root)),
         )
         for path in state_root.rglob("*")
@@ -423,9 +423,11 @@ def test_state_tree_snapshot_matches_expected_shape(smoke_run: Path) -> None:
         "tasks/scaffold/result.yaml",
         "tasks/scaffold/status.yaml",
         "tasks/scaffold/attempts/<attempt-id>/attempt.yaml",
+        "tasks/scaffold/attempts/<attempt-id>/retained-0.md",
         "tasks/summarize/result.yaml",
         "tasks/summarize/status.yaml",
         "tasks/summarize/attempts/<attempt-id>/attempt.yaml",
+        "tasks/summarize/attempts/<attempt-id>/retained-0.md",
     }
 
     actual = set(state_files)
