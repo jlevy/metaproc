@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,28 +29,32 @@ class EventLogger:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._file: IO[str] | None = None
+        self._lock = threading.Lock()
 
     def open(self) -> None:
         """Open the event log for appending."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
 
     def close(self) -> None:
-        if self._file is not None:
-            self._file.close()
-            self._file = None
+        with self._lock:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
 
     @property
     def path(self) -> Path:
         return self._path
 
     def _write(self, event: dict[str, object]) -> None:
-        if self._file is None:
-            log.warning("EventLogger.write() called before open(); dropping event")
-            return
-        event["ts"] = datetime.now(UTC).isoformat(timespec="seconds")
-        self._file.write(json.dumps(event, default=str) + "\n")
-        self._file.flush()
+        with self._lock:
+            if self._file is None:
+                log.warning("EventLogger.write() called before open(); dropping event")
+                return
+            event["ts"] = datetime.now(UTC).isoformat(timespec="seconds")
+            self._file.write(json.dumps(event, default=str) + "\n")
+            self._file.flush()
 
     def pool_start(
         self,

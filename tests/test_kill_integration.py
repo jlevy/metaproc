@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import signal
 from pathlib import Path
 from unittest.mock import patch
 
+import psutil
 from strif import atomic_output_file
 from typer.testing import CliRunner
 
 from metaproc.cli import app
 from metaproc.io import to_yaml_string
+from metaproc.io.process_liveness import local_boot_id, local_pidns
 from metaproc.osutils.memory_pressure import PressureLevel
 from metaproc.paths import (
     ORCHESTRATOR_LEASE_FILE,
@@ -111,6 +114,51 @@ def test_kill_cli_orchestrator_only(tmp_path: Path) -> None:
     payload = json.loads(result.output)
     assert payload["scope"] == "orchestrator"
     assert payload["status"] == "terminated"
+    assert payload["lease_cleared"] is True
+    assert not lease_path.exists()
+
+
+def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) -> None:
+    """Kill must never signal a process across boot sessions or after PID recycling."""
+    lease_dir = tmp_path / STATE_DIR
+    lease_dir.mkdir(parents=True)
+    lease_path = lease_dir / ORCHESTRATOR_LEASE_FILE
+
+    # 1. Mismatched boot_id -> refused without calling os.kill.
+    data: dict[str, object] = {
+        "lease_schema": 2,
+        "owner_type": "local",
+        "owner_host": platform.node(),
+        "owner_boot_id": "different-boot-session",
+        "owner_pidns": local_pidns(),
+        "owner_pid": os.getpid(),
+        "owner_create_time": psutil.Process(os.getpid()).create_time(),
+        "owner_token": "tok-boot",
+        "started_at": "2026-05-14T23:00:00",
+        "last_heartbeat_at": "2026-05-14T23:00:00",
+    }
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 1
+    mock_kill.assert_not_called()
+    assert json.loads(result.output)["status"] == "remote_orchestrator"
+    assert lease_path.exists()
+
+    # 2. Recycled PID (same host/boot/pidns, mismatched create_time) -> no signal, clears lease.
+    data["owner_boot_id"] = local_boot_id()
+    data["owner_create_time"] = psutil.Process(os.getpid()).create_time() - 60.0
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 0
+    mock_kill.assert_not_called()
+    payload = json.loads(result.output)
+    assert payload["status"] == "already_exited"
     assert payload["lease_cleared"] is True
     assert not lease_path.exists()
 

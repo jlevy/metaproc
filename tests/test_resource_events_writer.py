@@ -121,3 +121,38 @@ def test_read_events_raises_on_bad_json(tmp_path: Path) -> None:
     target.write_text("{not json}\n")
     with pytest.raises((ValidationError, ValueError)):
         read_events(target)
+
+
+def test_writer_serializes_concurrent_thread_writes(tmp_path: Path) -> None:
+    import threading  # noqa: PLC0415 -- concurrency test
+
+    target = tmp_path / "concurrent-resource-events.jsonl"
+    barrier = threading.Barrier(4, timeout=5.0)
+    errors: list[Exception] = []
+
+    with ResourceEventLogger(target) as logger:
+
+        def worker(tid: int) -> None:
+            try:
+                barrier.wait()
+                for idx in range(25):
+                    logger.write(
+                        SpanStartEvent(
+                            ts=_ts(),
+                            span_id=f"t{tid}-i{idx}",
+                            hierarchy=_hier(step_node_id="s1"),
+                            source=_src(),
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+    assert not errors
+    parsed = read_events(target)
+    assert len(parsed) == 100

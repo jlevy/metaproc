@@ -46,9 +46,10 @@ def claimed_items_path(run_dir: Path, step_id: str, worker_id: str) -> Path:
 def read_claimed_items(run_dir: Path, step_id: str, worker_id: str) -> ClaimedItemsRecord | None:
     """Read one worker's claim registry, if present."""
     path = claimed_items_path(run_dir, step_id, worker_id)
-    if not path.exists():
+    try:
+        raw = read_yaml_file(path)
+    except FileNotFoundError:
         return None
-    raw = read_yaml_file(path)
     return ClaimedItemsRecord.model_validate(raw)
 
 
@@ -128,9 +129,7 @@ def claim_item(run_dir: Path, step_id: str, *, worker_id: str, item: str) -> boo
 
 
 def clear_claimed_items(run_dir: Path, step_id: str, *, worker_id: str) -> None:
-    """Delete one worker's claim registry if it exists."""
+    """Delete one worker's claim registry under the step claim lock."""
     path = claimed_items_path(run_dir, step_id, worker_id)
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
+    with _step_claim_lock(run_dir, step_id):
+        path.unlink(missing_ok=True)

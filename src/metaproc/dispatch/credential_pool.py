@@ -31,6 +31,7 @@ import hashlib
 import json
 import json as _json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -752,11 +753,14 @@ class LocalFilesystemBackend:
     # ── Read ──────────────────────────────────────────────────
 
     def _compute_etag(self) -> str:
-        """Return the current on-disk etag or "" when the file is absent."""
-        if not self._path.exists():
+        """Return the current on-disk etag (ino, mtime, size, content hash) or "" when absent."""
+        try:
+            with self._path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                digest = hashlib.sha256(fh.read()).hexdigest()[:16]
+        except FileNotFoundError:
             return ""
-        st = self._path.stat()
-        return f"{st.st_mtime_ns}:{st.st_size}"
+        return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{digest}"
 
     def _load_document(self) -> dict[str, Any]:
         """Read + validate the JSON document, returning a defaulted shape on miss."""
@@ -923,7 +927,7 @@ class LocalFilesystemBackend:
         validate_operator_label(label)
         with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s):
             current_etag = self._compute_etag()
-            if expected_etag is not None and current_etag != expected_etag and self._path.exists():
+            if expected_etag is not None and current_etag != expected_etag:
                 msg = (
                     f"local backend etag mismatch for {adapter}/{label}: "
                     f"expected {expected_etag!r}, found {current_etag!r}"

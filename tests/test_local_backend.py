@@ -143,6 +143,45 @@ class TestEtagCAS:
                 expected_etag=stale,
             )
 
+    def test_etag_detects_same_size_same_mtime_content_change(self, backend):
+        import os  # noqa: PLC0415 -- stat timestamp fixture
+
+        backend.upsert_entry(
+            "claude-code-cli",
+            "laptop",
+            blob="aaaa",
+            state=EntryState(status="active", fp="fp"),
+        )
+        orig_stat = backend._path.stat()  # noqa: SLF001
+        e1 = backend.get_entry("claude-code-cli", "laptop").etag
+
+        # Replace content with identical byte length and restore the exact mtime_ns.
+        raw = backend._path.read_text(encoding="utf-8").replace("aaaa", "bbbb")  # noqa: SLF001
+        backend._path.write_text(raw, encoding="utf-8")  # noqa: SLF001
+        os.utime(backend._path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))  # noqa: SLF001
+
+        e2 = backend.get_entry("claude-code-cli", "laptop").etag
+        assert e1 != e2
+
+    def test_non_empty_expected_etag_rejects_concurrent_deletion(self, backend):
+        backend.upsert_entry(
+            "claude-code-cli",
+            "laptop",
+            blob="x",
+            state=EntryState(status="active", fp="fp"),
+        )
+        e1 = backend.get_entry("claude-code-cli", "laptop").etag
+        backend._path.unlink()  # noqa: SLF001
+
+        with pytest.raises(ConcurrentModificationError):
+            backend.upsert_entry(
+                "claude-code-cli",
+                "laptop",
+                blob="y",
+                state=EntryState(status="active", fp="fp2"),
+                expected_etag=e1,
+            )
+
 
 class TestSchemaVersioning:
     def test_unsupported_schema_version_is_rejected(self, backend):

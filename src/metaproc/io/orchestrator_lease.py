@@ -2,11 +2,15 @@
 
 Prevents two orchestrators from operating on the same run simultaneously.
 The lease file at ``{run_dir}/.state/orchestrator-lease.yaml`` records the
-current owner, and a heartbeat thread updates ``last_heartbeat_at``
-periodically.
+current owner (scoped by host, boot session, Linux PID namespace, PID, and
+process creation time), and a heartbeat thread updates ``last_heartbeat_at``
+and ``heartbeat_seq`` periodically.
 
 A second orchestrator refuses to start if a live lease exists. A stale
-lease (heartbeat expired, or owner PID dead) can be taken over explicitly.
+lease (provably dead local owner, or remote heartbeat expired) can be taken
+over explicitly. If an active orchestrator loses its lease, :class:`LeaseHeartbeat`
+signals loss immediately so the displaced orchestrator aborts instead of
+continuing in split-brain.
 """
 
 from __future__ import annotations
@@ -14,29 +18,35 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import platform
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
 
 from frontmatter_format import read_yaml_file, to_yaml_string
-from strif import atomic_output_file, atomic_write_text
+from strif import atomic_write_text
 
 from metaproc.errors import CLIError
 from metaproc.io.mkdir_lock import (
     MkdirLockLease,
     MkdirLockTimeoutError,
     acquire_mkdir_lock,
-    release_mkdir_lock,
+)
+from metaproc.io.process_liveness import (
+    current_process_identity,
+    parse_float,
+    parse_pid,
+    probe_process_liveness,
 )
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
 
 log = logging.getLogger(__name__)
 
 # Heartbeat interval and staleness threshold.
+LEASE_SCHEMA_VERSION = 2
 HEARTBEAT_INTERVAL_S = 30
 STALE_THRESHOLD_S = 120  # 4x heartbeat — generous for NFS latency
 LEASE_LOCK_TIMEOUT_S = 5.0
@@ -47,67 +57,109 @@ _owned_lease_tokens: dict[Path, str] = {}
 _owned_lease_tokens_lock = threading.Lock()
 
 
+class OrchestratorLeaseLostError(CLIError):
+    """Raised when an active orchestrator loses ownership of its run lease."""
+
+
+def _reset_after_fork() -> None:
+    """Clear inherited lease ownership in a forked child process."""
+    global _owned_lease_tokens_lock
+    _owned_lease_tokens.clear()
+    _owned_lease_tokens_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 def _now_iso() -> str:
     return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _parse_iso(s: str) -> datetime:
-    return datetime.fromisoformat(s).replace(tzinfo=UTC)
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _lease_path(run_dir: Path) -> Path:
     return run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
 
 
+def _lease_key(path: Path) -> Path:
+    return path.resolve()
+
+
 def _parse_pid(value: object) -> int | None:
-    if isinstance(value, int):
-        return value
-    if not isinstance(value, str):
-        return None
-    try:
-        return int(value)
-    except TypeError, ValueError:
-        return None
+    return parse_pid(value)
 
 
 def _lease_lock_path(run_dir: Path) -> Path:
     return _lease_path(run_dir).with_suffix(".lock")
 
 
-def _lease_lock_owner_path(lock_path: Path) -> Path:
-    return lock_path.with_name(f"{lock_path.name}.owner.yaml")
-
-
 def _remember_owned_lease(path: Path, owner_token: str) -> None:
+    key = _lease_key(path)
     with _owned_lease_tokens_lock:
-        _owned_lease_tokens[path] = owner_token
+        _owned_lease_tokens[key] = owner_token
 
 
 def _owned_lease_token(path: Path) -> str:
+    key = _lease_key(path)
     with _owned_lease_tokens_lock:
-        return _owned_lease_tokens.get(path, "")
+        return _owned_lease_tokens.get(key, "")
 
 
 def _forget_owned_lease(path: Path) -> None:
+    key = _lease_key(path)
     with _owned_lease_tokens_lock:
-        _owned_lease_tokens.pop(path, None)
+        _owned_lease_tokens.pop(key, None)
 
 
-def _is_pid_alive(pid: int) -> bool:
-    """Check if a process with the given PID is alive on this host."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # POSIX reports EPERM when the process exists but this user cannot
-        # signal it. Treat it as live so we never break an active lease.
-        return True
+def _probe_lease_owner(lease: dict[str, object]) -> bool | None:
+    """Probe scoped owner liveness; returns True (alive), False (dead), or None (unknown)."""
+    raw_host = lease.get("owner_host")
+    owner_host = raw_host if isinstance(raw_host, str) and raw_host else None
+    raw_pid = lease.get("owner_pid")
+    owner_pid: object = raw_pid if isinstance(raw_pid, bool) else _parse_pid(raw_pid)
+    raw_boot_id = lease.get("owner_boot_id")
+    owner_boot_id = raw_boot_id if isinstance(raw_boot_id, str) and raw_boot_id else None
+    raw_pidns = lease.get("owner_pidns")
+    owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
+    owner_create_time = parse_float(lease.get("owner_create_time"))
+
+    return probe_process_liveness(
+        pid=owner_pid,
+        host=owner_host,
+        boot_id=owner_boot_id,
+        pidns=owner_pidns,
+        create_time=owner_create_time,
+        require_host=True,
+    )
 
 
-def _is_lease_stale(lease: dict[str, object]) -> bool:
-    """Check if a lease has expired based on heartbeat timestamp."""
+def _is_lease_stale(
+    lease: dict[str, object],
+    *,
+    lease_path: Path | None = None,
+    fs_now: float | None = None,
+) -> bool:
+    """Check if a lease has expired based on server mtime (v2) or heartbeat timestamp (v1)."""
+    if (
+        lease.get("lease_schema") == LEASE_SCHEMA_VERSION
+        and lease_path is not None
+        and fs_now is not None
+    ):
+        try:
+            lease_mtime = lease_path.stat().st_mtime
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        else:
+            return (fs_now - lease_mtime) > STALE_THRESHOLD_S
+
     last_hb = lease.get("last_heartbeat_at", "")
     if not last_hb:
         return True
@@ -120,32 +172,26 @@ def _is_lease_stale(lease: dict[str, object]) -> bool:
 
 
 def is_orchestrator_alive(run_dir: Path) -> bool:
-    """Return True if ``run_dir`` has an orchestrator lease with a fresh heartbeat.
+    """Return True if ``run_dir`` has a live orchestrator lease.
 
-    Reads ``run_dir/.state/orchestrator-lease.yaml`` and checks
-    ``last_heartbeat_at`` against :data:`STALE_THRESHOLD_S`. For same-host
-    leases, also verifies that the owner PID still exists. A missing,
-    unreadable, stale, or dead-owner lease returns False.
+    Reads ``run_dir/.state/orchestrator-lease.yaml``. For leases matching local
+    scope (host, boot session, and Linux PID namespace), probes process liveness
+    directly (with process creation time to detect recycled PIDs). For remote or
+    unknown-scope leases, checks ``last_heartbeat_at`` against
+    :data:`STALE_THRESHOLD_S`.
 
     Intended as a lightweight liveness probe for consumers outside the
-    lease-acquire path (e.g. ``metaproc status``), which must distinguish
-    "the orchestrator is still working" from "all fan-out items reached a
-    terminal state but the DAG has more steps to run."
+    lease-acquire path (e.g. ``metaproc status``, ``metaproc pulse``).
     """
     path = _lease_path(run_dir)
-    if not path.exists():
-        return False
     data = _read_yaml_mapping(path)
     if data is None:
         return False
-    if _is_lease_stale(data):
-        return False
 
-    owner_host = data.get("owner_host", "")
-    owner_pid = _parse_pid(data.get("owner_pid", 0))
-    if owner_host == platform.node() and owner_pid:
-        return _is_pid_alive(owner_pid)
-    return True
+    owner_alive = _probe_lease_owner(data)
+    if owner_alive is not None:
+        return owner_alive
+    return not _is_lease_stale(data)
 
 
 def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -> bool:
@@ -163,26 +209,35 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
             return False
         if owner_token is not None and raw.get("owner_token") != owner_token:
             return False
-        path.unlink()
+        path.unlink(missing_ok=True)
     return True
 
 
-def _can_take_over(lease: dict[str, object]) -> tuple[bool, str]:
+def _can_take_over(
+    lease: dict[str, object],
+    *,
+    lease_path: Path | None = None,
+    lock_path: Path | None = None,
+) -> tuple[bool, str]:
     """Determine if the current process can take over a lease.
 
-    Returns (can_take_over, reason).
+    Checks scoped same-host process liveness *before* age-based takeover so a
+    live paused local orchestrator is never evicted by age.
     """
-    if _is_lease_stale(lease):
+    owner_alive = _probe_lease_owner(lease)
+    if owner_alive is True:
+        return False, "owner process is alive on this host"
+    if owner_alive is False:
+        return True, f"owner PID {lease.get('owner_pid')} is dead on this host"
+
+    fs_now: float | None = None
+    if lock_path is not None:
+        with contextlib.suppress(OSError):
+            fs_now = lock_path.stat().st_mtime
+
+    if _is_lease_stale(lease, lease_path=lease_path, fs_now=fs_now):
         return True, "heartbeat expired"
 
-    owner_host = lease.get("owner_host", "")
-    owner_pid = _parse_pid(lease.get("owner_pid", 0))
-
-    # Same host — check PID liveness.
-    if owner_host == platform.node() and owner_pid and not _is_pid_alive(owner_pid):
-        return True, f"owner PID {owner_pid} is dead on this host"
-
-    # Different host — can only rely on heartbeat staleness (already checked).
     return False, "lease is live"
 
 
@@ -197,39 +252,16 @@ def _read_yaml_mapping(path: Path) -> dict[str, object] | None:
     return raw if isinstance(raw, dict) else None
 
 
-def _lock_age_s(lock_path: Path) -> float:
-    return time.time() - lock_path.stat().st_mtime
-
-
-def _lease_lock_is_stale(lock_path: Path) -> bool:
-    lock_data = _read_yaml_mapping(_lease_lock_owner_path(lock_path))
-    if lock_data is None:
-        return _lock_age_s(lock_path) > LEASE_LOCK_TIMEOUT_S
-
-    owner_host = str(lock_data.get("owner_host", ""))
-    owner_pid = lock_data.get("owner_pid", 0)
-    if owner_host == platform.node() and owner_pid:
-        parsed_pid = _parse_pid(owner_pid)
-        if parsed_pid is None:
-            return True
-        return not _is_pid_alive(parsed_pid)
-
-    return _lock_age_s(lock_path) > LEASE_LOCK_STALE_S
-
-
-def _write_lease_lock_owner(path: Path, data: dict[str, object]) -> None:
-    with atomic_output_file(path, make_parents=True) as tmp:
-        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
-
-
 class _LeaseWriteLock:
-    """Serialize lease mutations across hosts using the shared mkdir lock."""
+    """Serialize lease mutations across hosts using the shared hardened mkdir lock."""
 
     def __init__(self, run_dir: Path) -> None:
         self._path = _lease_lock_path(run_dir)
-        self._owner_path = _lease_lock_owner_path(self._path)
-        self._token = secrets.token_hex(8)
         self._lease: MkdirLockLease | None = None
+
+    @property
+    def lock_path(self) -> Path:
+        return self._path
 
     def __enter__(self) -> Self:
         try:
@@ -237,42 +269,26 @@ class _LeaseWriteLock:
                 self._path,
                 timeout=LEASE_LOCK_TIMEOUT_S,
                 poll_interval=LEASE_LOCK_RETRY_S,
-                is_stale=_lease_lock_is_stale,
+                stale_after=LEASE_LOCK_STALE_S,
             )
         except MkdirLockTimeoutError as exc:
             msg = f"Timed out waiting for lease lock: {self._path}"
             raise CLIError(msg) from exc
-        try:
-            _write_lease_lock_owner(
-                self._owner_path,
-                {
-                    "owner_host": platform.node(),
-                    "owner_pid": os.getpid(),
-                    "owner_token": self._token,
-                    "acquired_at": _now_iso(),
-                },
-            )
-        except Exception:
-            release_mkdir_lock(self._path)
-            raise
         return self
 
     def __exit__(self, *exc: object) -> None:
         if self._lease is None:
             return
-        current = _read_yaml_mapping(self._owner_path)
-        if current is None or current.get("owner_token") != self._token:
-            return
-        with contextlib.suppress(FileNotFoundError):
-            self._owner_path.unlink()
         try:
-            release_mkdir_lock(self._path)
+            self._lease.release()
         except OSError:
             log.warning(
-                "Failed to release orchestrator lease mutation lock %s; stale-after will reclaim it",
+                "Failed to release orchestrator lease mutation lock %s",
                 self._path,
                 exc_info=True,
             )
+        finally:
+            self._lease = None
 
 
 def _owns_current_lease(path: Path, lease: dict[str, object]) -> bool:
@@ -295,10 +311,15 @@ def acquire_lease(
     path = _lease_path(run_dir)
 
     owner_token = secrets.token_hex(16)
-    with _LeaseWriteLock(run_dir):
+    ident = current_process_identity()
+    with _LeaseWriteLock(run_dir) as lock:
         raw = _read_yaml_mapping(path)
         if raw is not None and not force:
-            can_take, reason = _can_take_over(raw)
+            can_take, reason = _can_take_over(
+                raw,
+                lease_path=path,
+                lock_path=lock.lock_path,
+            )
             if not can_take:
                 owner_desc = (
                     f"{raw.get('owner_type', '?')} on {raw.get('owner_host', '?')} "
@@ -313,33 +334,47 @@ def acquire_lease(
 
         now = _now_iso()
         data: dict[str, object] = {
+            "lease_schema": LEASE_SCHEMA_VERSION,
             "owner_type": owner_type,
-            "owner_host": platform.node(),
-            "owner_pid": os.getpid(),
+            "owner_host": ident.host,
+            "owner_boot_id": ident.boot_id,
+            "owner_pidns": ident.pidns,
+            "owner_pid": ident.pid,
+            "owner_create_time": ident.create_time,
             "owner_token": owner_token,
             "started_at": now,
             "last_heartbeat_at": now,
+            "heartbeat_seq": 0,
             "command_summary": command_summary,
         }
 
         atomic_write_text(path, to_yaml_string(data), make_parents=True)
+        _remember_owned_lease(path, owner_token)
 
-    _remember_owned_lease(path, owner_token)
-
-    log.info("Acquired orchestrator lease: %s (PID %d)", path, os.getpid())
+    log.info("Acquired orchestrator lease: %s (PID %d)", path, ident.pid)
     return path
 
 
-def update_heartbeat(run_dir: Path) -> None:
-    """Update the heartbeat timestamp in the lease file."""
+def update_heartbeat(run_dir: Path) -> bool:
+    """Update the heartbeat timestamp and sequence counter in the lease file.
+
+    Returns ``True`` when the lease is still owned by this process and was
+    refreshed, or ``False`` when the lease is missing or owned by another token.
+    """
     path = _lease_path(run_dir)
     with _LeaseWriteLock(run_dir):
         raw = _read_yaml_mapping(path)
         if raw is None or not _owns_current_lease(path, raw):
-            return
+            return False
 
         raw["last_heartbeat_at"] = _now_iso()
+        prev_seq = raw.get("heartbeat_seq", 0)
+        if isinstance(prev_seq, int) and not isinstance(prev_seq, bool):
+            raw["heartbeat_seq"] = prev_seq + 1
+        else:
+            raw["heartbeat_seq"] = 1
         atomic_write_text(path, to_yaml_string(raw), make_parents=True)
+        return True
 
 
 def release_lease(run_dir: Path) -> None:
@@ -350,28 +385,58 @@ def release_lease(run_dir: Path) -> None:
             raw = _read_yaml_mapping(path)
             if raw is None or not _owns_current_lease(path, raw):
                 return
-            path.unlink()
+            path.unlink(missing_ok=True)
             log.info("Released orchestrator lease: %s", path)
     finally:
         _forget_owned_lease(path)
 
 
 class LeaseHeartbeat:
-    """Background thread that updates the lease heartbeat periodically.
+    """Background thread that updates the lease heartbeat and detects lease loss.
 
     Usage::
 
-        with LeaseHeartbeat(run_dir):
+        with LeaseHeartbeat(run_dir, on_lease_lost=abort_callback) as hb:
             # ... orchestration work ...
     """
 
-    def __init__(self, run_dir: Path, interval: int = HEARTBEAT_INTERVAL_S) -> None:
+    def __init__(
+        self,
+        run_dir: Path,
+        interval: float = HEARTBEAT_INTERVAL_S,
+        *,
+        on_lease_lost: Callable[[str], None] | None = None,
+        stale_threshold_s: float = STALE_THRESHOLD_S,
+    ) -> None:
         self._run_dir = run_dir
-        self._interval = interval
+        self._interval = float(interval)
+        self._stale_threshold_s = float(stale_threshold_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._callback_lock = threading.Lock()
+        self._on_lease_lost: Callable[[str], None] | None = on_lease_lost
+        self._callback_invoked = False
+        self.lost_event = threading.Event()
+        self.lost_reason: str | None = None
+        self._last_success_mono: float = time.monotonic()
+
+    def set_on_lease_lost(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the lease-loss callback.
+
+        If the lease was already lost before *callback* was installed, invokes
+        *callback* immediately so no early loss is missed.
+        """
+        invoke_reason: str | None = None
+        with self._callback_lock:
+            self._on_lease_lost = callback
+            if callback is not None and self.lost_event.is_set() and not self._callback_invoked:
+                self._callback_invoked = True
+                invoke_reason = self.lost_reason or "orchestrator lease lost"
+        if callback is not None and invoke_reason is not None:
+            self._invoke_callback(callback, invoke_reason)
 
     def start(self) -> None:
+        self._last_success_mono = time.monotonic()
         self._thread = threading.Thread(
             target=self._heartbeat_loop,
             daemon=True,
@@ -389,12 +454,55 @@ class LeaseHeartbeat:
         """Return whether the heartbeat thread is alive."""
         return self._thread is not None and self._thread.is_alive()
 
+    def _invoke_callback(self, callback: Callable[[str], None], reason: str) -> None:
+        try:
+            callback(reason)
+        except Exception:
+            log.exception("Lease-loss callback failed for %s", self._run_dir)
+
+    def _mark_lost(self, reason: str) -> None:
+        callback: Callable[[str], None] | None = None
+        with self._callback_lock:
+            if self.lost_event.is_set():
+                return
+            self.lost_reason = reason
+            self.lost_event.set()
+            if self._on_lease_lost is not None and not self._callback_invoked:
+                self._callback_invoked = True
+                callback = self._on_lease_lost
+        log.error("Orchestrator lease lost for %s: %s", self._run_dir, reason)
+        if callback is not None:
+            self._invoke_callback(callback, reason)
+
     def _heartbeat_loop(self) -> None:
-        while not self._stop.wait(self._interval):
+        max_failure_window = max(self._interval, self._stale_threshold_s - self._interval)
+        retry_delay = min(self._interval, max(0.05, self._interval / 4.0))
+        in_retry = False
+
+        while not self._stop.wait(retry_delay if in_retry else self._interval):
             try:
-                update_heartbeat(self._run_dir)
-            except Exception:
-                log.exception("Failed to update lease heartbeat")
+                still_owned = update_heartbeat(self._run_dir)
+            except Exception as exc:
+                elapsed = time.monotonic() - self._last_success_mono
+                if elapsed >= max_failure_window:
+                    self._mark_lost(
+                        f"heartbeat refresh failed for {elapsed:.1f}s (last error: {exc})"
+                    )
+                    return
+                log.warning(
+                    "Failed to update lease heartbeat for %s (retrying; %.1fs since last success)",
+                    self._run_dir,
+                    elapsed,
+                    exc_info=True,
+                )
+                in_retry = True
+                continue
+
+            if not still_owned:
+                self._mark_lost("orchestrator lease was removed or taken over by another process")
+                return
+            self._last_success_mono = time.monotonic()
+            in_retry = False
 
     def __enter__(self) -> Self:
         self.start()

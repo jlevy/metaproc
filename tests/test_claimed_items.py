@@ -82,3 +82,30 @@ class TestStepClaimLock:
 
         with pytest.raises(ClaimLockTimeoutError):
             claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL")
+
+    def test_clear_claimed_items_serializes_with_step_claim_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("metaproc.io.claimed_items.CLAIM_LOCK_TIMEOUT_S", 0.05)
+        monkeypatch.setattr("metaproc.io.claimed_items.CLAIM_LOCK_POLL_S", 0.01)
+        assert claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL") is True
+
+        lock_path = self._lock_path(tmp_path, "generate-record")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.mkdir()
+        try:
+            with pytest.raises(ClaimLockTimeoutError):
+                clear_claimed_items(tmp_path, "generate-record", worker_id="0")
+        finally:
+            lock_path.rmdir()
+
+    def test_read_claimed_items_handles_concurrent_file_deletion(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL") is True
+
+        def missing(_path: Path) -> object:
+            raise FileNotFoundError("deleted concurrently")
+
+        monkeypatch.setattr("metaproc.io.claimed_items.read_yaml_file", missing)
+        assert read_claimed_items(tmp_path, "generate-record", worker_id="0") is None

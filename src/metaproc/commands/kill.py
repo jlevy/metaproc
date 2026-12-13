@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import signal as signal_mod
 import sys
 import time
@@ -17,6 +16,16 @@ import typer
 from metaproc.cli import app, get_output
 from metaproc.io import read_yaml_file
 from metaproc.io.orchestrator_lease import clear_orchestrator_lease
+from metaproc.io.process_liveness import (
+    PROCESS_CREATE_TIME_TOLERANCE_S,
+    is_local_pid_alive,
+    local_boot_id,
+    local_host,
+    local_pidns,
+    parse_float,
+    parse_pid,
+    process_create_time,
+)
 from metaproc.output import OutputFormat
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
 from metaproc.runpool.kill import KillResult, kill_pool
@@ -81,16 +90,28 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     owner_host = str(raw.get("owner_host") or "")
     owner_pid = _parse_pid(raw.get("owner_pid"))
     owner_token = str(raw.get("owner_token") or "")
-    if owner_host != platform.node():
+    raw_boot_id = raw.get("owner_boot_id")
+    owner_boot_id = raw_boot_id if isinstance(raw_boot_id, str) and raw_boot_id else None
+    raw_pidns = raw.get("owner_pidns")
+    owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
+    owner_create_time = parse_float(raw.get("owner_create_time"))
+
+    effective_sig = "SIGKILL" if force else sig
+    if (
+        owner_host != local_host()
+        or (owner_boot_id is not None and owner_boot_id != local_boot_id())
+        or (owner_pidns is not None and owner_pidns != local_pidns())
+    ):
         return {
             "scope": "orchestrator",
             "status": "remote_orchestrator",
             "owner_host": owner_host,
             "owner_pid": owner_pid,
-            "signal_sent": "SIGKILL" if force else sig,
+            "signal_sent": effective_sig,
             "lease_cleared": False,
             "message": (
-                "No local runpool exists, and the orchestrator lease belongs to a different host."
+                "No local runpool exists, and the orchestrator lease belongs to a different "
+                "host, boot session, or PID namespace."
             ),
         }
     if owner_pid is None:
@@ -99,16 +120,36 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
             "status": "missing_owner_pid",
             "owner_host": owner_host,
             "owner_pid": None,
-            "signal_sent": "SIGKILL" if force else sig,
+            "signal_sent": effective_sig,
             "lease_cleared": False,
             "message": "No local runpool exists, and the orchestrator lease has no PID.",
         }
 
-    effective_sig = "SIGKILL" if force else sig
+    # Refuse to signal a recycled PID whose process creation time no longer matches.
+    if owner_create_time is not None:
+        actual_create_time = process_create_time(owner_pid)
+        if (
+            actual_create_time is not None
+            and abs(actual_create_time - owner_create_time) > PROCESS_CREATE_TIME_TOLERANCE_S
+        ):
+            lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
+            return {
+                "scope": "orchestrator",
+                "status": "already_exited",
+                "owner_host": owner_host,
+                "owner_pid": owner_pid,
+                "signal_sent": effective_sig,
+                "lease_cleared": lease_cleared,
+                "message": (
+                    "Orchestrator PID was recycled by a newer process; skipped signaling and "
+                    "cleared the stale lease."
+                ),
+            }
+
     os_sig = signal_mod.SIGKILL if force else _parse_signal(effective_sig)
     status = _send_signal(owner_pid, os_sig)
     if status == "signaled":
-        status = _wait_for_exit(owner_pid)
+        status = _wait_for_exit(owner_pid, create_time=owner_create_time)
     lease_cleared = status in {"terminated", "already_exited"} and clear_orchestrator_lease(
         run_dir, owner_token=owner_token or None
     )
@@ -125,14 +166,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
 
 
 def _parse_pid(value: Any) -> int | None:
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            return None
-    return None
+    return parse_pid(value)
 
 
 def _parse_signal(value: str) -> signal_mod.Signals:
@@ -152,15 +186,11 @@ def _send_signal(pid: int, sig: signal_mod.Signals) -> str:
     return "signaled"
 
 
-def _wait_for_exit(pid: int) -> str:
+def _wait_for_exit(pid: int, *, create_time: float | None = None) -> str:
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not is_local_pid_alive(pid, create_time=create_time):
             return "terminated"
-        except PermissionError:
-            return "permission_denied"
         time.sleep(0.2)
     return "still_running"
 

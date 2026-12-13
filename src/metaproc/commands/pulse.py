@@ -26,12 +26,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-import psutil
 import typer
 
 from metaproc import paths as paths_mod
 from metaproc.cli import app
 from metaproc.io import read_yaml_file
+from metaproc.io.orchestrator_lease import is_orchestrator_alive
+from metaproc.io.process_liveness import parse_pid
 
 # Pool-event names that signal a halt/failure worth surfacing in recent_halts.
 _HALT_EVENTS = frozenset({"step_fail", "item_fail", "process_failed", "host_suspended"})
@@ -123,12 +124,15 @@ def gather_pulse(run_dir: Path) -> PulseMetrics:
     orch_state = "dead"
     lease = state / paths_mod.ORCHESTRATOR_LEASE_FILE
     if lease.exists():
-        data = read_yaml_file(lease) or {}
-        raw_pid = data.get("owner_pid")
-        orch_pid = raw_pid if isinstance(raw_pid, int) else None
-        hb_age_s = _iso_age_s(data.get("last_heartbeat_at"))
-        if orch_pid is not None and psutil.pid_exists(orch_pid):
-            orch_state = "alive"
+        try:
+            data = read_yaml_file(lease) or {}
+        except FileNotFoundError:
+            data = {}
+        if isinstance(data, dict):
+            orch_pid = parse_pid(data.get("owner_pid"))
+            hb_age_s = _iso_age_s(data.get("last_heartbeat_at"))
+            if is_orchestrator_alive(run_dir):
+                orch_state = "alive"
 
     done: int | None = None
     total: int | None = None

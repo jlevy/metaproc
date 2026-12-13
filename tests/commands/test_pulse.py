@@ -226,3 +226,37 @@ def test_resolve_batch_single_run_dir_falls_through(tmp_path: Path) -> None:
 def test_resolve_batch_nonexistent_returns_empty(tmp_path: Path) -> None:
     matches = _resolve_batch_run_dirs(tmp_path / "does-not-exist")
     assert matches == []
+
+
+def test_gather_pulse_uses_scoped_liveness_and_rejects_boolean_pid(tmp_path: Path) -> None:
+    import os  # noqa: PLC0415 -- local PID collision test
+    from datetime import UTC, datetime  # noqa: PLC0415 -- fresh heartbeat fixture
+
+    run = tmp_path / "run"
+    state = run / ".state"
+    state.mkdir(parents=True)
+
+    # 1. Boolean owner_pid must never be coerced to PID 1.
+    (state / "orchestrator-lease.yaml").write_text(
+        "owner_pid: true\nlast_heartbeat_at: '2020-01-01T00:00:00'\n",
+        encoding="utf-8",
+    )
+    m = gather_pulse(run)
+    assert m.orch_pid is None
+    assert m.orch_state == "dead"
+
+    # 2. Stale remote lease whose PID happens to collide with our local PID is still dead.
+    (state / "orchestrator-lease.yaml").write_text(
+        f"owner_host: remote-worker.example\nowner_pid: {os.getpid()}\n"
+        "last_heartbeat_at: '2020-01-01T00:00:00'\n",
+        encoding="utf-8",
+    )
+    assert gather_pulse(run).orch_state == "dead"
+
+    # 3. Fresh remote lease with a PID that does not exist locally is still alive.
+    fresh = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    (state / "orchestrator-lease.yaml").write_text(
+        f"owner_host: remote-worker.example\nowner_pid: 2147483647\nlast_heartbeat_at: '{fresh}'\n",
+        encoding="utf-8",
+    )
+    assert gather_pulse(run).orch_state == "alive"
