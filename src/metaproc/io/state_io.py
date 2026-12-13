@@ -30,6 +30,7 @@ from metaproc.models.runtime import (
     InputBindingsRecord,
     ManualAckRecord,
     OutputFailure,
+    RepeatRecord,
     ResultRecord,
     StatusRecord,
     TaskAttemptAnomaliesRecord,
@@ -43,6 +44,7 @@ from metaproc.paths import (
     INPUT_BINDINGS_FILE,
     MANUAL_ACK_FILE,
     POOL_STATUS_FILE,
+    REPEAT_FILE,
     RESULT_FILE,
     RUN_PLAN_FILE,
     STATE_DIR,
@@ -87,6 +89,17 @@ def write_status_at(state_dir: Path, record: StatusRecord) -> Path:
 
 def write_attempt_at(state_dir: Path, record: AttemptRecord) -> Path:
     return _write_record_at(state_dir, ATTEMPT_FILE, record.model_dump(exclude_none=True))
+
+
+def write_repeat_at(state_dir: Path, record: RepeatRecord) -> Path:
+    return _write_record_at(state_dir, REPEAT_FILE, record.model_dump(mode="json", by_alias=True))
+
+
+def read_repeat_at(state_dir: Path) -> RepeatRecord | None:
+    path = state_dir / REPEAT_FILE
+    if not path.exists():
+        return None
+    return RepeatRecord.model_validate(read_yaml_file(path))
 
 
 def write_result_at(state_dir: Path, record: ResultRecord) -> Path:

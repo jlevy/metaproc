@@ -800,6 +800,7 @@ fan-out dispatch.
 | `handler` | code | file-relative Python callable (`file.py:function`) |
 | `command` | code | shell command string (subprocess) |
 | `for_each` | agent, code, composite | items-file-driven fan-out declaration |
+| `repeat` | scalar agent, code | [Sequential iterations](#sequential-iterations) bounded by count or elapsed time |
 | `inputs` | all | declared input artifact contracts |
 | `outputs` | all | declared output artifact contracts |
 | `output_root` | agent, code, manual | per-step output root override |
@@ -809,6 +810,57 @@ fan-out dispatch.
 | `max_budget_usd` | agent | per-step spending cap (passed to CLI as `--max-budget-usd`) |
 | `token_budget` | agent | per-step token budget (`.process.md` config field, no CLI flag equivalent) |
 | `reuse_policy` | all | `validated_outputs`, `exact_inputs`, or `never` |
+
+### Sequential iterations
+
+Use `repeat` when one invocation refines the files left by its predecessor.
+Each iteration runs the same scalar step in the same workspace.
+Ordinary downstream steps wait for the loop to finish and see the final output paths.
+
+```yaml
+steps:
+  - id: refine
+    mode: agent
+    repeat:
+      max_iterations: 5
+      max_duration_s: 1800
+      until: decision
+    prompt_prefix: |
+      Pass {{step.iteration}}. Review any existing draft and improve it.
+      Write the new draft and a boolean done field to {{run.dir}}/draft.json.
+    outputs:
+      decision: {path: "{{run.dir}}/draft.json", kind: file, format: json}
+  - id: publish
+    mode: code
+    needs: [refine]
+    handler: "handlers.py:publish"
+    inputs:
+      draft: {ref: refine.decision}
+```
+
+At least one positive integer bound is required.
+The first bound reached ends the loop.
+The optional `until` names a required, unconditional JSON file output.
+Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
+Only a boolean `true` ends the loop early.
+A missing or malformed decision fails the step.
+Reaching a bound still permits downstream work with the last valid result, even when
+`done` is false. A consumer that needs convergence should check the decision itself.
+
+Use `{{step.iteration}}` in the prompt or step environment and
+`context["step.iteration"]` in a Python handler.
+The value is a decimal string starting at one.
+Keep the declared output paths stable.
+A workflow that needs previous versions can save a separate copy for each iteration.
+The loop records attempt history and progress, without copying the workspace.
+
+`max_duration_s` starts when the step first enters the loop.
+It controls admission of the next iteration.
+An admitted iteration can finish, including its ordinary retries, and can exceed the
+duration. Allow time for finalization when sizing an external job.
+Retries retain their iteration number.
+A terminal failure blocks dependent steps under the usual failure policy.
+See [resuming a loop](metaproc-operator-reference.md#resuming-a-loop).
 
 ## 7. Analysis Reference Profile
 

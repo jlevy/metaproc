@@ -175,6 +175,7 @@ from metaproc.engine.placeholders import (
 )
 from metaproc.engine.preflight import run_preflight
 from metaproc.engine.process_scope import expand_process_vars, is_dep_ref
+from metaproc.engine.repeat import repeat_decision, repeat_finished, run_repeated
 from metaproc.engine.resource_finalization import finalize_run_resources
 from metaproc.engine.resource_sampling import (
     record_code_usage,
@@ -2460,6 +2461,12 @@ def _is_step_completed(
             step_id=step_id,
             item_key=None,
         )
+    if (
+        step is not None
+        and step.repeat is not None
+        and not repeat_finished(paths_mod.step_task_state_dir(run_dir, step_id), record)
+    ):
+        return False
     if record is not None and record.state == "completed":
         decision = "step status.yaml"
 
@@ -2615,6 +2622,9 @@ def _invalidate_downstream(
             status_paths.extend(_child_scope_status_paths(run_dir / step_id))
 
         step_invalidated = False
+        repeat_file = step_state / paths_mod.REPEAT_FILE
+        if repeat_file.exists():
+            status_paths.append(repeat_file)
         for status_path in status_paths:
             stale_path = status_path.with_suffix(".yaml.stale")
             status_path.rename(stale_path)
@@ -2940,6 +2950,8 @@ async def _execute_code_step(
             )
             return False
 
+    output_paths = resolve_record_output_paths(effective_outputs, variables)
+    done = repeat_decision(target.repeat, output_paths, artifact_dir)
     completed = mark_completed_at(state_dir, running_record=running_record)
     write_result_at(
         state_dir,
@@ -2949,7 +2961,8 @@ async def _execute_code_step(
             attempt_id=completed.attempt_id,
             state="completed",
             validated=True,
-            outputs=resolve_record_output_paths(effective_outputs, variables),
+            outputs=output_paths,
+            repeat_done=done,
             published_at=_now_iso(),
             step_hash=step_hash,
             item_inputs=item_inputs,
@@ -3649,6 +3662,10 @@ async def _execute_agent_step(
         prompt_paths=target.prompt_paths,
     )
 
+    if target.repeat:
+        log_path = log_path.with_name(
+            f"{log_path.stem}-pass{step_vars['step.iteration']}{log_path.suffix}"
+        )
     allowed_runtime = collect_step_runtime_placeholders(step_def)
     optional_unset = {name for name in spec.optional_input_names if name not in step_vars}
     enforce_no_unresolved_placeholders(
@@ -3763,6 +3780,8 @@ async def _execute_agent_step(
             # inline prompt contents (notably codex-cli) must receive a real, readable path;
             # a synthetic placeholder makes the run fail before dispatch.
             ts = datetime.now(tz=UTC).strftime("%H%M%S")
+            if target.repeat:
+                ts += f"-pass{step_vars['step.iteration']}"
             prompt_file = logs_dir / f"prompt-{step_id}-attempt{attempt}-{ts}.txt"
             attempt_prompt = append_output_failure_feedback(
                 resolved_prompt, output_failure_feedback
@@ -4295,6 +4314,8 @@ async def _execute_agent_step(
     finally:
         auth_events.close()
 
+    output_paths = resolve_record_output_paths(effective_outputs, step_vars)
+    done = repeat_decision(target.repeat, output_paths, artifact_dir)
     completed = mark_completed_at(
         state_dir, running_record=running_record, anomalies=accepted_anomalies
     )
@@ -4306,7 +4327,8 @@ async def _execute_agent_step(
             attempt_id=completed.attempt_id,
             state="completed",
             validated=True,
-            outputs=resolve_record_output_paths(effective_outputs, step_vars),
+            outputs=output_paths,
+            repeat_done=done,
             published_at=_now_iso(),
             step_hash=step_hash,
         ),
@@ -6347,24 +6369,43 @@ async def _orchestrate(
                 out.progress(f"  Step '{member_id}': FAILED")
             return step_id, not failed_members
 
-        success = await _execute_step(
-            spec=spec,
-            step_map=collection_step_map,
-            chains_by_member=collection_chains_by_member,
-            step_def=step_def,
-            target=target,
-            variables=variables,
-            process_path=process_path,
-            process_dir=process_dir,
-            run_dir=run_dir,
-            run_id=run_id,
-            scope_path=scope_path,
-            execution_context=execution_context,
-            scope_execution_profile=scope_execution_profile,
-            peer_allowed_targets=peer_allowed_targets,
-            events=events,
-            out=out,
-        )
+        async def execute(iteration: int | None = None) -> bool:
+            bindings = (
+                variables if iteration is None else {**variables, "step.iteration": str(iteration)}
+            )
+            return await _execute_step(
+                spec=spec,
+                step_map=collection_step_map,
+                chains_by_member=collection_chains_by_member,
+                step_def=step_def,
+                target=target,
+                variables=bindings,
+                process_path=process_path,
+                process_dir=process_dir,
+                run_dir=run_dir,
+                run_id=run_id,
+                scope_path=scope_path,
+                execution_context=execution_context,
+                scope_execution_profile=scope_execution_profile,
+                peer_allowed_targets=peer_allowed_targets,
+                events=events,
+                out=out,
+            )
+
+        if target.repeat is None:
+            success = await execute()
+        else:
+            success = await run_repeated(
+                target,
+                run_dir=run_dir,
+                run_id=run_id,
+                step_hash=fingerprint_step(target),
+                outputs_valid=lambda: (
+                    not _declared_output_errors(target.outputs, variables, run_dir)
+                ),
+                execute=execute,
+                progress=out.progress,
+            )
 
         elapsed = time.monotonic() - step_start
         if success:

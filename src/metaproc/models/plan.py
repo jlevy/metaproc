@@ -14,6 +14,7 @@ from metaproc.models.authored import (
     DispatchBreaker,
     IOSpec,
     ParseConfig,
+    RepeatPolicy,
     RetryPolicy,
     StepSpend,
     ValueType,
@@ -70,6 +71,7 @@ class ResolvedStep(BaseModel):
     prompt_paths: list[str] = Field(default_factory=list)
     reuse_policy: str | None = None
     fan_out: FanOut | None = None
+    repeat: RepeatPolicy | None = None
     handler: str | None = None
     command: str | None = None
     with_: dict[str, str] = Field(default_factory=dict, alias="with")

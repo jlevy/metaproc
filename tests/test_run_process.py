@@ -5552,6 +5552,42 @@ class TestNonFanOutContentRetry:
         calls = len(counter.read_text()) if counter.exists() else 0
         return result, status, calls, target, observed_prompts
 
+    def test_repeat_keeps_a_content_retry_inside_the_same_iteration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+        spec = self._write_process(tmp_path, "")
+        spec.write_text(
+            spec.read_text().replace(
+                "prompt_prefix: write the thing",
+                "repeat: {max_iterations: 2}\n      prompt_prefix: pass {{step.iteration}}",
+            )
+        )
+        prompts: list[str] = []
+        self._register_adapter(monkeypatch, tmp_path / "counter", observed_prompts=prompts)
+        run = tmp_path / "runs" / "repeat-agent"
+        result = CliRunner().invoke(
+            app,
+            [
+                "run-process",
+                str(spec),
+                "--var",
+                f"RUNS_DIR={run.parent}",
+                "--var",
+                f"RUN_ID={run.name}",
+                "--var",
+                f"TARGET_PATH={run / 'thing.md'}",
+            ],
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert [prompt.splitlines()[0] for prompt in prompts] == ["pass 1", "pass 1", "pass 2"]
+        history = read_attempt_history_at(_task_state_dir_for(run, "write-thing"))
+        assert [record.disposition for record in history] == [
+            AttemptDisposition.retryable,
+            AttemptDisposition.succeeded,
+            AttemptDisposition.succeeded,
+        ]
+
     def test_missing_output_is_retried_and_the_second_attempt_succeeds(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -575,6 +575,24 @@ Use `--from <step> --force` to re-run the consumer and its downstream after edit
 generated runbook in place.
 `--from` alone only narrows the walk: a completed step it selects is still reused.
 
+### Resuming a loop
+
+Run `run-process` with the same run ID to resume a
+[repeated step](metaproc-design.md#sequential-iterations).
+Use `--only STEP` on that command to select the loop alone.
+A standalone `run-step` cannot advance a loop.
+
+The step’s `.state/tasks/<step>/repeat.yaml` records its original start time, successful
+iteration count, last counted attempt ID and, at completion, the stop reason.
+An interruption after a result was committed but before the checkpoint was saved counts
+that result once on resume.
+A failed iteration resumes at the same number while time remains.
+Time spent paused counts against the duration.
+If the deadline has passed and the latest attempt failed, the loop fails.
+A result from an earlier attempt could refer to files the failed attempt changed.
+Inspect the attempt history before deciding how to recover.
+A forced rerun or a changed loop definition starts a fresh loop.
+
 ### When a collected input changes
 
 A step that declares a `collect:` input is handed a fan-in document that the

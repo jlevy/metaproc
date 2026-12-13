@@ -43,7 +43,7 @@ ALLOWLIST: dict[tuple[str, int], str] = {
     ),
     # Template-placeholder fallback: the key is an arbitrary template
     # variable name, not a fixed env var, so the call is genuinely dynamic.
-    ("src/metaproc/engine/placeholders.py", 84): "template {{key}} dynamic env fallback",
+    ("src/metaproc/engine/placeholders.py", 85): "template {{key}} dynamic env fallback",
 }
 
 

@@ -1315,6 +1315,7 @@ def build_plan(
                 ),
                 reuse_policy=step.reuse_policy or spec.defaults.reuse_policy,
                 fan_out=fan_out,
+                repeat=step.repeat,
                 handler=step.handler,
                 command=step.command,
                 with_=dict(step.with_ or {}),  # pyright: ignore[reportCallIssue]  # Pydantic populate_by_name: field name accepted at runtime; `with` alias is Python keyword

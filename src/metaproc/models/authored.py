@@ -645,6 +645,22 @@ class ForEach(BaseModel):
 # ── ProcessStep (unified) ───────────────────────────────────────
 
 
+class RepeatPolicy(BaseModel):
+    """Sequential successful passes over one scalar step. Either limit can end the loop."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
+
+    max_iterations: int | None = Field(default=None, gt=0)
+    max_duration_s: int | None = Field(default=None, gt=0)
+    until: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def bounded(self) -> RepeatPolicy:
+        if self.max_iterations is None and self.max_duration_s is None:
+            raise ValueError("repeat requires max_iterations or max_duration_s")
+        return self
+
+
 class ProcessStep(BaseModel):
     """A single step in a process — supports all four modes."""
 
@@ -675,8 +691,9 @@ class ProcessStep(BaseModel):
     handler: str | None = None
     command: str | None = None
 
-    # fan-out
+    # Parallel or sequential repetition
     for_each: ForEach | None = None
+    repeat: RepeatPolicy | None = None
 
     # IO contracts
     inputs: dict[str, IOSpec] = Field(default_factory=dict)
@@ -725,6 +742,22 @@ class ProcessStep(BaseModel):
     @model_validator(mode="after")
     def validate_step_contract(self) -> ProcessStep:
         """Validate mode-specific field requirements."""
+        if self.repeat is not None:
+            if self.mode not in {"agent", "code"} or self.for_each is not None:
+                raise ValueError(f"step '{self.id}': repeat requires a scalar agent or code step")
+            if self.repeat.until is not None:
+                signal = self.outputs.get(self.repeat.until)
+                if (
+                    signal is None
+                    or not signal.path
+                    or signal.kind != "file"
+                    or signal.format != "json"
+                    or signal.optional
+                    or signal.condition is not None
+                ):
+                    raise ValueError(
+                        f"step '{self.id}': repeat.until must name a required, unconditional JSON file output"
+                    )
         if self.mode == "composite" and not self.uses:
             msg = f"step '{self.id}': composite mode requires 'uses'"
             raise ValueError(msg)
