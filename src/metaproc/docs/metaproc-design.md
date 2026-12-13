@@ -843,7 +843,12 @@ The first bound reached ends the loop.
 The optional `until` names a required, unconditional JSON file output.
 Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
 Only a boolean `true` ends the loop early.
+Write the decision on every attempt, including a retry.
 A missing or malformed decision fails the step.
+Metaproc also rejects a file left unchanged by the attempt, so a failed attempt’s
+decision cannot end a later pass.
+It detects a rewrite by comparing file identity, size and timestamps before and after
+the attempt. Keep one writer for that path.
 Reaching a bound still permits downstream work with the last valid result, even when
 `done` is false. A consumer that needs convergence should check the decision itself.
 

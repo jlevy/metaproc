@@ -10,11 +10,15 @@ from typer.testing import CliRunner
 
 from metaproc.cli import app
 from metaproc.engine import repeat
+from metaproc.engine.dep_state import compute_step_state, infer_dep_states
 from metaproc.io import read_yaml_file
 from metaproc.io.state_io import read_attempt_history_at, write_repeat_at
 from metaproc.models.authored import ProcessStep
-from metaproc.models.runtime import RepeatRecord
+from metaproc.models.plan import ResolvedDep
+from metaproc.models.runtime import RepeatRecord, StepState
 from metaproc.paths import step_task_state_dir
+from metaproc.runtime_projection import scan_task_output_projection
+from metaproc.viz_loader import load_plan_bundle_from_run
 
 _PROCESS = """\
 ---
@@ -39,18 +43,28 @@ process:
 """
 
 _HANDLERS = """\
+import gzip
 import json
 from pathlib import Path
 
 def refine(context, step):
     base = Path(context["RUNS_DIR"])
-    i = int(context["step.iteration"])
+    i = int(context.get("step.iteration", 1))
     with (base / "calls").open("a") as fh:
         fh.write(str(i))
     if (base / f"fail-{i}").exists():
         raise ValueError("interrupted")
     done = "false" if (base / "invalid").exists() else i == 2
-    (base / "r1" / "decision.json").write_text(json.dumps({"done": done, "value": i}))
+    if (base / "no-write").exists():
+        return
+    decision = base / "r1" / "decision.json"
+    data = json.dumps({"done": done, "value": i}).encode()
+    if (base / "compress").exists():
+        decision.with_suffix(".json.gz").write_bytes(gzip.compress(data))
+    else:
+        decision.write_bytes(data)
+    if (base / "fail-after-write").exists():
+        raise ValueError("interrupted after write")
 
 def publish(context, step):
     base = Path(context["RUNS_DIR"])
@@ -233,3 +247,82 @@ def test_recovery_cannot_publish_a_missing_last_output(
     (job.run / "decision.json").unlink()
     job.launch()
     assert job.calls == "11P"
+
+
+def test_preview_does_not_accept_intermediate_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = Workflow(tmp_path)
+    interrupt_checkpoint(job, monkeypatch, 1)
+    task = scan_task_output_projection(job.run).tasks[0]
+    assert task.state == "pending"
+    assert not task.accepted_outputs
+    assert task.unaccepted_outputs[0].reason == "task-not-successful"
+    job.launch()
+    task = next(t for t in scan_task_output_projection(job.run).tasks if t.key.step_id == "refine")
+    assert task.state == "completed"
+    assert [output.name for output in task.accepted_outputs] == ["decision"]
+
+
+def test_unfinished_output_is_not_a_present_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = Workflow(tmp_path)
+    interrupt_checkpoint(job, monkeypatch, 1)
+    bundle = load_plan_bundle_from_run(job.run)
+    assert bundle is not None
+    bundle.plan.deps["draft"] = ResolvedDep(
+        path=str(job.run / "decision.json"), produced_by="refine.decision"
+    )
+    assert infer_dep_states(bundle.plan, job.run)["draft"] == "missing"
+    job.launch()
+    assert infer_dep_states(bundle.plan, job.run)["draft"] == "present"
+
+
+def test_removing_repeat_leaves_an_ordinary_step_current(tmp_path: Path) -> None:
+    job = Workflow(tmp_path)
+    job.launch()
+    job.path.write_text(_PROCESS.replace("      repeat: POLICY\n", ""))
+    job.launch()
+    bundle = load_plan_bundle_from_run(job.run)
+    assert bundle is not None
+    assert compute_step_state(job.run, bundle.plan, "refine") == StepState.current
+
+
+def test_cannot_use_a_decision_from_a_failed_attempt(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 1, until: decision}")
+    marker = tmp_path / "fail-after-write"
+    marker.touch()
+    job.launch(failure=True)
+    marker.unlink()
+    (tmp_path / "no-write").touch()
+    job.launch(failure=True)
+    assert job.calls == "11"
+
+
+@pytest.mark.parametrize("replacement", ["{}", '{"done": false}'])
+def test_resume_rechecks_interrupted_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 3, until: decision}")
+    interrupt_checkpoint(job, monkeypatch, 2)
+    (job.run / "decision.json").write_text(replacement)
+    job.launch()
+    assert job.calls == "122P"
+
+
+def test_only_rechecks_completed_decision(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 3, until: decision}")
+    job.launch()
+    (job.run / "decision.json").write_text("{}")
+    job.launch("--only", "publish", failure=True)
+    assert job.calls == "12P"
+    job.launch()
+    assert job.calls == "12P12P"
+
+
+def test_compressed_decision_can_end_loop(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 3, until: decision}")
+    (tmp_path / "compress").touch()
+    job.launch("--only", "refine")
+    assert job.calls == "12"

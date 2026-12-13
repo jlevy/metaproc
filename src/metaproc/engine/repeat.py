@@ -9,16 +9,18 @@ from pathlib import Path
 from pydantic import BaseModel, StrictBool
 from ruamel.yaml import YAMLError
 
+from metaproc.engine.placeholders import resolve_templates
 from metaproc.engine.validation import resolve_output_fpath
 from metaproc.errors import CLIError
+from metaproc.io import ArtifactPath, resolve_existing_artifact
 from metaproc.io.state_io import (
+    compute_item_dir,
     read_repeat_at,
     read_result_at,
     read_status_at,
     validate_result_attempt_identity_at,
     write_repeat_at,
 )
-from metaproc.models.authored import RepeatPolicy
 from metaproc.models.plan import ResolvedStep
 from metaproc.models.runtime import RepeatRecord, ResultRecord, StatusRecord
 from metaproc.paths import step_task_state_dir
@@ -28,19 +30,61 @@ class _Decision(BaseModel):
     done: StrictBool
 
 
-def repeat_decision(
-    policy: RepeatPolicy | None, outputs: dict[str, str], artifact_dir: Path | None
-) -> bool | None:
-    """Read the decision while the attempt is still running, before committing its result."""
-    if policy is None or policy.until is None:
+def decision_path(target: ResolvedStep, variables: dict[str, str]) -> Path | None:
+    """Use the same logical path and base directory as ordinary output validation."""
+    if target.repeat is None or target.repeat.until is None:
+        return None
+    template = target.outputs[target.repeat.until].path
+    assert template is not None  # Checked by ProcessStep.
+    return resolve_output_fpath(
+        resolve_templates(template, variables),
+        compute_item_dir(target.outputs, variables) or Path.cwd(),
+    )
+
+
+type DecisionStamp = tuple[int, int, int, int, int]
+
+
+def decision_stamp(path: Path | None) -> DecisionStamp | None:
+    """Notice replacement or an in-place rewrite, even if the boolean stays the same."""
+    if path is None:
         return None
     try:
-        path = resolve_output_fpath(outputs[policy.until], artifact_dir or Path.cwd())
-        return _Decision.model_validate_json(path.read_bytes()).done
-    except (KeyError, ValueError, OSError) as exc:
+        stat = resolve_existing_artifact(path).stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise CLIError(f"Cannot inspect repeat.until output {path}: {exc}") from exc
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _read_decision(path: Path) -> bool:
+    with ArtifactPath(resolve_existing_artifact(path)).open_binary() as stream:
+        return _Decision.model_validate_json(stream.read()).done
+
+
+def repeat_decision(path: Path | None, before: DecisionStamp | None) -> bool | None:
+    """Only a decision written during this attempt can advance the loop."""
+    if path is None:
+        return None
+    if before is not None and decision_stamp(path) == before:
+        raise CLIError(f"Attempt did not update repeat.until output {path}")
+    try:
+        return _read_decision(path)
+    except (ValueError, OSError) as exc:
         raise CLIError(
-            f"repeat.until output '{policy.until}' requires a JSON object with a boolean 'done': {exc}"
+            f"repeat.until output {path} requires a JSON object with a boolean 'done': {exc}"
         ) from exc
+
+
+def decision_matches(path: Path | None, result: ResultRecord) -> bool:
+    """A recovered result cannot authorize a missing or changed stop signal."""
+    if path is None:
+        return True
+    try:
+        return _read_decision(path) is result.repeat_done
+    except ValueError, OSError:
+        return False
 
 
 def _now() -> datetime:
@@ -54,7 +98,9 @@ def _checkpoint(state_dir: Path) -> RepeatRecord | None:
         raise CLIError(f"Cannot read repeat checkpoint at {state_dir}: {exc}") from exc
 
 
-def repeat_finished(state_dir: Path, status: StatusRecord | None) -> bool:
+def repeat_finished(
+    state_dir: Path, status: StatusRecord | None, *, decision: Path | None = None
+) -> bool:
     """An intermediate successful attempt cannot satisfy a downstream dependency."""
     if status is None or status.state != "completed" or not status.attempt_id:
         return False
@@ -74,6 +120,7 @@ def repeat_finished(state_dir: Path, status: StatusRecord | None) -> bool:
         and status.attempt_id == record.last_attempt_id == result.attempt_id
         and status.step_id == record.step_id == result.step_id
         and status.run_id == record.run_id == result.run_id
+        and decision_matches(decision, result)
     )
 
 
@@ -102,7 +149,7 @@ async def run_repeated(
     run_dir: Path,
     run_id: str,
     step_hash: str,
-    outputs_valid: Callable[[], bool],
+    outputs_valid: Callable[[ResultRecord], bool],
     execute: Callable[[int], Awaitable[bool]],
     progress: Callable[[str], None],
 ) -> bool:
@@ -126,7 +173,7 @@ async def run_repeated(
         result = _success(state_dir, record)
         if result is not None:
             validate_result_attempt_identity_at(state_dir, result)
-            if not outputs_valid():
+            if not outputs_valid(result):
                 result = None
 
     while True:

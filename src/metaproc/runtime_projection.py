@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from metaproc.engine.dep_state import fingerprint_step
+from metaproc.engine.repeat import repeat_finished
 from metaproc.io import artifact_exists, read_yaml_file, resolve_existing_artifact
 from metaproc.io.state_io import (
     read_result_at,
@@ -37,6 +38,7 @@ from metaproc.paths import (
     ATTEMPT_ANOMALIES_FILE,
     ATTEMPT_FILE,
     ATTEMPTS_SUBDIR,
+    REPEAT_FILE,
     RESULT_FILE,
     RUN_PLAN_FILE,
     STATE_DIR,
@@ -136,6 +138,13 @@ def scan_task_output_projection(
                 run_id=current_task_run_id,
                 step_id=step.step_id,
             )
+            if (
+                step.repeated
+                and status.state in _ACCEPTED_STATES
+                and not repeat_finished(state_dir, status)
+            ):
+                # Retain the attempt evidence while withholding intermediate outputs.
+                status = status.model_copy(update={"state": "pending", "completed_at": None})
             result_binding = _result_binding(status, result)
             current_step_hash = step.fingerprint if result is not None else None
             step_binding = _step_binding(result, current_step_hash=current_step_hash)
@@ -291,6 +300,7 @@ def _project_plan_steps(plan: Plan) -> tuple[RunPlanStep, ...]:
             step_id=step.step_id,
             mode=step.mode,
             task_shape="mapped" if step.fan_out is not None else "scalar",
+            repeated=step.repeat is not None,
             item_keys=None,
             outputs=step.outputs,
             fingerprint=fingerprint_step(step),
@@ -417,9 +427,10 @@ def _is_contained_directory(candidate: Path, root: Path) -> bool:
 def _validate_state_record_containment(state_dir: Path, *, current_root: Path) -> None:
     """Refuse state-file symlinks that would make the reader leave the run tree."""
     _require_contained_file(state_dir / STATUS_FILE, current_root)
-    result_path = state_dir / RESULT_FILE
-    if result_path.exists() or result_path.is_symlink():
-        _require_contained_file(result_path, current_root)
+    for filename in (RESULT_FILE, REPEAT_FILE):
+        path = state_dir / filename
+        if path.exists() or path.is_symlink():
+            _require_contained_file(path, current_root)
 
     attempts_dir = state_dir / ATTEMPTS_SUBDIR
     if not attempts_dir.exists() and not attempts_dir.is_symlink():

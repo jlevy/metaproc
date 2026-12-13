@@ -9,6 +9,13 @@ development series.
 
 ### Added
 
+- **A single agent or code step can repeat in the same workspace.** Set
+  `repeat.max_iterations`, `repeat.max_duration_s`, or both.
+  An optional `until` output can end the loop early with a JSON boolean `done`. Retries
+  keep the same iteration number, and a resume continues from the last validated pass.
+  Downstream steps wait for the loop to finish.
+  See
+  [sequential iterations](src/metaproc/docs/metaproc-design.md#sequential-iterations).
 - **Code handlers can report the model calls they make.**
   `StepContext.record_usage(provider=, product=, model=, input_tokens=, output_tokens=, ...)`
   appends a `UsageEvent` under the step and item to the run’s resource ledger, so a

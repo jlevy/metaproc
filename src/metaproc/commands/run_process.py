@@ -175,7 +175,14 @@ from metaproc.engine.placeholders import (
 )
 from metaproc.engine.preflight import run_preflight
 from metaproc.engine.process_scope import expand_process_vars, is_dep_ref
-from metaproc.engine.repeat import repeat_decision, repeat_finished, run_repeated
+from metaproc.engine.repeat import (
+    decision_matches,
+    decision_path,
+    decision_stamp,
+    repeat_decision,
+    repeat_finished,
+    run_repeated,
+)
 from metaproc.engine.resource_finalization import finalize_run_resources
 from metaproc.engine.resource_sampling import (
     record_code_usage,
@@ -1240,6 +1247,7 @@ def _publish_run_plan(
                     step_id=step.step_id,
                     mode=step.mode,
                     task_shape="mapped" if step.fan_out is not None else "scalar",
+                    repeated=step.repeat is not None,
                     item_keys=_resolved_run_plan_item_keys(
                         step,
                         step_def=step_defs.get(step.step_id),
@@ -2464,7 +2472,11 @@ def _is_step_completed(
     if (
         step is not None
         and step.repeat is not None
-        and not repeat_finished(paths_mod.step_task_state_dir(run_dir, step_id), record)
+        and not repeat_finished(
+            paths_mod.step_task_state_dir(run_dir, step_id),
+            record,
+            decision=decision_path(step, variables or {}),
+        )
     ):
         return False
     if record is not None and record.state == "completed":
@@ -2619,7 +2631,7 @@ def _invalidate_downstream(
                     if fan_out_status.exists():
                         status_paths.append(fan_out_status)
         if invalidate_root_children and root_is_composite and step_id == root_step_id:
-            status_paths.extend(_child_scope_status_paths(run_dir / step_id))
+            status_paths.extend(_child_scope_progress_paths(run_dir / step_id))
 
         step_invalidated = False
         repeat_file = step_state / paths_mod.REPEAT_FILE
@@ -2635,18 +2647,18 @@ def _invalidate_downstream(
     return invalidated
 
 
-def _child_scope_status_paths(scope_root: Path) -> list[Path]:
-    """Per-task ``status.yaml`` files in every process scope under *scope_root*.
+def _child_scope_progress_paths(scope_root: Path) -> list[Path]:
+    """Invalidate status and loop progress at every depth under a composite.
 
-    Matches ``.state/tasks/<step>/status.yaml`` and
-    ``.state/tasks/<step>/<key>/status.yaml`` at any depth, which covers a scalar
-    composite's scope, each mapped item's scope, and the scopes nested inside them.
-    Artifacts that merely share the directory are never matched.
+    An interrupted child can have a checkpoint even before it writes its first status.
+    Only match records directly in scalar and mapped task directories.
     """
     if not scope_root.is_dir():
         return []
     matches: list[Path] = []
-    for status_path in scope_root.rglob(STATUS_FILE):
+    for status_path in scope_root.rglob("*.yaml"):
+        if status_path.name not in (STATUS_FILE, paths_mod.REPEAT_FILE):
+            continue
         parts = status_path.relative_to(scope_root).parts
         for index in range(len(parts) - 3):
             if (
@@ -2767,6 +2779,8 @@ async def _execute_code_step(
     effective_outputs = target.outputs
     state_dir = compute_task_state_dir(run_dir, step_def, variables)
     artifact_dir = compute_item_dir(effective_outputs, variables)
+    decision = decision_path(target, variables)
+    before_decision = decision_stamp(decision)
 
     state_dir.mkdir(parents=True, exist_ok=True)
     item_record = {"step": step_id}
@@ -2951,7 +2965,7 @@ async def _execute_code_step(
             return False
 
     output_paths = resolve_record_output_paths(effective_outputs, variables)
-    done = repeat_decision(target.repeat, output_paths, artifact_dir)
+    done = repeat_decision(decision, before_decision)
     completed = mark_completed_at(state_dir, running_record=running_record)
     write_result_at(
         state_dir,
@@ -3707,6 +3721,7 @@ async def _execute_agent_step(
     # depend on the output path.
     state_dir = compute_task_state_dir(run_dir, step_def, step_vars)
     artifact_dir = compute_item_dir(effective_outputs, step_vars)
+    decision = decision_path(target, step_vars)
     state_dir.mkdir(parents=True, exist_ok=True)
 
     item_record = {"step": step_id}
@@ -3763,6 +3778,7 @@ async def _execute_agent_step(
                 out.warning(error)
                 raise CLIError(error)
         while True:
+            before_decision = decision_stamp(decision)
             # Reset per attempt: an anomaly accepted on an attempt that went on to fail
             # describes that attempt, not the retry that replaced it.
             accepted_anomalies: list[str] = []
@@ -4315,7 +4331,7 @@ async def _execute_agent_step(
         auth_events.close()
 
     output_paths = resolve_record_output_paths(effective_outputs, step_vars)
-    done = repeat_decision(target.repeat, output_paths, artifact_dir)
+    done = repeat_decision(decision, before_decision)
     completed = mark_completed_at(
         state_dir, running_record=running_record, anomalies=accepted_anomalies
     )
@@ -6400,8 +6416,9 @@ async def _orchestrate(
                 run_dir=run_dir,
                 run_id=run_id,
                 step_hash=fingerprint_step(target),
-                outputs_valid=lambda: (
+                outputs_valid=lambda result: (
                     not _declared_output_errors(target.outputs, variables, run_dir)
+                    and decision_matches(decision_path(target, variables), result)
                 ),
                 execute=execute,
                 progress=out.progress,
@@ -6606,7 +6623,15 @@ async def _orchestrate(
                 events.step_skip(step_id, "previously completed")
                 out.progress(f"  Step '{step_id}': already completed — skipping")
                 continue
-            if step_force:
+            # A terminal loop that failed reuse (e.g. a changed decision) will
+            # publish a new result. Its previous consumers must run again too.
+            if step_force or (
+                target.repeat is not None
+                and repeat_finished(
+                    paths_mod.step_task_state_dir(run_dir, step_id),
+                    _read_step_status(run_dir, step_id),
+                )
+            ):
                 invalidated = _invalidate_downstream(
                     run_dir,
                     step_id,

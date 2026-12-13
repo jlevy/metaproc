@@ -585,13 +585,19 @@ A standalone `run-step` cannot advance a loop.
 The step’s `.state/tasks/<step>/repeat.yaml` records its original start time, successful
 iteration count, last counted attempt ID and, at completion, the stop reason.
 An interruption after a result was committed but before the checkpoint was saved counts
-that result once on resume.
+that result once on resume if its outputs still validate and the recorded stop signal
+matches the current file.
+An intermediate pass stays pending in the task view and its outputs remain unavailable
+to dependents until the loop stops.
 A failed iteration resumes at the same number while time remains.
 Time spent paused counts against the duration.
 If the deadline has passed and the latest attempt failed, the loop fails.
 A result from an earlier attempt could refer to files the failed attempt changed.
 Inspect the attempt history before deciding how to recover.
 A forced rerun or a changed loop definition starts a fresh loop.
+If a composite’s collected inputs change, its child loops restart with the new inputs.
+Use a version of Metaproc that supports `repeat` to inspect or resume a run containing
+loops. Older runs and ordinary steps need no migration.
 
 ### When a collected input changes
 
