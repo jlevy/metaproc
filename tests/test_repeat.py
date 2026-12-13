@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 from metaproc.cli import app
 from metaproc.engine import repeat
 from metaproc.io import read_yaml_file
-from metaproc.io.state_io import read_attempt_history_at
+from metaproc.io.state_io import read_attempt_history_at, write_repeat_at
 from metaproc.models.authored import ProcessStep
 from metaproc.models.runtime import RepeatRecord
 from metaproc.paths import step_task_state_dir
@@ -189,21 +189,23 @@ def test_change_of_policy_restarts_loop_and_invalidates_consumer(tmp_path: Path)
     assert job.calls == "123P12P"
 
 
+def interrupt_checkpoint(job: Workflow, monkeypatch: pytest.MonkeyPatch, after: int) -> None:
+    def interrupted(state_dir: Path, record: RepeatRecord) -> Path:
+        if record.completed == after:
+            raise OSError("checkpoint interrupted")
+        return write_repeat_at(state_dir, record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repeat, "write_repeat_at", interrupted)
+        job.launch(failure=True)
+
+
 @pytest.mark.parametrize("after", [1, 3])
 def test_interrupted_checkpoint_reconciles_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: int
 ) -> None:
     job = Workflow(tmp_path)
-    save = repeat.write_repeat_at
-
-    def interrupted(state_dir: Path, record: RepeatRecord) -> Path:
-        if record.completed == after:
-            raise OSError("checkpoint interrupted")
-        return save(state_dir, record)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(repeat, "write_repeat_at", interrupted)
-        job.launch(failure=True)
+    interrupt_checkpoint(job, monkeypatch, after)
     assert job.calls == "123"[:after]
     job.launch("--only", "publish", failure=True)
     job.launch()
@@ -227,16 +229,7 @@ def test_recovery_cannot_publish_a_missing_last_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     job = Workflow(tmp_path, "{max_iterations: 1}")
-    save = repeat.write_repeat_at
-
-    def interrupted(state_dir: Path, record: RepeatRecord) -> Path:
-        if record.completed:
-            raise OSError("interrupted before checkpoint")
-        return save(state_dir, record)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(repeat, "write_repeat_at", interrupted)
-        job.launch(failure=True)
+    interrupt_checkpoint(job, monkeypatch, after=1)
     (job.run / "decision.json").unlink()
     job.launch()
     assert job.calls == "11P"
