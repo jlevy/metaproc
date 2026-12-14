@@ -449,7 +449,10 @@ def test_counted_pass_requires_recoverable_evidence_before_advancing(
         assert read_yaml_file(archived)["value"] == 1
 
 
-def test_child_prompt_edit_replaces_completed_loop_and_consumer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reference", ["deps.brief", "./draft.md"])
+def test_child_prompt_edit_replaces_completed_loop_and_consumer(
+    tmp_path: Path, reference: str
+) -> None:
     job = composite_job(tmp_path)
     prompt = tmp_path / "draft.md"
     prompt.write_text("original")
@@ -458,7 +461,7 @@ def test_child_prompt_edit_replaces_completed_loop_and_consumer(tmp_path: Path) 
             "  steps:", "  deps:\n    brief: {path: ./draft.md, as: path}\n  steps:"
         ).replace(
             "      handler: handlers.py:refine",
-            "      handler: handlers.py:refine\n      prompt_paths: [deps.brief]",
+            f"      handler: handlers.py:refine\n      prompt_paths: [{reference}]",
         )
     )
     job.launch()

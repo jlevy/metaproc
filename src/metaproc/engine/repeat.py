@@ -209,12 +209,21 @@ def bind_composite_pass(
     assert policy is not None
     record = read_repeat_at(step_task_state_dir(run_dir, target.step_id))
     assert record is not None
+
+    def prompt_path(path: str) -> str:
+        # Match prepare_step's base directory for literal paths as well as deps.
+        if Path(path).is_absolute() or "{{" in path:
+            return path
+        return str((Path(plan.process).parent / path).resolve())
+
     for step in plan.steps:
         if step.repeat or step.fan_out or step.mode not in {"code", "agent"}:
             raise CLIError(
                 "A repeated composite requires scalar code or agent children without repeat"
             )
         step.pass_key = f"{record.started_at.isoformat()}/{variables['step.iteration']}"
+        step.prompt_paths = [prompt_path(path) for path in step.prompt_paths]
+        step.produced_refs = [prompt_path(path) for path in step.produced_refs]
     protected = set(policy.preserve_outputs or {})
     if policy.until:
         protected.add(policy.until)
