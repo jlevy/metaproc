@@ -127,6 +127,16 @@ file, but exposes the new name before its contents are written.
 It is suitable for claims whose readers already handle incomplete initialization, not
 for publishing a completed document atomically.
 
+**Directory lock cutover note (`mkdir_lock`):** `acquire_mkdir_lock` stages a populated
+directory containing `owner.json` and commits it to `lock_path` via a single `os.rename`
+syscall.
+Because POSIX `rename(non_empty_dir, empty_dir)` atomically replaces an existing
+**empty** directory, this protocol requires exclusive ownership of `lock_path` and is
+**not rolling-upgrade compatible** with pre-v2 processes that still acquire locks via
+bare `os.mkdir(lock_path)`. Drain or cut over workers together when upgrading
+shared-filesystem deployments (such as NFS or Filestore) rather than running pre-v2 and
+v2 `metaproc` binaries concurrently against the same lock directories.
+
 Routing an append or a live stream through replacement **weakens** it.
 An append forced through replace-the-whole-file has to read and rewrite the file, which
 loses the concurrency property that made append correct and turns an O(1) write into an

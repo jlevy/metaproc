@@ -416,17 +416,20 @@ launch instead. The default namespace is shared by local agent profiles:
 ~/.metaproc/runpool/host-slots/local-agents/slot-N/
 ```
 
-Each slot is acquired by atomic directory creation and contains a lease with the owner
-PID, label, pool id, limit, and timestamps.
-Pool-owned admission also records the launched child identity; the outer scalar path
-records only the owner.
-Each slot is staged with a complete `lease.json` and published atomically to `slot-<id>`
-in one `os.rename` syscall.
+Each slot is staged with a complete `lease.json` (recording the owner PID, host/boot/PID
+namespace scope, label, pool id, limit, and timestamps) and published atomically to
+`slot-<id>` in one `os.rename` syscall.
+Pool-owned admission also records the launched child identity inside `lease.json` via a
+pinned directory descriptor; the outer scalar path records only the owner.
 Stale reclamation checks the recorded host/boot/PID-namespace-scoped process identities
-(with a grace period before reclaiming a lease whose child PID has not yet been
-recorded) and quarantines proven-dead slots in one syscall via
-`os.rename(slot_dir, .slot-<id>.stale-<token>)` so concurrent reclaimers cannot evict a
-successor. A surviving child is protected only when its identity was recorded.
+(with a grace period before reclaiming a dead owner’s lease whose child PID has not yet
+been recorded) and quarantines proven-dead slots in one syscall via
+`os.rename(slot_dir, .slot-<id>.stale-<token>)` so concurrent reclaimers or late
+releases cannot evict a successor.
+A surviving child is protected only when its identity was recorded.
+Because POSIX `rename(non_empty_dir, empty_dir)` replaces an empty target directory, do
+not mix pre-v2 bare-`mkdir` launchers concurrently with v2 launchers against the same
+host-slot namespace during an upgrade.
 
 A pool configured to fail open, which is how `run-process` configures its run-owned
 pool, and the outer scalar path both wait 60 seconds and then launch without a lease:

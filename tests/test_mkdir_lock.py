@@ -10,7 +10,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -376,17 +378,26 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
 def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Validate boolean/non-positive PIDs, Linux /proc/pid/stat parsing, unsupported OS, boot_id."""
-    assert ml._probe_local_pid(True) is False
-    assert ml._probe_local_pid(False) is False
-    assert ml._probe_local_pid(0) is False
-    assert ml._probe_local_pid(-10) is False
+    """Validate malformed/out-of-range PIDs, Linux /proc/pid/stat parsing, unsupported OS, boot_id."""
+    for bad_pid in (True, False, 0, -10, "1234", 1234.0, {}, (1 << 32) + os.getpid()):
+        assert ml._probe_local_pid(bad_pid) is None
+        bad_owner = _dead_owner_record("bad-pid")
+        bad_owner["pid"] = bad_pid
+        assert ml._probe_owner_liveness(bad_owner) is None
 
     # Linux /proc/<pid>/stat parser handles spaces and nested parentheses inside (comm).
     tricky_stat = "1234 (my (weird) proc) S " + " ".join(["0"] * 18) + " 500 0 0"
-    assert ml._parse_linux_proc_stat(tricky_stat, clk_tck=100, boot_time_s=1000) == (True, 1005.0)
+    assert ml._parse_linux_proc_stat(tricky_stat, clk_tck=100, boot_time_s=1000) == (
+        True,
+        1005.0,
+        500,
+    )
     zombie_stat = "1234 (defunct (1)) Z " + " ".join(["0"] * 18) + " 500 0 0"
-    assert ml._parse_linux_proc_stat(zombie_stat, clk_tck=100, boot_time_s=1000) == (False, None)
+    assert ml._parse_linux_proc_stat(zombie_stat, clk_tck=100, boot_time_s=1000) == (
+        False,
+        None,
+        None,
+    )
 
     # Unsupported OS fails closed (returns None, never False).
     monkeypatch.setattr(sys, "platform", "plan9")
@@ -618,7 +629,7 @@ def test_windows_transient_permission_error_retries_acquire_release_and_cleanup(
 
     def flaky_rmdir(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> None:
         nonlocal rmdir_attempts
-        if ".rel-" in Path(path).name and rmdir_attempts < 2:
+        if ".stale-" in Path(path).name and rmdir_attempts < 2:
             rmdir_attempts += 1
             raise PermissionError("simulated WinError 32 on cleanup rmdir")
         real_rmdir(path, dir_fd=dir_fd)
@@ -811,3 +822,438 @@ def test_threaded_and_multiprocess_mutual_exclusion_counter_oracle(tmp_path: Pat
 
     assert int(counter_path.read_text(encoding="utf-8")) == workers * increments_per_worker
     assert not lock_path.exists()
+
+
+def test_windows_ctypes_ffi_signatures_64bit_handles_and_last_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows kernel32 FFI uses isolated WinDLL(use_last_error=True), 64-bit HANDLE, and CloseHandle."""
+    import ctypes  # noqa: PLC0415 -- focused FFI contract test
+
+    win_handle = 0x0000_0001_0000_0042  # > 2**32: would truncate under default c_int restype
+    last_error_box = [0]
+    set_last_error_calls: list[int] = []
+    closed_handles: list[int] = []
+    windll_init_args: list[tuple[str, bool]] = []
+    exit_code_box = [259]  # STILL_ACTIVE
+    open_mode = ["ok"]
+
+    class _FakeFn:
+        def __init__(self, impl: Callable[..., Any]) -> None:
+            self.argtypes: Any = None
+            self.restype: Any = None
+            self._impl = impl
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    class _FakeKernel32:
+        def __init__(self) -> None:
+            self.GetTickCount64 = _FakeFn(lambda: 123_456_000)
+            self.OpenProcess = _FakeFn(self._open_process)
+            self.GetExitCodeProcess = _FakeFn(self._get_exit_code)
+            self.GetProcessTimes = _FakeFn(self._get_process_times)
+            self.CloseHandle = _FakeFn(self._close_handle)
+
+        def _open_process(self, _access: int, _inherit: int, _pid: int) -> int:
+            if open_mode[0] == "access_denied":
+                last_error_box[0] = 5
+                return 0
+            if open_mode[0] == "invalid_param":
+                last_error_box[0] = 87
+                return 0
+            return win_handle
+
+        def _get_exit_code(self, handle: int, code_ptr: Any) -> int:
+            assert handle == win_handle
+            if open_mode[0] == "exit_code_raises":
+                raise RuntimeError("boom inside GetExitCodeProcess")
+            ctypes.cast(code_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value = exit_code_box[0]
+            return 1
+
+        def _get_process_times(
+            self,
+            handle: int,
+            c_ptr: Any,
+            _e: Any,
+            _k: Any,
+            _u: Any,
+        ) -> int:
+            assert handle == win_handle
+            # 1700000000.5s since Unix epoch in 100ns FILETIME ticks since 1601-01-01
+            ft_val = int((1700000000.5 + 11644473600.0) * 10_000_000)
+            ctypes.cast(c_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = ft_val
+            return 1
+
+        def _close_handle(self, handle: int) -> int:
+            closed_handles.append(handle)
+            return 1
+
+    fake_k32 = _FakeKernel32()
+
+    def _fake_windll(name: str, *, use_last_error: bool = False) -> _FakeKernel32:
+        windll_init_args.append((name, use_last_error))
+        return fake_k32
+
+    def _fake_set_last_error(code: int) -> None:
+        set_last_error_calls.append(code)
+        last_error_box[0] = code
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "set_last_error", _fake_set_last_error, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error_box[0], raising=False)
+    ml._win_kernel32.cache_clear()
+    ml._local_boot_id.cache_clear()
+    try:
+        # 1. Boot ID uses isolated WinDLL with explicit restype/argtypes.
+        boot = ml._local_boot_id()
+        assert boot is not None and boot.startswith("boot:")
+        assert windll_init_args == [("kernel32", True)]
+        assert fake_k32.OpenProcess.restype is ctypes.c_void_p
+        assert fake_k32.CloseHandle.argtypes == [ctypes.c_void_p]
+        assert fake_k32.GetTickCount64.restype is ctypes.c_uint64
+
+        # 2. Active 64-bit handle -> (True, create_time, None) and CloseHandle called.
+        info = ml._platform_pid_info(4242)
+        assert info is not None
+        assert info[0] is True
+        assert info[1] is not None and abs(info[1] - 1700000000.5) < 1e-3
+        assert info[2] is None
+        assert closed_handles == [win_handle]
+        assert set_last_error_calls[-1] == 0
+
+        # 3. Non-STILL_ACTIVE exit code -> dead (False, None, None).
+        exit_code_box[0] = 0
+        assert ml._platform_pid_info(4242) == (False, None, None)
+        assert closed_handles[-1] == win_handle
+
+        # 4. ERROR_ACCESS_DENIED (5) -> fail-closed alive (True, None, None).
+        open_mode[0] = "access_denied"
+        assert ml._platform_pid_info(4242) == (True, None, None)
+
+        # 5. ERROR_INVALID_PARAMETER (87) -> dead (False, None, None).
+        open_mode[0] = "invalid_param"
+        assert ml._platform_pid_info(4242) == (False, None, None)
+
+        # 6. CloseHandle runs in finally even on exception.
+        open_mode[0] = "exit_code_raises"
+        before = len(closed_handles)
+        with pytest.raises(RuntimeError, match="boom"):
+            ml._platform_pid_info(4242)
+        assert len(closed_handles) == before + 1
+        assert closed_handles[-1] == win_handle
+    finally:
+        ml._win_kernel32.cache_clear()
+        ml._local_boot_id.cache_clear()
+
+
+def test_linux_hidepid2_and_ntp_btime_step_immune(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux /proc hidepid=2 falls through to os.kill(pid, 0) and start_ticks resists NTP steps."""
+    real_read_text = Path.read_text
+    btime_box = [1000]
+    proc_stat_box: list[str | BaseException] = [FileNotFoundError("hidden by hidepid=2")]
+
+    def fake_read_text(
+        self: Path,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> str:
+        s = str(self)
+        if s == "/proc/stat":
+            return f"cpu  0 0 0 0\nbtime {btime_box[0]}\n"
+        if s == "/proc/4242/stat":
+            val = proc_stat_box[0]
+            if isinstance(val, BaseException):
+                raise val
+            return val
+        return real_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    monkeypatch.setattr(os, "sysconf", lambda _name: 100)
+
+    # 1. hidepid=2: ENOENT on /proc/<pid>/stat + EPERM on os.kill -> True (fail-closed alive).
+    def kill_eperm(_pid: int, _sig: int) -> None:
+        raise PermissionError("EPERM")
+
+    monkeypatch.setattr(os, "kill", kill_eperm)
+    assert ml._probe_local_pid(4242) is True
+
+    # 2. ENOENT + os.kill succeeds -> True.
+    monkeypatch.setattr(os, "kill", lambda _p, _s: None)
+    assert ml._probe_local_pid(4242) is True
+
+    # 3. ENOENT + ESRCH -> False (proven dead).
+    def kill_esrch(_pid: int, _sig: int) -> None:
+        raise ProcessLookupError("ESRCH")
+
+    monkeypatch.setattr(os, "kill", kill_esrch)
+    assert ml._probe_local_pid(4242) is False
+
+    # 4. _linux_boot_time_s is NOT cached across calls.
+    assert ml._linux_boot_time_s() == 1000
+    btime_box[0] = 1005
+    assert ml._linux_boot_time_s() == 1005
+
+    # 5. NTP +5s btime shift does not evict live holder with matching start_ticks.
+    proc_stat_box[0] = "4242 (daemon) S " + " ".join(["0"] * 18) + " 500 0 0"
+    assert ml._probe_local_pid(4242, expected_create_time=1005.0, expected_start_ticks=500) is True
+    # Truly recycled PID with different start_ticks IS detected as dead.
+    assert ml._probe_local_pid(4242, expected_create_time=1010.0, expected_start_ticks=999) is False
+
+
+def test_release_and_quarantine_monotonicity_under_windows_retry_tombstone_and_concurrency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows retry re-inspects, unified .stale-<token> blocks late release, concurrent release serializes."""
+    lock_path = tmp_path / "mono.lock"
+    real_rename = os.rename
+
+    # 1. Windows PermissionError retry on release_dir_lock re-inspects and does NOT evict H2.
+    h1 = acquire_dir_lock(lock_path, timeout=0.5)
+    h2_box: list[DirLock] = []
+    injected = False
+
+    def win_retry_race_release(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal injected
+        if Path(src) == lock_path and not injected:
+            injected = True
+            # Another actor removes H1 and H2 acquires lock_path before H1 retries.
+            tmp_det = tmp_path / ".mono.lock.ext-swap"
+            real_rename(lock_path, tmp_det)
+            ml._remove_flat_dir(tmp_det)
+            h2_box.append(acquire_dir_lock(lock_path, timeout=0.5))
+            raise PermissionError("simulated WinError 32")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("os.rename", win_retry_race_release)
+    assert h1.release() is False
+    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
+    assert len(h2_box) == 1
+    assert lock_path.is_dir()
+    assert (
+        json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))["token"]
+        == h2_box[0].token
+    )
+    assert h2_box[0].release() is True
+
+    # 2. Windows PermissionError retry on _quarantine_dead_lock re-inspects and does NOT evict H2.
+    _write_owner_record(lock_path, _dead_owner_record("dead-win-retry"))
+    dead_snap = ml._inspect_lock_path(lock_path)
+    h2_q: list[DirLock] = []
+    q_injected = False
+
+    def win_retry_race_quarantine(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal q_injected
+        if Path(src) == lock_path and not q_injected:
+            q_injected = True
+            tmp_det = tmp_path / ".mono.lock.ext-qswap"
+            real_rename(lock_path, tmp_det)
+            ml._remove_flat_dir(tmp_det)
+            h2_q.append(acquire_dir_lock(lock_path, timeout=0.5))
+            raise PermissionError("simulated WinError 32 on quarantine")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("os.rename", win_retry_race_quarantine)
+    assert ml._quarantine_dead_lock(lock_path, dead_snap) is False
+    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
+    assert len(h2_q) == 1
+    assert (
+        json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))["token"]
+        == h2_q[0].token
+    )
+    assert h2_q[0].release() is True
+
+    # 3. Unified .stale-<token>: late release paused right after inspection is blocked by tombstone.
+    h1_late = acquire_dir_lock(lock_path, timeout=0.5)
+    real_inspect = ml._inspect_lock_path
+    h2_late: list[DirLock] = []
+    stalled_once = False
+
+    def quarantine_after_inspect(path: Path) -> ml._LockInspection:
+        nonlocal stalled_once
+        insp = real_inspect(path)
+        if path == lock_path and not stalled_once:
+            stalled_once = True
+            assert ml._quarantine_dead_lock(lock_path, insp) is True
+            h2_late.append(acquire_dir_lock(lock_path, timeout=0.5))
+        return insp
+
+    monkeypatch.setattr(ml, "_inspect_lock_path", quarantine_after_inspect)
+    assert h1_late.release() is False
+    monkeypatch.setattr(ml, "_inspect_lock_path", real_inspect)
+    assert len(h2_late) == 1
+    assert lock_path.is_dir()
+    assert (tmp_path / f".mono.lock.stale-{h1_late.token}").is_dir()
+    assert (
+        json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))["token"]
+        == h2_late[0].token
+    )
+    assert h2_late[0].release() is True
+
+    # 4. Concurrent in-process release() on the same DirLock never deletes successor H2.
+    h1_conc = acquire_dir_lock(lock_path, timeout=0.5)
+    t1_in_rename = threading.Event()
+    t2_started = threading.Event()
+    h2_conc: list[DirLock] = []
+    results: list[bool] = []
+    first_rename_done = False
+
+    def paced_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal first_rename_done
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(src) == lock_path and not first_rename_done:
+            first_rename_done = True
+            t1_in_rename.set()
+            assert t2_started.wait(timeout=5.0)
+            h2_conc.append(acquire_dir_lock(lock_path, timeout=0.5))
+
+    monkeypatch.setattr("os.rename", paced_rename)
+    t1 = threading.Thread(target=lambda: results.append(h1_conc.release()))
+    t2 = threading.Thread(target=lambda: (t2_started.set(), results.append(h1_conc.release())))
+    t1.start()
+    assert t1_in_rename.wait(timeout=5.0)
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    assert sorted(results) == [False, True]
+    assert len(h2_conc) == 1
+    assert lock_path.is_dir()
+    assert (
+        json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))["token"]
+        == h2_conc[0].token
+    )
+    assert h2_conc[0].release() is True
+
+
+def test_post_commit_base_exception_lazy_fs_probe_and_fresh_commit_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uncontended acquire skips .fs-clock probe, refreshes mtime, and releases on BaseException."""
+    lock_path = tmp_path / "post.lock"
+    probe_calls = 0
+    real_probe = ml._probe_fs_now
+
+    def spy_probe(parent: Path) -> float:
+        nonlocal probe_calls
+        probe_calls += 1
+        return real_probe(parent)
+
+    monkeypatch.setattr(ml, "_probe_fs_now", spy_probe)
+    lease = acquire_dir_lock(lock_path, timeout=0.5)
+    try:
+        assert probe_calls == 0
+    finally:
+        assert lease.release() is True
+
+    # Stale pre-wait stage_dir mtime is refreshed on commit.
+    real_prepare = ml._prepare_stage_dir
+
+    def backdated_prepare(path: Path, tok: str) -> tuple[Path, os.stat_result]:
+        stage, st = real_prepare(path, tok)
+        old = time.time() - 120.0
+        os.utime(stage, (old, old))
+        return stage, st
+
+    monkeypatch.setattr(ml, "_prepare_stage_dir", backdated_prepare)
+    fresh_lease = acquire_dir_lock(lock_path, timeout=0.5)
+    try:
+        assert (time.time() - os.lstat(lock_path).st_mtime) < 5.0
+    finally:
+        assert fresh_lease.release() is True
+    monkeypatch.setattr(ml, "_prepare_stage_dir", real_prepare)
+
+    # BaseException during post-commit pruning releases the committed lock (no leak).
+    def interrupt_prune(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt("simulated interrupt during post-commit prune")
+
+    monkeypatch.setattr(ml, "_prune_expired_sidecars", interrupt_prune)
+    with pytest.raises(KeyboardInterrupt):
+        acquire_dir_lock(lock_path, timeout=0.5)
+    assert not lock_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_displaced_release_unexpected_dir_validation_touch_symlink_and_stale_fd_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify B8 displaced release, B9 touch symlink, A8/B13 stale-fd error order, A9/B10 validation."""
+    # Explicit __all__ exports primary API and aliases.
+    for name in (
+        "DirLock",
+        "LockTimeoutError",
+        "acquire_dir_lock",
+        "release_dir_lock",
+        "dir_lock",
+        "MkdirLockLease",
+        "MkdirLockTimeoutError",
+        "acquire_mkdir_lock",
+        "release_mkdir_lock",
+        "mkdir_lock",
+    ):
+        assert name in ml.__all__
+        assert hasattr(ml, name)
+
+    # Invalid lock_path names and non-finite / negative timeouts raise ValueError.
+    for bad_path in (Path("/"), Path("."), Path("..")):
+        with pytest.raises(ValueError, match="invalid lock path name"):
+            acquire_dir_lock(bad_path, timeout=0.0)
+    for bad_val in (float("nan"), float("inf"), float("-inf"), -0.1):
+        with pytest.raises(ValueError, match="timeout"):
+            acquire_dir_lock(tmp_path / "v.lock", timeout=bad_val)
+        with pytest.raises(ValueError, match="poll_interval"):
+            acquire_dir_lock(tmp_path / "v.lock", timeout=0.0, poll_interval=bad_val)
+
+    # B9: _touch_dir_nofollow returns False on symlink (ELOOP), never True via path.exists().
+    real_dir = tmp_path / "real_target"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_stage"
+    sym_dir.symlink_to(real_dir, target_is_directory=True)
+    assert ml._touch_dir_nofollow(sym_dir) is False
+
+    # B8: Displaced DirLock.release() on a different-inode dir lacking owner.json returns False.
+    lock_path = tmp_path / "displaced.lock"
+    h1 = acquire_dir_lock(lock_path, timeout=0.5)
+    assert h1.release() is True
+    lock_path.mkdir()
+    assert h1.release() is False
+    with pytest.raises(OSError, match=OWNER_FILE_NAME):
+        release_dir_lock(lock_path)
+    lock_path.rmdir()
+
+    # A8/B13: status=="error" on an already-detached dir_fd returns "absent", not "unexpected".
+    h2 = acquire_dir_lock(lock_path, timeout=0.5)
+    real_read = ml._read_owner_file_fd
+
+    def detach_and_error(_dir_fd: int) -> tuple[str, dict[str, object] | None, str]:
+        monkeypatch.setattr(ml, "_read_owner_file_fd", real_read)
+        assert h2.release() is True
+        return "error", None, "simulated EIO on detached fd"
+
+    monkeypatch.setattr(ml, "_read_owner_file_fd", detach_and_error)
+    assert ml._inspect_lock_path(lock_path).kind == "absent"

@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from metaproc.io._lock_fs import probe_fs_now, remove_flat_lock_dir
+from metaproc.io.process_liveness import ProcessIdentity, current_process_identity
 from metaproc.runpool import host_admission as ha
 from metaproc.runpool.host_admission import (
     DEFAULT_HOST_ADMISSION_TIMEOUT_S,
@@ -157,7 +159,12 @@ def test_two_launchers_stale_slot_reclaim_aba_never_deletes_successor(
     quarantine_calls = 0
     call_lock = threading.Lock()
 
-    def gated_quarantine(target: Path, inspection: ha._SlotInspection) -> bool:
+    def gated_quarantine(
+        target: Path,
+        inspection: ha._SlotInspection,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         nonlocal quarantine_calls
         with call_lock:
             quarantine_calls += 1
@@ -165,7 +172,7 @@ def test_two_launchers_stale_slot_reclaim_aba_never_deletes_successor(
         if call_num == 1:
             l2_inspected.set()
             assert l1_acquired.wait(timeout=5.0)
-        return real_quarantine(target, inspection)
+        return real_quarantine(target, inspection, deadline=deadline)
 
     monkeypatch.setattr(ha, "_quarantine_slot_dir", gated_quarantine)
 
@@ -634,3 +641,265 @@ def test_unreadable_slot_lease_fails_closed_as_unexpected(tmp_path: Path) -> Non
     finally:
         lease.lease_file.chmod(0o644)
         gate.release(lease)
+
+
+def test_busy_poll_occupied_slots_skips_stage_churn_and_lazy_fs_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Polling live slots creates zero stage dirs (A1) and uncontended acquire skips .fs-clock (A5)."""
+    slots_root = tmp_path / "slots"
+    holder_gate = HostAdmissionGate(
+        root_dir=slots_root, limit=2, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    probe_calls = 0
+    real_probe = probe_fs_now
+
+    def spy_probe(parent: Path) -> float:
+        nonlocal probe_calls
+        probe_calls += 1
+        return real_probe(parent)
+
+    monkeypatch.setattr(ha, "probe_fs_now", spy_probe)
+    monkeypatch.setattr("metaproc.io._lock_fs.probe_fs_now", spy_probe)
+    lease0 = asyncio.run(holder_gate.acquire(label="h0", pool_id="p0"))
+    lease1 = asyncio.run(holder_gate.acquire(label="h1", pool_id="p1"))
+    assert probe_calls == 0
+
+    stage_mkdirs = 0
+    ident_calls = 0
+    real_mkdir = os.mkdir
+    real_ident = current_process_identity
+
+    def spy_mkdir(
+        path: os.PathLike[str] | str, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        nonlocal stage_mkdirs
+        if ".stage-" in Path(path).name:
+            stage_mkdirs += 1
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    def spy_ident() -> ProcessIdentity:
+        nonlocal ident_calls
+        ident_calls += 1
+        return real_ident()
+
+    monkeypatch.setattr("os.mkdir", spy_mkdir)
+    monkeypatch.setattr(ha, "current_process_identity", spy_ident)
+    waiter_gate = HostAdmissionGate(
+        root_dir=slots_root, limit=2, poll_interval_s=0.01, acquire_timeout_s=0.05
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            asyncio.run(waiter_gate.acquire(label="waiter", pool_id="pw"))
+        assert stage_mkdirs == 0
+        assert ident_calls == 1
+    finally:
+        monkeypatch.setattr("os.mkdir", real_mkdir)
+        holder_gate.release(lease0)
+        holder_gate.release(lease1)
+
+
+def test_record_child_leftover_tmp_file_cleaned_and_narrow_sidecar_pruning(
+    tmp_path: Path,
+) -> None:
+    """Orphaned .lease.json.tmp.* is cleaned on release & prune (A3/B7); non-sidecar .slot-* preserved (A10/B12)."""
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    lease = asyncio.run(gate.acquire(label="tmp-crash", pool_id="ptmp"))
+    # Simulate a SIGKILL between _write_bytes_create_only and os.rename in record_child().
+    (lease.slot_dir / ".lease.json.tmp.deadbeef12345678").write_text("{}", encoding="utf-8")
+    gate.release(lease)
+    assert list(gate.namespace_dir.iterdir()) == []
+
+    # Prepare an expired tombstone with leftover .lease.json.tmp.*, a non-sidecar .slot-notes dir,
+    # and a foreign-file sidecar (must be refused fail-closed).
+    old = time.time() - 10_000
+    expired_with_tmp = gate.namespace_dir / ".slot-0.stale-oldtmp"
+    expired_with_tmp.mkdir()
+    (expired_with_tmp / "lease.json").write_text("{}", encoding="utf-8")
+    (expired_with_tmp / ".lease.json.tmp.cafebabe01020304").write_text("{}", encoding="utf-8")
+    os.utime(expired_with_tmp, (old, old))
+
+    non_sidecar = gate.namespace_dir / ".slot-notes"
+    non_sidecar.mkdir()
+    os.utime(non_sidecar, (old, old))
+
+    foreign_sidecar = gate.namespace_dir / ".slot-0.stale-foreign"
+    foreign_sidecar.mkdir()
+    (foreign_sidecar / "lease.json").write_text("{}", encoding="utf-8")
+    (foreign_sidecar / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+    os.utime(foreign_sidecar, (old, old))
+
+    lease2 = asyncio.run(gate.acquire(label="prune-check", pool_id="pprune"))
+    try:
+        assert not expired_with_tmp.exists()
+        assert non_sidecar.is_dir()
+        assert (foreign_sidecar / "keep.txt").read_text(encoding="utf-8") == "do-not-delete"
+    finally:
+        gate.release(lease2)
+
+
+def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify B3 (Windows retry, unified .stale-, concurrent release), A5 post-commit cleanup, A8/B13."""
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    real_rename = os.rename
+
+    # 1. Windows PermissionError retry on gate.release() re-inspects and preserves successor L2.
+    l1 = asyncio.run(gate.acquire(label="l1", pool_id="p1"))
+    l2_box: list[ha.HostAdmissionLease] = []
+    swapped = False
+
+    def win_retry_slot_swap(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal swapped
+        if Path(src) == l1.slot_dir and not swapped:
+            swapped = True
+            det = l1.slot_dir.parent / ".slot-0.ext-swap"
+            real_rename(l1.slot_dir, det)
+            remove_flat_lock_dir(det, "lease.json")
+            l2_box.append(asyncio.run(gate.acquire(label="l2", pool_id="p2")))
+            raise PermissionError("simulated WinError 32 on slot release")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("os.rename", win_retry_slot_swap)
+    gate.release(l1)
+    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
+    assert len(l2_box) == 1
+    assert json.loads(l2_box[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_box[0].token
+    gate.release(l2_box[0])
+
+    # 2. Windows PermissionError retry on _quarantine_slot_dir re-inspects and preserves live L2.
+    slot0 = gate.namespace_dir / "slot-0"
+    slot0.mkdir(parents=True, exist_ok=True)
+    (slot0 / "lease.json").write_text(
+        json.dumps(_dead_slot_payload(token="dead-win-slot")), encoding="utf-8"
+    )
+    dead_snap = ha._inspect_slot_dir(slot0)
+    l2_q: list[ha.HostAdmissionLease] = []
+    q_swapped = False
+
+    def win_retry_quarantine_swap(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal q_swapped
+        if Path(src) == slot0 and not q_swapped:
+            q_swapped = True
+            det = slot0.parent / ".slot-0.ext-qswap"
+            real_rename(slot0, det)
+            remove_flat_lock_dir(det, "lease.json")
+            l2_q.append(asyncio.run(gate.acquire(label="q2", pool_id="pq2")))
+            raise PermissionError("simulated WinError 32 on slot quarantine")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("os.rename", win_retry_quarantine_swap)
+    assert ha._quarantine_slot_dir(slot0, dead_snap) is False
+    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
+    assert len(l2_q) == 1
+    assert json.loads(l2_q[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_q[0].token
+    gate.release(l2_q[0])
+
+    # 3. Unified .slot-0.stale-<token>: late release after quarantine cannot evict successor.
+    l1_late = asyncio.run(gate.acquire(label="late1", pool_id="pl1"))
+    real_inspect = ha._inspect_slot_dir
+    l2_late: list[ha.HostAdmissionLease] = []
+    intercepted = False
+
+    def quarantine_after_slot_inspect(path: Path) -> ha._SlotInspection:
+        nonlocal intercepted
+        insp = real_inspect(path)
+        if path == l1_late.slot_dir and not intercepted:
+            intercepted = True
+            assert ha._quarantine_slot_dir(path, insp) is True
+            l2_late.append(asyncio.run(gate.acquire(label="late2", pool_id="pl2")))
+        return insp
+
+    monkeypatch.setattr(ha, "_inspect_slot_dir", quarantine_after_slot_inspect)
+    gate.release(l1_late)
+    monkeypatch.setattr(ha, "_inspect_slot_dir", real_inspect)
+    assert len(l2_late) == 1
+    assert l2_late[0].slot_dir.is_dir()
+    assert (l1_late.slot_dir.parent / f".slot-0.stale-{l1_late.token}").is_dir()
+    assert (
+        json.loads(l2_late[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_late[0].token
+    )
+    gate.release(l2_late[0])
+
+    # 4. Concurrent in-process gate.release(lease) never deletes successor L2.
+    l1_conc = asyncio.run(gate.acquire(label="c1", pool_id="pc1"))
+    t1_done_rename = threading.Event()
+    t2_ready = threading.Event()
+    l2_conc: list[ha.HostAdmissionLease] = []
+    first_done = False
+
+    def paced_slot_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal first_done
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(src) == l1_conc.slot_dir and not first_done:
+            first_done = True
+            t1_done_rename.set()
+            assert t2_ready.wait(timeout=5.0)
+            l2_conc.append(asyncio.run(gate.acquire(label="c2", pool_id="pc2")))
+
+    monkeypatch.setattr("os.rename", paced_slot_rename)
+    t1 = threading.Thread(target=lambda: gate.release(l1_conc))
+    t2 = threading.Thread(target=lambda: (t2_ready.set(), gate.release(l1_conc)))
+    t1.start()
+    assert t1_done_rename.wait(timeout=5.0)
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    monkeypatch.setattr("os.rename", real_rename)
+    assert len(l2_conc) == 1
+    assert l2_conc[0].slot_dir.is_dir()
+    assert (
+        json.loads(l2_conc[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_conc[0].token
+    )
+    gate.release(l2_conc[0])
+
+    # 5. A5: BaseException during post-commit pruning releases the committed slot.
+    def interrupt_slot_prune(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt("simulated interrupt during slot prune")
+
+    monkeypatch.setattr(ha, "prune_expired_flat_dirs", interrupt_slot_prune)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(gate.acquire(label="post-boom", pool_id="ppb"))
+    assert not (gate.namespace_dir / "slot-0").exists()
+    monkeypatch.undo()
+
+    # 6. A8/B13: status=="error" on an already-detached dir_fd returns "absent", not "unexpected".
+    l_err = asyncio.run(gate.acquire(label="err", pool_id="perr"))
+    real_read_lease = ha._read_lease_from_fd
+
+    def detach_and_err(_dir_fd: int) -> tuple[str, dict[str, object] | None, str]:
+        monkeypatch.setattr(ha, "_read_lease_from_fd", real_read_lease)
+        gate.release(l_err)
+        return "error", None, "simulated EIO on detached slot fd"
+
+    monkeypatch.setattr(ha, "_read_lease_from_fd", detach_and_err)
+    assert ha._inspect_slot_dir(l_err.slot_dir).kind == "absent"

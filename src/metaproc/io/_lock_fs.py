@@ -10,14 +10,18 @@ import os
 import secrets
 import stat
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
 WIN_PERMISSION_RETRY_S = 1.0
 WIN_PERMISSION_RETRY_POLL_S = 0.01
+
+_RELEASE_LOCKS_GUARD = threading.Lock()
+_RELEASE_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -82,8 +86,42 @@ def probe_fs_now(parent: Path) -> float:
             probe.unlink()
 
 
-def remove_flat_lock_dir(detached: Path, filename: str) -> None:
-    """Remove a flat single-file lock/slot directory without symlinks or recursive walks."""
+@contextlib.contextmanager
+def serialize_in_process_release(path: Path) -> Generator[None]:
+    """Serialize concurrent in-process release calls targeting the same lock/slot path."""
+    key = os.path.normcase(os.path.join(os.path.realpath(path.parent), path.name))
+    with _RELEASE_LOCKS_GUARD:
+        entry = _RELEASE_LOCKS.get(key)
+        if entry is None:
+            guard = threading.Lock()
+            _RELEASE_LOCKS[key] = (guard, 1)
+        else:
+            guard, count = entry
+            _RELEASE_LOCKS[key] = (guard, count + 1)
+    try:
+        with guard:
+            yield
+    finally:
+        with _RELEASE_LOCKS_GUARD:
+            cur_guard, count = _RELEASE_LOCKS[key]
+            if count <= 1:
+                del _RELEASE_LOCKS[key]
+            else:
+                _RELEASE_LOCKS[key] = (cur_guard, count - 1)
+
+
+def remove_flat_lock_dir(
+    detached: Path,
+    filename: str,
+    *,
+    extra_file_prefixes: tuple[str, ...] = (),
+) -> None:
+    """Remove a flat lock/slot directory without following symlinks or recursing.
+
+    Unlinks only verified regular (non-symlink) files matching *filename* or
+    *extra_file_prefixes*. Any unexpected file or subdirectory is left intact
+    so ``os.rmdir`` fails closed with ``ENOTEMPTY``.
+    """
     if PINNED_DIR_HANDLES:
         try:
             dir_fd = open_dir_nofollow(detached)
@@ -94,14 +132,23 @@ def remove_flat_lock_dir(detached: Path, filename: str) -> None:
                 raise NotADirectoryError(f"refusing to remove symlink: {detached}") from exc
             raise
         try:
-            with contextlib.suppress(FileNotFoundError):
-                if not stat.S_ISREG(
-                    os.stat(filename, dir_fd=dir_fd, follow_symlinks=False).st_mode
-                ):
-                    raise OSError(f"refusing to remove non-regular {filename!r} in {detached}")
-                retry_windows_permission_error(
-                    functools.partial(os.unlink, filename, dir_fd=dir_fd)
-                )
+            if extra_file_prefixes and os.listdir in os.supports_fd:
+                names = [
+                    name
+                    for name in os.listdir(dir_fd)
+                    if name == filename or name.startswith(extra_file_prefixes)
+                ]
+            else:
+                names = [filename]
+            for name in names:
+                with contextlib.suppress(FileNotFoundError):
+                    if not stat.S_ISREG(
+                        os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                    ):
+                        raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
+                    retry_windows_permission_error(
+                        functools.partial(os.unlink, name, dir_fd=dir_fd)
+                    )
         finally:
             os.close(dir_fd)
     else:  # pragma: no cover -- Windows fallback
@@ -111,12 +158,22 @@ def remove_flat_lock_dir(detached: Path, filename: str) -> None:
             return
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
             raise NotADirectoryError(f"refusing to remove non-directory: {detached}")
-        file_path = detached / filename
-        with contextlib.suppress(FileNotFoundError):
-            fst = os.lstat(file_path)
-            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
-                raise OSError(f"refusing to remove non-regular {filename!r} in {detached}")
-            retry_windows_permission_error(functools.partial(os.unlink, file_path))
+        if extra_file_prefixes:
+            with os.scandir(detached) as entries:
+                names = [
+                    entry.name
+                    for entry in entries
+                    if entry.name == filename or entry.name.startswith(extra_file_prefixes)
+                ]
+        else:
+            names = [filename]
+        for name in names:
+            file_path = detached / name
+            with contextlib.suppress(FileNotFoundError):
+                fst = os.lstat(file_path)
+                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                    raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
+                retry_windows_permission_error(functools.partial(os.unlink, file_path))
     with contextlib.suppress(FileNotFoundError):
         retry_windows_permission_error(functools.partial(os.rmdir, detached))
 
@@ -127,22 +184,36 @@ def prune_expired_flat_dirs(
     filename: str,
     retention_s: float,
     *,
-    now_s: float,
+    now_s: float | None = None,
     exclude_names: frozenset[str] = frozenset(),
+    extra_file_prefixes: tuple[str, ...] = (),
+    match_name: Callable[[str], bool] | None = None,
 ) -> None:
-    """Best-effort prune expired non-symlink flat sidecar directories in *parent*."""
+    """Best-effort prune expired non-symlink flat sidecar directories in *parent*.
+
+    When *now_s* is ``None``, :func:`probe_fs_now` is called lazily only if at
+    least one candidate sidecar directory is found.
+    """
+    resolved_now = now_s
     try:
         with os.scandir(parent) as entries:
             for entry in entries:
                 if (
                     entry.name in exclude_names
                     or not entry.name.startswith(prefixes)
+                    or (match_name is not None and not match_name(entry.name))
                     or entry.is_symlink()
                     or not entry.is_dir(follow_symlinks=False)
                 ):
                     continue
+                if resolved_now is None:
+                    resolved_now = probe_fs_now(parent)
                 with contextlib.suppress(OSError):
-                    if (now_s - entry.stat(follow_symlinks=False).st_mtime) > retention_s:
-                        remove_flat_lock_dir(Path(entry.path), filename)
+                    if (resolved_now - entry.stat(follow_symlinks=False).st_mtime) > retention_s:
+                        remove_flat_lock_dir(
+                            Path(entry.path),
+                            filename,
+                            extra_file_prefixes=extra_file_prefixes,
+                        )
     except OSError:
         log.debug("Could not scan %s for expired lock sidecars", parent, exc_info=True)

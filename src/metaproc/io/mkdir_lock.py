@@ -41,12 +41,32 @@ import secrets
 import stat
 import struct
 import sys
+import threading
 import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
+
+__all__ = [
+    # Primary API
+    "DEFAULT_POLL_INTERVAL_S",
+    "DEFAULT_TIMEOUT_S",
+    "OWNER_FILE_NAME",
+    "QUARANTINE_RETENTION_S",
+    "DirLock",
+    "LockTimeoutError",
+    "acquire_dir_lock",
+    "dir_lock",
+    "release_dir_lock",
+    # Compatibility aliases
+    "MkdirLockLease",
+    "MkdirLockTimeoutError",
+    "acquire_mkdir_lock",
+    "mkdir_lock",
+    "release_mkdir_lock",
+]
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +84,11 @@ _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CREATE_TIME_TOLERANCE_S = 1.0
 _BOOT_FALLBACK_TOLERANCE_S = 5
 _BOOT_PREFIX = "boot:"
+_MAX_POSIX_PID = 0x7FFF_FFFF
+_MAX_WIN_PID = 0xFFFF_FFFF
+
+_RELEASE_LOCKS_GUARD = threading.Lock()
+_RELEASE_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -145,6 +170,38 @@ def _macos_libc() -> ctypes.CDLL | None:
 
 
 @functools.lru_cache(maxsize=1)
+def _win_kernel32() -> Any | None:
+    if sys.platform != "win32":
+        return None
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    try:
+        k32 = win_dll("kernel32", use_last_error=True)
+        c_uint32_p = ctypes.POINTER(ctypes.c_uint32)
+        c_uint64_p = ctypes.POINTER(ctypes.c_uint64)
+        k32.GetTickCount64.argtypes = []
+        k32.GetTickCount64.restype = ctypes.c_uint64
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, c_uint32_p]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.GetProcessTimes.argtypes = [
+            ctypes.c_void_p,
+            c_uint64_p,
+            c_uint64_p,
+            c_uint64_p,
+            c_uint64_p,
+        ]
+        k32.GetProcessTimes.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        return k32
+    except OSError, AttributeError:
+        return None
+
+
+@functools.lru_cache(maxsize=1)
 def _local_boot_id() -> str | None:
     if sys.platform.startswith("linux"):
         with contextlib.suppress(OSError):
@@ -169,12 +226,11 @@ def _local_boot_id() -> str | None:
         if libc.sysctlbyname(b"kern.boottime", tv, ctypes.byref(tv_sz), None, 0) == 0:
             return f"{_BOOT_PREFIX}{struct.unpack_from('@q', tv, 0)[0]}"
         return None
-    if sys.platform == "win32":  # pragma: no cover -- Windows-only
-        if (windll := getattr(ctypes, "windll", None)) is not None:
+    if sys.platform == "win32":
+        k32 = _win_kernel32()
+        if k32 is not None:
             with contextlib.suppress(OSError, AttributeError):
-                get_ticks = windll.kernel32.GetTickCount64
-                get_ticks.restype = ctypes.c_uint64
-                return f"{_BOOT_PREFIX}{int(time.time() - float(get_ticks()) / 1000.0)}"
+                return f"{_BOOT_PREFIX}{int(time.time() - float(k32.GetTickCount64()) / 1000.0)}"
     return None
 
 
@@ -197,7 +253,6 @@ def _local_pidns() -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=1)
 def _linux_boot_time_s() -> int | None:
     with contextlib.suppress(OSError, ValueError, IndexError):
         for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
@@ -208,7 +263,7 @@ def _linux_boot_time_s() -> int | None:
 
 def _parse_linux_proc_stat(
     raw: str, *, clk_tck: int, boot_time_s: int | None
-) -> tuple[bool, float | None] | None:
+) -> tuple[bool, float | None, int | None] | None:
     rparen = raw.rfind(")")
     if rparen < 0:
         return None
@@ -216,22 +271,24 @@ def _parse_linux_proc_stat(
     if len(fields) < 20:
         return None
     if fields[0] in {"Z", "X", "x"}:
-        return False, None
+        return False, None, None
     try:
         ticks = int(fields[19])
     except ValueError:
-        return True, None
+        return True, None, None
     ct = (boot_time_s + ticks / clk_tck) if (boot_time_s is not None and clk_tck > 0) else None
-    return True, ct
+    return True, ct, ticks
 
 
-def _platform_pid_info(pid: int) -> tuple[bool, float | None] | None:
-    """Query platform process state -> ``(alive, create_time_s)``, or ``None`` if unavailable."""
+def _platform_pid_info(pid: int) -> tuple[bool, float | None, int | None] | None:
+    """Query platform process state -> ``(alive, create_time_s, start_ticks)``, or ``None``."""
     if sys.platform.startswith("linux"):
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError, ProcessLookupError:
-            return False, None
+            # Fall through to os.kill(pid, 0) so /proc hidepid=2 / ProtectProc=invisible
+            # never misclassifies another user's live process as dead.
+            return None
         except OSError:
             return None
         try:
@@ -250,28 +307,33 @@ def _platform_pid_info(pid: int) -> tuple[bool, float | None] | None:
         ctypes.set_errno(0)
         if int(libc.proc_pidinfo(pid, 3, 0, buf, 136)) >= 136:
             if struct.unpack_from("@I", buf, 4)[0] == 5:
-                return False, None
+                return False, None, None
             sec, usec = struct.unpack_from("@QQ", buf, 120)
-            return True, float(sec) + float(usec) / 1_000_000.0
+            return True, float(sec) + float(usec) / 1_000_000.0, None
         err = ctypes.get_errno()
         return (
-            (False, None) if err == errno.ESRCH else ((True, None) if err == errno.EPERM else None)
+            (False, None, None)
+            if err == errno.ESRCH
+            else ((True, None, None) if err == errno.EPERM else None)
         )
 
-    if sys.platform == "win32":  # pragma: no cover -- Windows
-        if (windll := getattr(ctypes, "windll", None)) is None:
+    if sys.platform == "win32":
+        k32 = _win_kernel32()
+        set_last_error = getattr(ctypes, "set_last_error", None)
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        if k32 is None or set_last_error is None or get_last_error is None:
             return None
-        k32 = windll.kernel32
-        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        set_last_error(0)
+        handle = k32.OpenProcess(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            err = int(k32.GetLastError())
-            return (True, None) if err == 5 else ((False, None) if err == 87 else None)
+            err = int(get_last_error())
+            return (True, None, None) if err == 5 else ((False, None, None) if err == 87 else None)
         try:
             code = ctypes.c_uint32(0)
             if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return True, None
+                return True, None, None
             if code.value != 259:  # STILL_ACTIVE
-                return False, None
+                return False, None, None
             c_ft, e_ft, k_ft, u_ft = (ctypes.c_uint64(0) for _ in range(4))
             if k32.GetProcessTimes(
                 handle,
@@ -280,22 +342,34 @@ def _platform_pid_info(pid: int) -> tuple[bool, float | None] | None:
                 ctypes.byref(k_ft),
                 ctypes.byref(u_ft),
             ):
-                return True, c_ft.value / 10_000_000.0 - 11644473600.0
-            return True, None
+                return True, c_ft.value / 10_000_000.0 - 11644473600.0, None
+            return True, None, None
         finally:
             k32.CloseHandle(handle)
 
     return None
 
 
-def _process_create_time(pid: int) -> float | None:
+def _process_identity_times(pid: int) -> tuple[float | None, int | None]:
     info = _platform_pid_info(pid)
-    return info[1] if (info is not None and info[0]) else None
+    return (info[1], info[2]) if (info is not None and info[0]) else (None, None)
 
 
-def _probe_local_pid(pid: object, *, expected_create_time: float | None = None) -> bool | None:
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
+def _process_create_time(pid: int) -> float | None:
+    return _process_identity_times(pid)[0]
+
+
+def _probe_local_pid(
+    pid: object,
+    *,
+    expected_create_time: float | None = None,
+    expected_start_ticks: int | None = None,
+) -> bool | None:
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return None
+    max_pid = _MAX_WIN_PID if sys.platform == "win32" else _MAX_POSIX_PID
+    if pid <= 0 or pid > max_pid:
+        return None
     info = _platform_pid_info(pid)
     if info is None:
         if sys.platform.startswith("linux") or sys.platform == "darwin":
@@ -309,9 +383,11 @@ def _probe_local_pid(pid: object, *, expected_create_time: float | None = None) 
                 return None
             return True
         return None
-    alive, actual_ct = info
+    alive, actual_ct, actual_ticks = info
     if not alive:
         return False
+    if expected_start_ticks is not None and actual_ticks is not None:
+        return actual_ticks == expected_start_ticks
     if (
         expected_create_time is not None
         and actual_ct is not None
@@ -337,15 +413,21 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
     elif cur_pidns is not None:
         return None
     raw_pid = owner.get("pid")
-    if raw_pid is None:
+    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
         return None
+    raw_ticks = owner.get("start_ticks")
+    ticks = (
+        raw_ticks
+        if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) and raw_ticks >= 0
+        else None
+    )
     raw_ct = owner.get("create_time")
     ct: float | None = None
     if isinstance(raw_ct, int | float | str) and not isinstance(raw_ct, bool):
         with contextlib.suppress(ValueError):
             parsed = float(raw_ct)
             ct = parsed if math.isfinite(parsed) else None
-    return _probe_local_pid(raw_pid, expected_create_time=ct)
+    return _probe_local_pid(raw_pid, expected_create_time=ct, expected_start_ticks=ticks)
 
 
 # --- Flat single-file directory helpers ---
@@ -389,6 +471,29 @@ def _probe_fs_now(parent: Path) -> float:
             probe.unlink()
 
 
+@contextlib.contextmanager
+def _serialize_in_process_release(lock_path: Path) -> Generator[None]:
+    key = os.path.normcase(os.path.join(os.path.realpath(lock_path.parent), lock_path.name))
+    with _RELEASE_LOCKS_GUARD:
+        entry = _RELEASE_LOCKS.get(key)
+        if entry is None:
+            guard = threading.Lock()
+            _RELEASE_LOCKS[key] = (guard, 1)
+        else:
+            guard, count = entry
+            _RELEASE_LOCKS[key] = (guard, count + 1)
+    try:
+        with guard:
+            yield
+    finally:
+        with _RELEASE_LOCKS_GUARD:
+            cur_guard, count = _RELEASE_LOCKS[key]
+            if count <= 1:
+                del _RELEASE_LOCKS[key]
+            else:
+                _RELEASE_LOCKS[key] = (cur_guard, count - 1)
+
+
 def _touch_dir_nofollow(path: Path) -> bool:
     try:
         if _PINNED_DIR_HANDLES and os.utime in os.supports_fd:
@@ -406,10 +511,16 @@ def _touch_dir_nofollow(path: Path) -> bool:
         else:
             os.utime(path, None)
         return True
-    except FileNotFoundError:
+    except FileNotFoundError, NotADirectoryError:
         return False
-    except OSError:
-        return path.exists()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return False
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        return stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
 
 
 def _remove_flat_dir(detached: Path) -> None:
@@ -454,11 +565,12 @@ def _prune_expired_sidecars(
     lock_path: Path,
     retention_s: float,
     *,
-    now_s: float,
+    now_s: float | None = None,
     exclude_names: frozenset[str] = frozenset(),
 ) -> None:
     base = f".{lock_path.name}."
     prefixes = (f"{base}stale-", f"{base}rel-", f"{base}stage-")
+    resolved_now = now_s
     try:
         with os.scandir(lock_path.parent) as entries:
             for entry in entries:
@@ -469,8 +581,10 @@ def _prune_expired_sidecars(
                     or not entry.is_dir(follow_symlinks=False)
                 ):
                     continue
+                if resolved_now is None:
+                    resolved_now = _probe_fs_now(lock_path.parent)
                 with contextlib.suppress(OSError):
-                    if (now_s - entry.stat(follow_symlinks=False).st_mtime) > retention_s:
+                    if (resolved_now - entry.stat(follow_symlinks=False).st_mtime) > retention_s:
                         _remove_flat_dir(Path(entry.path))
     except OSError:
         log.debug("Could not scan %s for expired lock sidecars", lock_path.parent, exc_info=True)
@@ -482,6 +596,7 @@ def _prune_expired_sidecars(
 def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
     stage_dir = lock_path.parent / f".{lock_path.name}.stage-{token}"
     pid = os.getpid()
+    create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
         {
             "version": 2,
@@ -490,7 +605,8 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
             "boot_id": _local_boot_id(),
             "pidns": _local_pidns(),
             "pid": pid,
-            "create_time": _process_create_time(pid),
+            "create_time": create_time,
+            "start_ticks": start_ticks,
             "acquired_at": datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
         sort_keys=True,
@@ -574,13 +690,9 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
         try:
             fst = os.fstat(dir_fd)
             status, owner, detail = _read_owner_file_fd(dir_fd)
-            if status == "error":
-                return _LockInspection(
-                    "unexpected", fst.st_dev, fst.st_ino, fst.st_mtime, detail=detail
-                )
             if not _dir_handle_matches_live_path(lock_path, dir_fd, fst):
                 return _LockInspection(kind="absent")
-            if status == "missing" or owner is None:
+            if status != "ok" or owner is None:
                 return _LockInspection(
                     "unexpected", fst.st_dev, fst.st_ino, fst.st_mtime, detail=detail
                 )
@@ -643,28 +755,36 @@ def _quarantine_dead_lock(
 ) -> bool:
     if (token := inspection.safe_token) is None:
         return False
-    try:
-        cur = os.lstat(lock_path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not stat.S_ISDIR(cur.st_mode) or (
-        inspection.ino != 0 and (cur.st_dev, cur.st_ino) != (inspection.dev, inspection.ino)
-    ):
-        return False
     tombstone = lock_path.parent / f".{lock_path.name}.stale-{token}"
-    try:
-        _retry_win_permission(functools.partial(os.rename, lock_path, tombstone), deadline=deadline)
-    except FileNotFoundError:
+    effective_deadline = time.monotonic() + _WIN_RETRY_S if deadline is None else deadline
+    while True:
+        cur_insp = _inspect_lock_path(lock_path)
+        if cur_insp.kind == "absent":
+            return True
+        if cur_insp.kind != "valid" or cur_insp.safe_token != token:
+            return False
+        if inspection.ino != 0 and (cur_insp.dev, cur_insp.ino) != (
+            inspection.dev,
+            inspection.ino,
+        ):
+            return False
+        try:
+            os.rename(lock_path, tombstone)
+        except FileNotFoundError:
+            return True
+        except PermissionError as exc:
+            if sys.platform != "win32" or (remaining := effective_deadline - time.monotonic()) <= 0:
+                log.debug("Could not quarantine dead lock %s -> %s: %s", lock_path, tombstone, exc)
+                return False
+            time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+            continue
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            log.debug("Could not quarantine dead lock %s -> %s: %s", lock_path, tombstone, exc)
+            return False
+        _touch_dir_nofollow(tombstone)
         return True
-    except FileExistsError:
-        return False
-    except OSError as exc:
-        log.debug("Could not quarantine dead lock %s -> %s: %s", lock_path, tombstone, exc)
-        return False
-    _touch_dir_nofollow(tombstone)
-    return True
 
 
 def _format_timeout_message(
@@ -694,9 +814,45 @@ def acquire_dir_lock(
     poll_interval: float = DEFAULT_POLL_INTERVAL_S,
     reclaim_dead: bool = True,
 ) -> DirLock:
-    """Acquire an exclusive directory lock at *lock_path* and return a bound handle."""
+    """Acquire an exclusive directory lock at *lock_path* and return a bound handle.
+
+    Stages ``.<name>.stage-<token>/owner.json`` (with ``acquired_at`` stamped at
+    staging time) and publishes it to *lock_path* in one atomic ``os.rename``
+    syscall, refreshing *lock_path*'s mtime on commit.
+
+    Args:
+        lock_path: Target directory path representing the mutex. Must have a
+            valid final path component (not empty, ``"."``, or ``".."``).
+        timeout: Maximum seconds to wait before raising :exc:`LockTimeoutError`.
+            Must be finite and non-negative.
+        poll_interval: Seconds to sleep between contention retries. Must be
+            finite and non-negative.
+        reclaim_dead: When ``True`` (default), automatically quarantine locks
+            strictly proven dead on the local ``(host, boot_id, pidns, pid)``
+            scope. Pass ``False`` to disable automatic reclaim completely.
+
+    Returns:
+        A token- and inode-bound :class:`DirLock` handle whose :meth:`DirLock.release`
+        method safely releases only this acquisition.
+
+    Raises:
+        ValueError: If *lock_path* has an invalid name or *timeout* /
+            *poll_interval* is non-finite or negative.
+        NotADirectoryError: If *lock_path* is an existing symlink or regular file.
+        LockTimeoutError: If the lock remains contended or unexpected past *timeout*.
+        OSError: On unrecoverable filesystem errors (e.g., ``EACCES``, ``EROFS``,
+            ``ENOSPC``).
+    """
+    if not lock_path.name or lock_path.name in {".", ".."}:
+        raise ValueError(f"invalid lock path name: {lock_path}")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"timeout must be a finite non-negative number, got {timeout!r}")
+    if not math.isfinite(poll_interval) or poll_interval < 0:
+        raise ValueError(
+            f"poll_interval must be a finite non-negative number, got {poll_interval!r}"
+        )
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    retention_s = max(QUARANTINE_RETENTION_S, max(0.0, timeout) + QUARANTINE_RETENTION_S)
+    retention_s = max(QUARANTINE_RETENTION_S, timeout + QUARANTINE_RETENTION_S)
     deadline = time.monotonic() + timeout
     token = secrets.token_hex(16)
     stage_dir, stage_stat = _prepare_stage_dir(lock_path, token)
@@ -712,8 +868,15 @@ def acquire_dir_lock(
     def _finish(dev: int, ino: int) -> DirLock:
         nonlocal stage_consumed
         stage_consumed = True
-        _prune_expired_sidecars(lock_path, retention_s, now_s=_probe_fs_now(lock_path.parent))
-        return DirLock(lock_path=lock_path, token=token, dev=dev, ino=ino)
+        lease = DirLock(lock_path=lock_path, token=token, dev=dev, ino=ino)
+        try:
+            _touch_dir_nofollow(lock_path)
+            _prune_expired_sidecars(lock_path, retention_s)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                lease.release()
+            raise
+        return lease
 
     try:
         while True:
@@ -782,7 +945,6 @@ def acquire_dir_lock(
                     _prune_expired_sidecars(
                         lock_path,
                         retention_s,
-                        now_s=_probe_fs_now(lock_path.parent),
                         exclude_names=frozenset({stage_dir.name}),
                     )
                     last_prune_mono = now
@@ -807,40 +969,80 @@ def release_dir_lock(
     expected_dev: int | None = None,
     expected_ino: int | None = None,
 ) -> bool:
-    """Release *lock_path* via atomic rename to ``.<name>.rel-<token>`` and flat cleanup."""
-    insp = _inspect_lock_path(lock_path)
-    if insp.kind == "absent":
-        return False
-    if insp.kind == "unexpected":
-        raise OSError(f"refusing to release lock path {lock_path}: {insp.detail}")
-    if (
-        expected_dev is not None
-        and expected_ino is not None
-        and (insp.dev, insp.ino) != (expected_dev, expected_ino)
-    ):
-        return False
-    if token is not None and (insp.owner is None or insp.owner.get("token") != token):
-        return False
+    """Release *lock_path* via token-verified rename to ``.<name>.stale-<token>`` and cleanup.
 
-    suffix = (
-        token
-        if (token is not None and _SAFE_TOKEN_RE.fullmatch(token))
-        else (insp.safe_token or secrets.token_hex(8))
-    )
-    detached = lock_path.parent / f".{lock_path.name}.rel-{suffix}"
-    try:
-        _retry_win_permission(functools.partial(os.rename, lock_path, detached))
-    except FileNotFoundError, FileExistsError:
-        return False
-    except OSError as exc:
-        if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
-            return False
-        raise
-    try:
-        _remove_flat_dir(detached)
-    except OSError:
-        log.warning("Failed to remove detached lock directory %s", detached, exc_info=True)
-    return True
+    Renaming into the same ``.stale-<token>`` path used by dead-owner quarantine
+    ensures a retained quarantine tombstone atomically blocks any delayed
+    release from touching a successor, while normal release removes the detached
+    directory immediately so the parent stays clean.
+
+    Args:
+        lock_path: Directory lock path to release.
+        token: Optional owner token to require before releasing.
+        expected_dev: Optional device ID captured at acquisition time.
+        expected_ino: Optional inode number captured at acquisition time.
+
+    Returns:
+        ``True`` if this call detached *lock_path*; ``False`` if *lock_path* was
+        already absent, displaced by a different owner/inode, or concurrently
+        released/quarantined.
+
+    Raises:
+        OSError: If *lock_path* is a symlink, non-directory, unreadable, or a
+            same-inode directory with missing/corrupt ``owner.json``.
+    """
+    with _serialize_in_process_release(lock_path):
+        effective_deadline = time.monotonic() + _WIN_RETRY_S
+        while True:
+            insp = _inspect_lock_path(lock_path)
+            if insp.kind == "absent":
+                return False
+            if insp.kind == "unexpected":
+                if (
+                    expected_dev is not None
+                    and expected_ino is not None
+                    and insp.ino != 0
+                    and (insp.dev, insp.ino) != (expected_dev, expected_ino)
+                ):
+                    return False
+                raise OSError(f"refusing to release lock path {lock_path}: {insp.detail}")
+            if (
+                expected_dev is not None
+                and expected_ino is not None
+                and (insp.dev, insp.ino) != (expected_dev, expected_ino)
+            ):
+                return False
+            if token is not None and (insp.owner is None or insp.owner.get("token") != token):
+                return False
+
+            suffix = (
+                token
+                if (token is not None and _SAFE_TOKEN_RE.fullmatch(token))
+                else (insp.safe_token or secrets.token_hex(8))
+            )
+            detached = lock_path.parent / f".{lock_path.name}.stale-{suffix}"
+            try:
+                os.rename(lock_path, detached)
+            except FileNotFoundError, FileExistsError:
+                return False
+            except PermissionError:
+                if (
+                    sys.platform != "win32"
+                    or (remaining := effective_deadline - time.monotonic()) <= 0
+                ):
+                    raise
+                time.sleep(min(_WIN_RETRY_POLL_S, remaining))
+                continue
+            except OSError as exc:
+                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                    return False
+                raise
+            break
+        try:
+            _remove_flat_dir(detached)
+        except OSError:
+            log.warning("Failed to remove detached lock directory %s", detached, exc_info=True)
+        return True
 
 
 @contextlib.contextmanager
@@ -851,7 +1053,23 @@ def dir_lock(
     poll_interval: float = DEFAULT_POLL_INTERVAL_S,
     reclaim_dead: bool = True,
 ) -> Generator[None]:
-    """Hold an exclusive advisory directory lock at *lock_path*."""
+    """Hold an exclusive advisory directory lock at *lock_path*.
+
+    Args:
+        lock_path: Target directory path representing the mutex.
+        timeout: Maximum seconds to wait before raising :exc:`LockTimeoutError`.
+        poll_interval: Seconds to sleep between contention retries.
+        reclaim_dead: Whether to automatically quarantine proven-dead local
+            owners (default ``True``).
+
+    Raises:
+        ValueError: On invalid *lock_path*, *timeout*, or *poll_interval*.
+        NotADirectoryError: If *lock_path* is an existing symlink or regular file.
+        LockTimeoutError: If acquisition times out.
+        OSError: On unrecoverable filesystem errors during acquisition.
+            ``OSError`` during teardown release is logged at debug level and
+            suppressed so exceptions from the body are not masked.
+    """
     lease = acquire_dir_lock(
         lock_path, timeout=timeout, poll_interval=poll_interval, reclaim_dead=reclaim_dead
     )

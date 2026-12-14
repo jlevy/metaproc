@@ -7,8 +7,9 @@ the same host by publishing a populated flat staging directory
 ``os.rename`` syscall.
 
 Slot release and stale-slot quarantine use symlink-refusing, token-verified
-atomic renames (``.slot-<id>.rel-<token>`` and ``.slot-<id>.stale-<token>``)
-and non-recursive flat-directory cleanup. :meth:`HostAdmissionGate.record_child`
+atomic renames into ``.slot-<id>.stale-<token>`` (with immediate flat cleanup on
+normal release and retained tombstones on quarantine) and non-recursive
+flat-directory cleanup. :meth:`HostAdmissionGate.record_child`
 pins updates to the existing slot directory descriptor so displaced holders can
 neither overwrite a successor's lease nor resurrect a released slot.
 """
@@ -34,20 +35,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from strif import atomic_output_file
-
 from metaproc.io._lock_fs import (
     O_CLOEXEC,
     O_NOFOLLOW,
     PINNED_DIR_HANDLES,
+    WIN_PERMISSION_RETRY_POLL_S,
+    WIN_PERMISSION_RETRY_S,
     dir_handle_matches_live_path,
     open_dir_nofollow,
     probe_fs_now,
     prune_expired_flat_dirs,
     remove_flat_lock_dir,
     retry_windows_permission_error,
+    serialize_in_process_release,
 )
 from metaproc.io.process_liveness import (
+    ProcessIdentity,
     current_process_identity,
     parse_float,
     probe_process_liveness,
@@ -63,9 +66,17 @@ SLOT_QUARANTINE_RETENTION_S = 300.0
 _CONTENTION_PRUNE_INTERVAL_S = 1.0
 
 _LEASE_FILE_NAME = "lease.json"
+_LEASE_TMP_PREFIX = f".{_LEASE_FILE_NAME}.tmp."
+_LEASE_TMP_PREFIXES = (_LEASE_TMP_PREFIX,)
 _MAX_LEASE_FILE_BYTES = 262_144
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SLOT_SIDECAR_RE = re.compile(r"^\.slot-\d+\.(?:stale|rel|released|stage)-")
 _PINNED_DIR_HANDLES = PINNED_DIR_HANDLES
+
+
+def _is_slot_sidecar_name(name: str) -> bool:
+    return _SLOT_SIDECAR_RE.match(name) is not None
+
 
 type _LeaseReadResult = tuple[Literal["ok", "missing", "error"], dict[str, object] | None, str]
 
@@ -242,13 +253,9 @@ def _inspect_slot_dir(slot_dir: Path) -> _SlotInspection:
         try:
             fst = os.fstat(dir_fd)
             status, payload, detail = _read_lease_from_fd(dir_fd)
-            if status == "error":
-                return _SlotInspection(
-                    "unexpected", fst.st_dev, fst.st_ino, fst.st_mtime, detail=detail
-                )
             if not dir_handle_matches_live_path(slot_dir, dir_fd, fst):
                 return _SlotInspection(kind="absent")
-            if status == "missing" or payload is None:
+            if status != "ok" or payload is None:
                 return _SlotInspection(
                     "unexpected", fst.st_dev, fst.st_ino, fst.st_mtime, detail=detail
                 )
@@ -325,7 +332,7 @@ def _write_lease_in_dir_fd(
 ) -> bool:
     """Atomically replace ``lease.json`` inside a pinned slot directory handle."""
     encoded = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
-    tmp_name = f".{_LEASE_FILE_NAME}.tmp.{secrets.token_hex(8)}"
+    tmp_name = f"{_LEASE_TMP_PREFIX}{secrets.token_hex(8)}"
     committed = False
     try:
         _write_bytes_create_only(Path(tmp_name), encoded, dir_fd=dir_fd)
@@ -347,33 +354,43 @@ def _write_lease_in_dir_fd(
                 os.unlink(tmp_name, dir_fd=dir_fd)
 
 
-def _quarantine_slot_dir(slot_dir: Path, inspection: _SlotInspection) -> bool:
+def _quarantine_slot_dir(
+    slot_dir: Path, inspection: _SlotInspection, *, deadline: float | None = None
+) -> bool:
     """Quarantine a proven-dead slot in one syscall to ``.slot-<id>.stale-<token>``."""
     token = inspection.safe_token
     if token is None:
         return False
-    try:
-        cur = os.lstat(slot_dir)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    if not stat.S_ISDIR(cur.st_mode) or (
-        inspection.ino != 0 and (cur.st_dev, cur.st_ino) != (inspection.dev, inspection.ino)
-    ):
-        return False
     tombstone = slot_dir.parent / f".{slot_dir.name}.stale-{token}"
-    try:
-        retry_windows_permission_error(functools.partial(os.rename, slot_dir, tombstone))
-    except FileNotFoundError:
+    effective_deadline = time.monotonic() + WIN_PERMISSION_RETRY_S if deadline is None else deadline
+    while True:
+        cur_insp = _inspect_slot_dir(slot_dir)
+        if cur_insp.kind == "absent":
+            return True
+        if cur_insp.kind != "valid" or cur_insp.safe_token != token:
+            return False
+        if inspection.ino != 0 and (cur_insp.dev, cur_insp.ino) != (
+            inspection.dev,
+            inspection.ino,
+        ):
+            return False
+        try:
+            os.rename(slot_dir, tombstone)
+        except FileNotFoundError:
+            return True
+        except PermissionError as exc:
+            if sys.platform != "win32" or (remaining := effective_deadline - time.monotonic()) <= 0:
+                log.debug("Could not quarantine slot %s -> %s: %s", slot_dir, tombstone, exc)
+                return False
+            time.sleep(min(WIN_PERMISSION_RETRY_POLL_S, remaining))
+            continue
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            log.debug("Could not quarantine slot %s -> %s: %s", slot_dir, tombstone, exc)
+            return False
+        _touch_dir_nofollow(tombstone)
         return True
-    except FileExistsError:
-        return False
-    except OSError as exc:
-        log.debug("Could not quarantine slot %s -> %s: %s", slot_dir, tombstone, exc)
-        return False
-    _touch_dir_nofollow(tombstone)
-    return True
 
 
 def _slot_process_liveness(
@@ -449,19 +466,28 @@ class HostAdmissionGate:
     ) -> HostAdmissionLease:
         """Wait until a host slot is available and return its lease."""
         self.namespace_dir.mkdir(parents=True, exist_ok=True)
-        probe_fs_time = probe_fs_now(self.namespace_dir)
-        probe_mono = time.monotonic()
-        deadline = None if self.acquire_timeout_s is None else probe_mono + self.acquire_timeout_s
+        ident = current_process_identity()
+        fs_clock: tuple[float, float] | None = None
+
+        def _get_fs_now() -> float:
+            nonlocal fs_clock
+            if fs_clock is None:
+                fs_clock = (probe_fs_now(self.namespace_dir), time.monotonic())
+            return fs_clock[0] + (time.monotonic() - fs_clock[1])
+
+        deadline = (
+            None if self.acquire_timeout_s is None else time.monotonic() + self.acquire_timeout_s
+        )
         reported_wait = False
         while True:
-            fs_now = probe_fs_time + (time.monotonic() - probe_mono)
             for slot_id in range(self.limit):
                 lease = self._try_acquire_slot(
                     slot_id,
                     label=label,
                     pool_id=pool_id,
                     metadata=metadata or {},
-                    fs_now=fs_now,
+                    ident=ident,
+                    get_fs_now=_get_fs_now,
                     deadline=deadline,
                 )
                 if lease is not None:
@@ -483,49 +509,74 @@ class HostAdmissionGate:
 
     def release(self, lease: HostAdmissionLease) -> None:
         """Release *lease* by token-verified atomic rename if still owned."""
-        inspection = _inspect_slot_dir(lease.slot_dir)
-        if inspection.kind == "absent":
-            return
-        if inspection.kind != "valid" or inspection.payload is None:
-            log.warning(
-                "Refusing to release host admission slot %s (%s)",
-                lease.slot_dir,
-                inspection.detail,
-            )
-            return
-        if (
-            lease.dev is not None
-            and lease.ino is not None
-            and (inspection.dev, inspection.ino) != (lease.dev, lease.ino)
-        ):
-            log.warning(
-                "Host admission slot inode changed on release; leaving slot intact: %s",
-                lease.slot_dir,
-            )
-            return
-        if inspection.payload.get("token") != lease.token:
-            log.warning(
-                "Host admission slot token mismatch on release; leaving slot intact: %s",
-                lease.slot_dir,
-            )
-            return
+        with serialize_in_process_release(lease.slot_dir):
+            effective_deadline = time.monotonic() + WIN_PERMISSION_RETRY_S
+            while True:
+                inspection = _inspect_slot_dir(lease.slot_dir)
+                if inspection.kind == "absent":
+                    return
+                if inspection.kind != "valid" or inspection.payload is None:
+                    log.warning(
+                        "Refusing to release host admission slot %s (%s)",
+                        lease.slot_dir,
+                        inspection.detail,
+                    )
+                    return
+                if (
+                    lease.dev is not None
+                    and lease.ino is not None
+                    and (inspection.dev, inspection.ino) != (lease.dev, lease.ino)
+                ):
+                    log.warning(
+                        "Host admission slot inode changed on release; leaving slot intact: %s",
+                        lease.slot_dir,
+                    )
+                    return
+                if inspection.payload.get("token") != lease.token:
+                    log.warning(
+                        "Host admission slot token mismatch on release; leaving slot intact: %s",
+                        lease.slot_dir,
+                    )
+                    return
 
-        suffix = lease.token if _SAFE_TOKEN_RE.fullmatch(lease.token) else secrets.token_hex(8)
-        detached = lease.slot_dir.parent / f".{lease.slot_dir.name}.rel-{suffix}"
-        try:
-            retry_windows_permission_error(functools.partial(os.rename, lease.slot_dir, detached))
-        except FileNotFoundError, FileExistsError:
-            return
-        except OSError as exc:
-            if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                log.warning(
-                    "Failed to release host admission slot %s", lease.slot_dir, exc_info=True
+                suffix = (
+                    lease.token if _SAFE_TOKEN_RE.fullmatch(lease.token) else secrets.token_hex(8)
                 )
-            return
-        try:
-            remove_flat_lock_dir(detached, _LEASE_FILE_NAME)
-        except OSError:
-            log.warning("Failed to remove detached host admission slot %s", detached, exc_info=True)
+                detached = lease.slot_dir.parent / f".{lease.slot_dir.name}.stale-{suffix}"
+                try:
+                    os.rename(lease.slot_dir, detached)
+                except FileNotFoundError, FileExistsError:
+                    return
+                except PermissionError:
+                    if (
+                        sys.platform != "win32"
+                        or (remaining := effective_deadline - time.monotonic()) <= 0
+                    ):
+                        log.warning(
+                            "Failed to release host admission slot %s",
+                            lease.slot_dir,
+                            exc_info=True,
+                        )
+                        return
+                    time.sleep(min(WIN_PERMISSION_RETRY_POLL_S, remaining))
+                    continue
+                except OSError as exc:
+                    if exc.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
+                        log.warning(
+                            "Failed to release host admission slot %s",
+                            lease.slot_dir,
+                            exc_info=True,
+                        )
+                    return
+                break
+            try:
+                remove_flat_lock_dir(
+                    detached, _LEASE_FILE_NAME, extra_file_prefixes=_LEASE_TMP_PREFIXES
+                )
+            except OSError:
+                log.warning(
+                    "Failed to remove detached host admission slot %s", detached, exc_info=True
+                )
 
     def record_child(
         self,
@@ -589,11 +640,20 @@ class HostAdmissionGate:
         current["external_id"] = external_id
         current["backend"] = backend
         current["updated_at"] = _now()
-        with contextlib.suppress(FileNotFoundError):
-            with atomic_output_file(lease.lease_file, make_parents=False) as tmp:
-                _ = Path(tmp).write_text(
-                    json.dumps(current, indent=2, sort_keys=True), encoding="utf-8"
+        encoded = json.dumps(current, indent=2, sort_keys=True).encode("utf-8")
+        tmp_path = lease.slot_dir / f"{_LEASE_TMP_PREFIX}{secrets.token_hex(8)}"
+        committed = False
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                _write_bytes_create_only(tmp_path, encoded)
+                retry_windows_permission_error(
+                    functools.partial(os.replace, tmp_path, lease.lease_file)
                 )
+                committed = True
+        finally:
+            if not committed:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
 
     def _try_acquire_slot(
         self,
@@ -602,12 +662,26 @@ class HostAdmissionGate:
         label: str,
         pool_id: str,
         metadata: dict[str, object],
+        ident: ProcessIdentity | None = None,
         fs_now: float | None = None,
+        get_fs_now: Callable[[], float] | None = None,
         deadline: float | None = None,
     ) -> HostAdmissionLease | None:
         slot_dir = self.namespace_dir / f"slot-{slot_id}"
+        try:
+            os.lstat(slot_dir)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            if not self._reclaim_if_stale(
+                slot_dir, fs_now=fs_now, get_fs_now=get_fs_now, deadline=deadline
+            ):
+                return None
+
+        resolved_ident = current_process_identity() if ident is None else ident
         token = uuid.uuid4().hex
-        ident = current_process_identity()
         now_iso = _now()
         encoded = json.dumps(
             {
@@ -618,11 +692,11 @@ class HostAdmissionGate:
                 "token": token,
                 "label": label,
                 "pool_id": pool_id,
-                "owner_host": ident.host,
-                "owner_boot_id": ident.boot_id,
-                "owner_pidns": ident.pidns,
-                "owner_pid": ident.pid,
-                "owner_create_time": ident.create_time,
+                "owner_host": resolved_ident.host,
+                "owner_boot_id": resolved_ident.boot_id,
+                "owner_pidns": resolved_ident.pidns,
+                "owner_pid": resolved_ident.pid,
+                "owner_create_time": resolved_ident.create_time,
                 "child_pid": None,
                 "child_create_time": None,
                 "external_id": None,
@@ -679,27 +753,24 @@ class HostAdmissionGate:
                 return "acquired", stage_stat.st_dev, stage_stat.st_ino
 
             outcome, dev, ino = _commit()
-            if outcome == "occupied":
-                current_fs_now = probe_fs_now(self.namespace_dir) if fs_now is None else fs_now
-                if self._reclaim_if_stale(
-                    slot_dir, fs_now=current_fs_now, exclude_names=frozenset({stage_dir.name})
-                ):
-                    outcome, dev, ino = _commit()
+            if outcome == "occupied" and self._reclaim_if_stale(
+                slot_dir,
+                fs_now=fs_now,
+                get_fs_now=get_fs_now,
+                exclude_names=frozenset({stage_dir.name}),
+                deadline=deadline,
+            ):
+                outcome, dev, ino = _commit()
             if outcome != "acquired":
                 return None
         finally:
             if not stage_consumed:
                 with contextlib.suppress(OSError):
-                    remove_flat_lock_dir(stage_dir, _LEASE_FILE_NAME)
+                    remove_flat_lock_dir(
+                        stage_dir, _LEASE_FILE_NAME, extra_file_prefixes=_LEASE_TMP_PREFIXES
+                    )
 
-        prune_expired_flat_dirs(
-            self.namespace_dir,
-            (".slot-",),
-            _LEASE_FILE_NAME,
-            self._quarantine_retention_s(),
-            now_s=probe_fs_now(self.namespace_dir) if fs_now is None else fs_now,
-        )
-        return HostAdmissionLease(
+        lease = HostAdmissionLease(
             namespace=self.namespace,
             slot_id=slot_id,
             slot_dir=slot_dir,
@@ -710,6 +781,20 @@ class HostAdmissionGate:
             dev=dev,
             ino=ino,
         )
+        try:
+            prune_expired_flat_dirs(
+                self.namespace_dir,
+                (".slot-",),
+                _LEASE_FILE_NAME,
+                self._quarantine_retention_s(),
+                now_s=fs_now,
+                extra_file_prefixes=_LEASE_TMP_PREFIXES,
+                match_name=_is_slot_sidecar_name,
+            )
+        except BaseException:
+            self.release(lease)
+            raise
+        return lease
 
     def _quarantine_or_prune_expired(
         self,
@@ -718,8 +803,9 @@ class HostAdmissionGate:
         *,
         fs_now: float,
         exclude_names: frozenset[str] = frozenset(),
+        deadline: float | None = None,
     ) -> bool:
-        if _quarantine_slot_dir(slot_dir, inspection):
+        if _quarantine_slot_dir(slot_dir, inspection, deadline=deadline):
             return True
         now_mono = time.monotonic()
         if (
@@ -733,9 +819,11 @@ class HostAdmissionGate:
                 self._quarantine_retention_s(),
                 now_s=fs_now,
                 exclude_names=exclude_names,
+                extra_file_prefixes=_LEASE_TMP_PREFIXES,
+                match_name=_is_slot_sidecar_name,
             )
             self._last_contention_prune_mono = now_mono
-            return _quarantine_slot_dir(slot_dir, inspection)
+            return _quarantine_slot_dir(slot_dir, inspection, deadline=deadline)
         return False
 
     def _reclaim_if_stale(
@@ -743,7 +831,9 @@ class HostAdmissionGate:
         slot_dir: Path,
         *,
         fs_now: float | None = None,
+        get_fs_now: Callable[[], float] | None = None,
         exclude_names: frozenset[str] = frozenset(),
+        deadline: float | None = None,
     ) -> bool:
         inspection = _inspect_slot_dir(slot_dir)
         if inspection.kind == "absent":
@@ -754,12 +844,7 @@ class HostAdmissionGate:
             )
             return False
 
-        current_fs_now = probe_fs_now(self.namespace_dir) if fs_now is None else fs_now
-        age_s = max(0.0, current_fs_now - inspection.mtime)
         payload = inspection.payload
-        if payload.get("child_pid") is None and age_s < UNRECORDED_LEASE_GRACE_S:
-            return False
-
         owner_liveness = _slot_process_liveness(
             payload, pid_key="owner_pid", create_time_key="owner_create_time"
         )
@@ -769,8 +854,21 @@ class HostAdmissionGate:
         # Fail closed on True (alive / AccessDenied) or None (remote/unknown scope).
         if owner_liveness is not False or child_liveness is not False:
             return False
+
+        current_fs_now = (
+            fs_now
+            if fs_now is not None
+            else (get_fs_now() if get_fs_now is not None else probe_fs_now(self.namespace_dir))
+        )
+        age_s = max(0.0, current_fs_now - inspection.mtime)
+        if payload.get("child_pid") is None and age_s < UNRECORDED_LEASE_GRACE_S:
+            return False
         return self._quarantine_or_prune_expired(
-            slot_dir, inspection, fs_now=current_fs_now, exclude_names=exclude_names
+            slot_dir,
+            inspection,
+            fs_now=current_fs_now,
+            exclude_names=exclude_names,
+            deadline=deadline,
         )
 
 
