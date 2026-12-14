@@ -51,7 +51,6 @@ HEARTBEAT_INTERVAL_S = 30
 STALE_THRESHOLD_S = 120  # 4x heartbeat — generous for NFS latency
 LEASE_LOCK_TIMEOUT_S = 5.0
 LEASE_LOCK_RETRY_S = 0.05
-LEASE_LOCK_STALE_S: float | None = None
 
 _owned_lease_tokens: dict[Path, str] = {}
 _owned_lease_tokens_lock = threading.Lock()
@@ -336,7 +335,6 @@ class _LeaseWriteLock:
                 self._path,
                 timeout=LEASE_LOCK_TIMEOUT_S,
                 poll_interval=LEASE_LOCK_RETRY_S,
-                stale_after=LEASE_LOCK_STALE_S,
             )
         except MkdirLockTimeoutError as exc:
             msg = f"Timed out waiting for lease lock {self._path}: {exc}"

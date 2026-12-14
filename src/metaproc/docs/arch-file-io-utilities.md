@@ -111,8 +111,8 @@ helper expresses each one here.
 | Contract | What a reader may observe | Helper |
 | --- | --- | --- |
 | **Publish, replacement allowed** | No file, the old contents, or the complete new contents | `atomic_write_text`, `atomic_write_bytes`, `atomic_output_file`, `write_yaml_file`, `fmf_write`, `write_secret_text` |
-| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new file appears in one step | Stage the file, then use a no-replace commit primitive; no general helper is exported here |
-| **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `mkdir_lock.acquire_mkdir_lock` for directory claims, `path.open("x")` for files |
+| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new entry appears in one step | `mkdir_lock.acquire_mkdir_lock` for exclusive directory locks (stages `owner.json`, commits via 1-syscall `os.rename`); no general single-file helper is exported here |
+| **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `path.open("x")` for files |
 | **Append** | Records accumulate; concurrent writers do not race on the file position | `path.open("a")` |
 | **Live stream** | Output as the producer writes it, incomplete by design | `path.open("w")` handed to a subprocess or a tailing reader |
 | **Private staging** | Nothing — the file has no published destination | `temp_output_file`, `temp_output_dir` |

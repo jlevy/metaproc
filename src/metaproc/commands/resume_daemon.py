@@ -151,11 +151,7 @@ def resume_daemon_cmd(
             # re-dispatch the same checkpoint.
             lock_path = _lock_path_for(checkpoint_path)
             try:
-                lock_lease = acquire_mkdir_lock(
-                    lock_path,
-                    timeout=0.0,
-                    stale_after=None,
-                )
+                lock_lease = acquire_mkdir_lock(lock_path, timeout=0.0)
             except MkdirLockTimeoutError:
                 log.debug(
                     "resume-daemon: skipping %s (lock held by peer)",

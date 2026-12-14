@@ -9,7 +9,7 @@ status: Approved
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-10-21) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-14) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -420,10 +420,13 @@ Each slot is acquired by atomic directory creation and contains a lease with the
 PID, label, pool id, limit, and timestamps.
 Pool-owned admission also records the launched child identity; the outer scalar path
 records only the owner.
-Stale reclamation checks the recorded process identities and uses a grace period for
-incomplete leases. A surviving child is protected only when its identity was recorded.
-The stale check and removal are separate operations, so concurrent reclamation is not
-protected by the atomic slot-creation primitive.
+Each slot is staged with a complete `lease.json` and published atomically to `slot-<id>`
+in one `os.rename` syscall.
+Stale reclamation checks the recorded host/boot/PID-namespace-scoped process identities
+(with a grace period before reclaiming a lease whose child PID has not yet been
+recorded) and quarantines proven-dead slots in one syscall via
+`os.rename(slot_dir, .slot-<id>.stale-<token>)` so concurrent reclaimers cannot evict a
+successor. A surviving child is protected only when its identity was recorded.
 
 A pool configured to fail open, which is how `run-process` configures its run-owned
 pool, and the outer scalar path both wait 60 seconds and then launch without a lease:
@@ -461,28 +464,30 @@ needs, with the admission limitations above taken into account.
 
 ## Locking Primitive
 
-RunPool host coordination uses atomic directory creation as its locking primitive.
-A held slot is a directory, and lease metadata inside that directory describes the
-owner, child process, timestamps, and stale-reclaim evidence.
+RunPool host coordination uses atomic 1-syscall directory publication (`os.rename` of a
+populated staging directory onto the lock or slot path) as its locking primitive.
+A held slot is a directory containing `lease.json`, which describes the owner, child
+process, timestamps, and stale-reclaim evidence.
 
-Use the existing mkdir-based helpers and patterns for RunPool and RunPool-adjacent
+Use the existing directory-lock helpers and patterns for RunPool and RunPool-adjacent
 coordination. Do not introduce `flock(2)`, `fcntl.flock`, `fcntl.lockf`, `filelock`,
 `portalocker`, or other kernel-state file-locking libraries in this subsystem.
 
 This rule exists because the coordination surface must work on local disks and shared
 filesystems such as NFS, Filestore, and SMB:
 
-- `mkdir` is the visible state transition.
-  Either the directory exists or it does not, and the lease metadata remains inspectable
-  after process death.
+- Atomic directory publication is the visible state transition.
+  Either the populated directory exists or it does not, and the lease metadata remains
+  inspectable after process death.
 - Kernel-held advisory locks can disappear after client or process failure in ways the
   application cannot inspect, which makes stale-state recovery harder to reason about.
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `metaproc.io.mkdir_lock`. `host_admission.py` owns the RunPool
-slot lease format because it needs lease-content-aware stale checks using PID and
-process create-time evidence.
+The reusable helper is `metaproc.io.mkdir_lock` (an exclusive single-file directory
+mutex holding `owner.json` with fail-closed dead-owner quarantine).
+`host_admission.py` owns the RunPool slot lease format because it tracks both owner and
+launched child PIDs with create-time evidence and an unrecorded-child grace period.
 
 ## Visibility Contract
 

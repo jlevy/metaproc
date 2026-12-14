@@ -17,7 +17,6 @@ from metaproc.paths import CLAIMED_ITEMS_FILE, step_state_dir
 CLAIM_LOCK_DIR = ".claim.lock"
 CLAIM_LOCK_TIMEOUT_S = 90.0
 CLAIM_LOCK_POLL_S = 0.05
-CLAIM_LOCK_STALE_S = 60.0
 
 
 ClaimLockTimeoutError = MkdirLockTimeoutError
@@ -107,7 +106,6 @@ def _step_claim_lock(run_dir: Path, step_id: str) -> Generator[None]:
         lock_path,
         timeout=CLAIM_LOCK_TIMEOUT_S,
         poll_interval=CLAIM_LOCK_POLL_S,
-        stale_after=CLAIM_LOCK_STALE_S,
     ):
         yield
 
