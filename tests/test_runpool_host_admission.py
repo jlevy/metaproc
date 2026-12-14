@@ -456,7 +456,7 @@ def test_stale_fd_slot_inspection_race_never_evicts_successor(
     l3_active = threading.Event()
     paused = False
 
-    def hooked_read_fd(dir_fd: int) -> tuple[dict[str, object] | None, bool]:
+    def hooked_read_fd(dir_fd: int) -> tuple[bool, dict[str, object] | None, bool, str]:
         nonlocal paused
         if not paused:
             paused = True
@@ -604,3 +604,141 @@ def test_int_or_none_non_finite_and_strict_scope_slot_liveness() -> None:
         )
         is None
     )
+
+
+def test_stalled_creator_create_only_init_never_admits_two_holders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Creator stalled after os.mkdir(slot-0) cannot share successor I2 via create-only init."""
+    slots_root = tmp_path / "slots"
+    gate1 = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.08
+    )
+    gate2 = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    slot_dir = gate1.namespace_dir / "slot-0"
+
+    h1_created_i1 = threading.Event()
+    w1_acquired_i2 = threading.Event()
+    real_mkdir = os.mkdir
+    stalled_once = False
+
+    def stall_after_first_slot_mkdir(
+        path: os.PathLike[str] | str, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        nonlocal stalled_once
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        if Path(path) == slot_dir and not stalled_once:
+            stalled_once = True
+            old = time.time() - (EMPTY_SLOT_GRACE_S + 60)
+            os.utime(slot_dir, (old, old))
+            h1_created_i1.set()
+            assert w1_acquired_i2.wait(timeout=5.0)
+
+    monkeypatch.setattr("os.mkdir", stall_after_first_slot_mkdir)
+
+    h1_outcome: list[object] = []
+
+    def run_h1() -> None:
+        try:
+            h1_outcome.append(asyncio.run(gate1.acquire(label="h1", pool_id="p1")))
+        except TimeoutError as exc:
+            h1_outcome.append(exc)
+
+    t1 = threading.Thread(target=run_h1)
+    t1.start()
+    assert h1_created_i1.wait(timeout=5.0)
+
+    # W1 reclaims empty I1 and acquires I2 with its own create-only .lease.init + lease.json.
+    lease_w1 = asyncio.run(gate2.acquire(label="w1", pool_id="p2"))
+    w1_acquired_i2.set()
+    t1.join(timeout=5.0)
+
+    try:
+        assert len(h1_outcome) == 1
+        assert isinstance(h1_outcome[0], TimeoutError), f"H1 should fail closed, got {h1_outcome}"
+        payload = json.loads(lease_w1.lease_file.read_text(encoding="utf-8"))
+        assert payload["token"] == lease_w1.token
+    finally:
+        gate2.release(lease_w1)
+
+
+def test_orphaned_slot_quarantine_wrapper_recovers_after_retention(tmp_path: Path) -> None:
+    """Expired orphaned .slot-0.stale-* wrapper is pruned during contention; fresh one blocks."""
+    slots_root = tmp_path / "slots"
+    namespace_dir = slots_root / "local-agents"
+    slot_dir = namespace_dir / "slot-0"
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "lease.json").write_text(
+        json.dumps(
+            {
+                "schema": "metaproc.runpool.host-admission/v1",
+                "namespace": "local-agents",
+                "slot_id": 0,
+                "limit": 1,
+                "token": "dead-orphan-slot",
+                "label": "dead",
+                "pool_id": "dead-pool",
+                "owner_pid": 999999999,
+                "owner_create_time": None,
+                "child_pid": None,
+                "child_create_time": None,
+                "acquired_at": "2026-05-17T00:00:00Z",
+                "updated_at": "2026-05-17T00:00:00Z",
+                "metadata": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    old_slot = time.time() - (UNRECORDED_LEASE_GRACE_S + 30)
+    os.utime(slot_dir, (old_slot, old_slot))
+
+    q_dir = namespace_dir / ".slot-0.stale-dead-orphan-slot"
+    q_dir.mkdir()
+    (q_dir / ".quarantined").write_text("quarantined\n", encoding="utf-8")
+
+    # 1. Fresh Q blocks reclamation (ABA safety).
+    gate_short = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.03
+    )
+    with pytest.raises(TimeoutError):
+        asyncio.run(gate_short.acquire(label="blocked", pool_id="p"))
+    assert q_dir.is_dir()
+
+    # 2. Expired Q (> retention_s) is pruned during contention and slot-0 recovers cleanly.
+    old_q = time.time() - 10_000
+    os.utime(q_dir, (old_q, old_q))
+    gate_recover = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
+    )
+    lease = asyncio.run(gate_recover.acquire(label="recovered", pool_id="p2"))
+    try:
+        assert lease.slot_id == 0
+        assert (q_dir / "dir" / "lease.json").is_file()
+    finally:
+        gate_recover.release(lease)
+
+
+def test_unreadable_slot_lease_fails_closed_as_unexpected(tmp_path: Path) -> None:
+    """EACCES on slot/lease.json returns unexpected and refuses eviction."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("chmod 000 does not deny root")
+
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.04
+    )
+    lease = asyncio.run(gate.acquire(label="live", pool_id="p"))
+    lease.lease_file.chmod(0o000)
+    old = time.time() - (EMPTY_SLOT_GRACE_S + 60)
+    os.utime(lease.slot_dir, (old, old))
+    try:
+        insp = ha._inspect_slot_dir(lease.slot_dir)
+        assert insp.kind == "unexpected"
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="contender", pool_id="p2"))
+        assert lease.slot_dir.is_dir()
+    finally:
+        lease.lease_file.chmod(0o644)
+        gate.release(lease)

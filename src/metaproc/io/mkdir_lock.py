@@ -129,6 +129,8 @@ from metaproc.io._lock_fs import (
     quarantine_dir_atomically,
     remove_dir_tree_safely,
     retry_on_win_permission,
+    touch_dir_fd_or_path,
+    write_sentinel_in_dir_fd,
 )
 from metaproc.io.process_liveness import (
     current_process_identity,
@@ -143,6 +145,8 @@ DEFAULT_POLL_INTERVAL_S = 0.05
 DEFAULT_STALE_AFTER_S: float | None = None
 EMPTY_LOCK_GRACE_S = 5.0
 QUARANTINE_RETENTION_S = 300.0
+_OWNER_REFRESH_INTERVAL_S = QUARANTINE_RETENTION_S / 4.0
+_CONTENTION_PRUNE_INTERVAL_S = 1.0
 
 OWNER_DIR_NAME = ".owner"
 OWNER_RECORD_NAME = "record.json"
@@ -290,45 +294,67 @@ def _read_owner_dir_fd(parent_fd: int) -> tuple[bool, dict[str, object] | None, 
     owner: dict[str, object] | None = None
     mutated = False
     try:
-        for entry in os.scandir(owner_fd):
-            try:
-                child_st = os.stat(entry.name, dir_fd=owner_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                mutated = True
-                continue
-            if stat.S_ISLNK(child_st.st_mode):
-                return False, None, False, f"{OWNER_DIR_NAME}/{entry.name} is a symlink"
-            if not stat.S_ISREG(child_st.st_mode):
-                return False, None, False, f"{OWNER_DIR_NAME}/{entry.name} is not a regular file"
-            if entry.name == OWNER_RECORD_NAME:
+        with os.scandir(owner_fd) as entries:
+            for entry in entries:
                 try:
-                    rec_fd = os.open(
-                        OWNER_RECORD_NAME,
-                        os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
-                        dir_fd=owner_fd,
-                    )
+                    child_st = os.stat(entry.name, dir_fd=owner_fd, follow_symlinks=False)
                 except FileNotFoundError:
                     mutated = True
                     continue
-                except OSError as exc:
-                    if exc.errno == errno.ESTALE:
+                if stat.S_ISLNK(child_st.st_mode):
+                    return False, None, False, f"{OWNER_DIR_NAME}/{entry.name} is a symlink"
+                if not stat.S_ISREG(child_st.st_mode):
+                    return (
+                        False,
+                        None,
+                        False,
+                        f"{OWNER_DIR_NAME}/{entry.name} is not a regular file",
+                    )
+                if entry.name == OWNER_RECORD_NAME:
+                    try:
+                        rec_fd = os.open(
+                            OWNER_RECORD_NAME,
+                            os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC,
+                            dir_fd=owner_fd,
+                        )
+                    except FileNotFoundError:
                         mutated = True
-                    continue
-                try:
-                    rec_st = os.fstat(rec_fd)
-                    if not stat.S_ISREG(rec_st.st_mode):
+                        continue
+                    except OSError as exc:
+                        if exc.errno == errno.ESTALE:
+                            mutated = True
+                            continue
                         return (
                             False,
                             None,
                             False,
-                            f"{OWNER_DIR_NAME}/{OWNER_RECORD_NAME} is not regular",
+                            f"cannot open {OWNER_DIR_NAME}/{OWNER_RECORD_NAME}: {exc}",
                         )
-                    if rec_st.st_size <= _MAX_OWNER_RECORD_BYTES:
-                        raw = os.read(rec_fd, _MAX_OWNER_RECORD_BYTES + 1)
-                        if len(raw) <= _MAX_OWNER_RECORD_BYTES:
-                            owner = _parse_owner_record_bytes(raw)
-                finally:
-                    os.close(rec_fd)
+                    try:
+                        rec_st = os.fstat(rec_fd)
+                        if not stat.S_ISREG(rec_st.st_mode):
+                            return (
+                                False,
+                                None,
+                                False,
+                                f"{OWNER_DIR_NAME}/{OWNER_RECORD_NAME} is not regular",
+                            )
+                        if rec_st.st_size <= _MAX_OWNER_RECORD_BYTES:
+                            raw = os.read(rec_fd, _MAX_OWNER_RECORD_BYTES + 1)
+                            if len(raw) <= _MAX_OWNER_RECORD_BYTES:
+                                owner = _parse_owner_record_bytes(raw)
+                    except OSError as exc:
+                        if exc.errno == errno.ESTALE:
+                            mutated = True
+                            continue
+                        return (
+                            False,
+                            None,
+                            False,
+                            f"cannot read {OWNER_DIR_NAME}/{OWNER_RECORD_NAME}: {exc}",
+                        )
+                    finally:
+                        os.close(rec_fd)
     except FileNotFoundError:
         return True, None, True, ""
     except OSError as exc:
@@ -394,61 +420,62 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
     mutated = False
     try:
         fst = os.fstat(dir_fd)
-        for entry in os.scandir(dir_fd):
-            try:
-                child_st = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                mutated = True
-                continue
-            if stat.S_ISLNK(child_st.st_mode):
-                return _LockInspection(
-                    kind="unexpected",
-                    dev=fst.st_dev,
-                    ino=fst.st_ino,
-                    mtime=fst.st_mtime,
-                    mtime_ns=fst.st_mtime_ns,
-                    detail=f"lock directory contains symlink {entry.name!r}",
-                )
-            if entry.name == OWNER_DIR_NAME:
-                if not stat.S_ISDIR(child_st.st_mode):
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                try:
+                    child_st = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    mutated = True
+                    continue
+                if stat.S_ISLNK(child_st.st_mode):
                     return _LockInspection(
                         kind="unexpected",
                         dev=fst.st_dev,
                         ino=fst.st_ino,
                         mtime=fst.st_mtime,
                         mtime_ns=fst.st_mtime_ns,
-                        detail=f"lock entry {OWNER_DIR_NAME!r} is not a directory",
+                        detail=f"lock directory contains symlink {entry.name!r}",
                     )
-                ok, owner, owner_mutated, detail = _read_owner_dir_fd(dir_fd)
-                mutated = mutated or owner_mutated
-                if not ok:
+                if entry.name == OWNER_DIR_NAME:
+                    if not stat.S_ISDIR(child_st.st_mode):
+                        return _LockInspection(
+                            kind="unexpected",
+                            dev=fst.st_dev,
+                            ino=fst.st_ino,
+                            mtime=fst.st_mtime,
+                            mtime_ns=fst.st_mtime_ns,
+                            detail=f"lock entry {OWNER_DIR_NAME!r} is not a directory",
+                        )
+                    ok, owner, owner_mutated, detail = _read_owner_dir_fd(dir_fd)
+                    mutated = mutated or owner_mutated
+                    if not ok:
+                        return _LockInspection(
+                            kind="unexpected",
+                            dev=fst.st_dev,
+                            ino=fst.st_ino,
+                            mtime=fst.st_mtime,
+                            mtime_ns=fst.st_mtime_ns,
+                            detail=detail,
+                        )
+                    continue
+                if stat.S_ISDIR(child_st.st_mode):
                     return _LockInspection(
                         kind="unexpected",
                         dev=fst.st_dev,
                         ino=fst.st_ino,
                         mtime=fst.st_mtime,
                         mtime_ns=fst.st_mtime_ns,
-                        detail=detail,
+                        detail=f"lock directory contains unexpected subdirectory {entry.name!r}",
                     )
-                continue
-            if stat.S_ISDIR(child_st.st_mode):
-                return _LockInspection(
-                    kind="unexpected",
-                    dev=fst.st_dev,
-                    ino=fst.st_ino,
-                    mtime=fst.st_mtime,
-                    mtime_ns=fst.st_mtime_ns,
-                    detail=f"lock directory contains unexpected subdirectory {entry.name!r}",
-                )
-            if not stat.S_ISREG(child_st.st_mode):
-                return _LockInspection(
-                    kind="unexpected",
-                    dev=fst.st_dev,
-                    ino=fst.st_ino,
-                    mtime=fst.st_mtime,
-                    mtime_ns=fst.st_mtime_ns,
-                    detail=f"lock directory contains non-regular entry {entry.name!r}",
-                )
+                if not stat.S_ISREG(child_st.st_mode):
+                    return _LockInspection(
+                        kind="unexpected",
+                        dev=fst.st_dev,
+                        ino=fst.st_ino,
+                        mtime=fst.st_mtime,
+                        mtime_ns=fst.st_mtime_ns,
+                        detail=f"lock directory contains non-regular entry {entry.name!r}",
+                    )
 
         # Reject snapshots taken from a directory descriptor that was detached,
         # unlinked, or replaced while we were scanning it (prevents synthesizing
@@ -671,6 +698,63 @@ def _format_timeout_message(
     )
 
 
+def _cleanup_empty_lock_dir(
+    lock_path: Path,
+    lock_stat: os.stat_result,
+    *,
+    dir_fd: int | None = None,
+) -> None:
+    """Remove *lock_path* only if it is still our live empty directory (no ``.owner``)."""
+    with contextlib.suppress(OSError):
+        if dir_fd is not None:
+            if not _dir_handle_matches_live_path(lock_path, dir_fd, lock_stat):
+                return
+        else:
+            current = os.lstat(lock_path)
+            if not stat.S_ISDIR(current.st_mode):
+                return
+            if lock_stat.st_ino != 0 and (current.st_dev, current.st_ino) != (
+                lock_stat.st_dev,
+                lock_stat.st_ino,
+            ):
+                return
+        if not (lock_path / OWNER_DIR_NAME).exists():
+            os.rmdir(lock_path)
+
+
+def _refresh_prepared_owner_dir(prepared_owner_dir: Path) -> bool:
+    """Refresh mtime on *prepared_owner_dir* without following symlinks.
+
+    Returns ``True`` when the staging directory still exists, or ``False`` when
+    it vanished and must be recreated.
+    """
+    if _PINNED_DIR_HANDLES:
+        try:
+            fd = os.open(
+                prepared_owner_dir,
+                os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return prepared_owner_dir.exists()
+        try:
+            with contextlib.suppress(OSError):
+                touch_dir_fd_or_path(fd, prepared_owner_dir)
+            return True
+        finally:
+            os.close(fd)
+    try:
+        if prepared_owner_dir.is_symlink() or not prepared_owner_dir.is_dir():
+            return False
+        touch_dir_fd_or_path(None, prepared_owner_dir)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return prepared_owner_dir.exists()
+
+
 def _install_owner_dir_pinned(
     lock_path: Path,
     prepared_owner_dir: Path,
@@ -680,8 +764,9 @@ def _install_owner_dir_pinned(
     """Install *prepared_owner_dir* into *lock_path* via a pinned descriptor.
 
     Returns ``(lock_stat, prepared_consumed, displaced)``. When ``displaced`` is
-    ``True``, *lock_path* was quarantined or replaced before initialization
-    completed and the caller must not return a lease.
+    ``True``, *lock_path* was quarantined, replaced, or its staging directory
+    vanished before initialization completed and the caller must not return a
+    lease.
     """
     if _PINNED_DIR_HANDLES:
         dir_fd = -1
@@ -708,8 +793,14 @@ def _install_owner_dir_pinned(
                 )
             except FileExistsError:
                 return None, False, True
+            except FileNotFoundError:
+                _cleanup_empty_lock_dir(lock_path, lock_stat, dir_fd=dir_fd)
+                return None, False, True
             except OSError as exc:
-                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT, errno.ESTALE}:
+                if exc.errno in {errno.ENOENT, errno.ESTALE}:
+                    _cleanup_empty_lock_dir(lock_path, lock_stat, dir_fd=dir_fd)
+                    return None, False, True
+                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
                     return None, False, True
                 raise
             prepared_consumed = True
@@ -719,14 +810,11 @@ def _install_owner_dir_pinned(
             return lock_stat, True, False
         except BaseException:
             if lock_stat is not None and not prepared_consumed:
-                with contextlib.suppress(OSError):
-                    current = os.lstat(lock_path)
-                    if (
-                        stat.S_ISDIR(current.st_mode)
-                        and (current.st_dev, current.st_ino) == (lock_stat.st_dev, lock_stat.st_ino)
-                        and not (lock_path / OWNER_DIR_NAME).exists()
-                    ):
-                        os.rmdir(lock_path)
+                _cleanup_empty_lock_dir(
+                    lock_path,
+                    lock_stat,
+                    dir_fd=dir_fd if dir_fd >= 0 else None,
+                )
             raise
         finally:
             if dir_fd >= 0:
@@ -747,10 +835,16 @@ def _install_owner_dir_pinned(
                 lambda: os.rename(prepared_owner_dir, lock_path / OWNER_DIR_NAME),
                 deadline=deadline,
             )
-        except FileNotFoundError, FileExistsError:
+        except FileExistsError:
+            return None, False, True
+        except FileNotFoundError:
+            _cleanup_empty_lock_dir(lock_path, lock_stat)
             return None, False, True
         except OSError as exc:
-            if exc.errno in {errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT}:
+            if exc.errno == errno.ENOENT:
+                _cleanup_empty_lock_dir(lock_path, lock_stat)
+                return None, False, True
+            if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
                 return None, False, True
             raise
         prepared_consumed = True
@@ -769,17 +863,7 @@ def _install_owner_dir_pinned(
         return lock_stat, True, False
     except BaseException:
         if lock_stat is not None and not prepared_consumed:
-            with contextlib.suppress(OSError):
-                current = os.lstat(lock_path)
-                if (
-                    stat.S_ISDIR(current.st_mode)
-                    and (
-                        lock_stat.st_ino == 0
-                        or (current.st_dev, current.st_ino) == (lock_stat.st_dev, lock_stat.st_ino)
-                    )
-                    and not (lock_path / OWNER_DIR_NAME).exists()
-                ):
-                    os.rmdir(lock_path)
+            _cleanup_empty_lock_dir(lock_path, lock_stat)
         raise
 
 
@@ -817,10 +901,24 @@ def acquire_mkdir_lock(
     prepared_consumed = False
     retain_release_tombstone = stale_after is not None or is_stale is not None
     retention_s = max(QUARANTINE_RETENTION_S, max(0.0, timeout) + QUARANTINE_RETENTION_S)
+    last_owner_touch_mono = probe_mono
+    last_contention_prune_mono: float | None = None
 
     deadline = time.monotonic() + timeout
     try:
         while True:
+            now_mono = time.monotonic()
+            if (now_mono - last_owner_touch_mono) >= _OWNER_REFRESH_INTERVAL_S:
+                if not _refresh_prepared_owner_dir(prepared_owner_dir):
+                    token = secrets.token_hex(16)
+                    prepared_owner_dir, probe_fs_time, probe_mono = _prepare_owner_dir(
+                        lock_path, token
+                    )
+                    prepared_consumed = False
+                    last_owner_touch_mono = probe_mono
+                else:
+                    last_owner_touch_mono = now_mono
+
             try:
                 os.mkdir(lock_path)
             except FileExistsError:
@@ -843,6 +941,20 @@ def acquire_mkdir_lock(
                 ):
                     if _quarantine_stale_lock(lock_path, inspection):
                         continue
+                    prune_now = time.monotonic()
+                    if (
+                        last_contention_prune_mono is None
+                        or (prune_now - last_contention_prune_mono) >= _CONTENTION_PRUNE_INTERVAL_S
+                    ):
+                        _prune_expired_quarantines(
+                            lock_path,
+                            fs_now=fs_now,
+                            retention_s=retention_s,
+                            exclude_names=frozenset({prepared_owner_dir.name}),
+                        )
+                        last_contention_prune_mono = prune_now
+                        if _quarantine_stale_lock(lock_path, inspection):
+                            continue
                 if time.monotonic() >= deadline:
                     raise MkdirLockTimeoutError(
                         _format_timeout_message(lock_path, timeout, inspection, fs_now)
@@ -877,12 +989,16 @@ def acquire_mkdir_lock(
                     raise MkdirLockTimeoutError(
                         _format_timeout_message(lock_path, timeout, inspection, fs_now)
                     ) from None
-                if prepared_consumed:
+                if prepared_consumed or not prepared_owner_dir.exists():
+                    if not prepared_consumed:
+                        with contextlib.suppress(OSError):
+                            _remove_detached_lock_dir(prepared_owner_dir)
                     token = secrets.token_hex(16)
                     prepared_owner_dir, probe_fs_time, probe_mono = _prepare_owner_dir(
                         lock_path, token
                     )
                     prepared_consumed = False
+                    last_owner_touch_mono = probe_mono
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
                     time.sleep(min(poll_interval, remaining))
@@ -918,16 +1034,67 @@ def _release_into_retained_tombstone(
     try:
         os.mkdir(quarantine_wrapper)
     except FileExistsError:
-        try:
-            q_st = os.lstat(quarantine_wrapper)
-        except OSError as exc:
-            msg = f"refusing to release lock into unreadable tombstone {quarantine_wrapper}: {exc}"
-            raise OSError(msg) from exc
-        if stat.S_ISLNK(q_st.st_mode) or not stat.S_ISDIR(q_st.st_mode):
-            msg = f"refusing to release lock into non-directory tombstone {quarantine_wrapper}"
-            raise OSError(msg) from None
+        pass
     except OSError:
         raise
+
+    if _PINNED_DIR_HANDLES:
+        try:
+            q_fd = os.open(
+                quarantine_wrapper,
+                os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        except NotADirectoryError as exc:
+            msg = f"refusing to release lock into non-directory tombstone {quarantine_wrapper}"
+            raise OSError(msg) from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                msg = f"refusing to release lock into symlink tombstone {quarantine_wrapper}"
+                raise OSError(msg) from exc
+            msg = f"refusing to release lock into unreadable tombstone {quarantine_wrapper}: {exc}"
+            raise OSError(msg) from exc
+
+        try:
+            with contextlib.suppress(OSError):
+                write_sentinel_in_dir_fd(q_fd)
+
+            try:
+                cur = os.lstat(lock_path)
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISDIR(cur.st_mode):
+                return False
+            if (
+                expected_dev is not None
+                and expected_ino is not None
+                and (cur.st_dev, cur.st_ino) != (expected_dev, expected_ino)
+            ):
+                return False
+
+            try:
+                os.rename(lock_path, QUARANTINE_PAYLOAD_DIR, dst_dir_fd=q_fd)
+            except FileNotFoundError, FileExistsError:
+                return False
+            except OSError as exc:
+                if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                    return False
+                raise
+
+            with contextlib.suppress(OSError):
+                touch_dir_fd_or_path(q_fd, quarantine_wrapper)
+            return True
+        finally:
+            os.close(q_fd)
+
+    # Platform fallback without dir_fd support (Windows).
+    try:
+        q_st = os.lstat(quarantine_wrapper)
+    except OSError as exc:
+        msg = f"refusing to release lock into unreadable tombstone {quarantine_wrapper}: {exc}"
+        raise OSError(msg) from exc
+    if stat.S_ISLNK(q_st.st_mode) or not stat.S_ISDIR(q_st.st_mode):
+        msg = f"refusing to release lock into non-directory tombstone {quarantine_wrapper}"
+        raise OSError(msg)
 
     with contextlib.suppress(OSError):
         with (quarantine_wrapper / QUARANTINED_SENTINEL).open("x", encoding="utf-8") as fh:
@@ -957,7 +1124,7 @@ def _release_into_retained_tombstone(
         raise
 
     with contextlib.suppress(OSError):
-        os.utime(quarantine_wrapper, None)
+        touch_dir_fd_or_path(None, quarantine_wrapper)
     return True
 
 

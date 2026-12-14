@@ -963,3 +963,161 @@ def test_multiprocess_counter_oracle_no_lost_updates(tmp_path: Path) -> None:
 
     assert int(counter_path.read_text(encoding="utf-8")) == workers * increments_per_worker
     assert not lock_path.exists()
+
+
+def test_pruned_owner_staging_dir_cleans_up_empty_lock_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing/pruned .owner-* never strands an empty lock_path and waiter recovers cleanly."""
+    lock_path = tmp_path / "resource.lock"
+
+    # 1. With timeout=0.0, if prepared_owner_dir vanished before install, empty lock_path is
+    #    cleaned up via os.rmdir rather than stranded forever.
+    real_prepare = ml._prepare_owner_dir
+
+    def vanish_after_prepare(path: Path, tok: str) -> tuple[Path, float, float]:
+        prepared, fs_t, mono_t = real_prepare(path, tok)
+        ml._remove_detached_lock_dir(prepared)
+        return prepared, fs_t, mono_t
+
+    monkeypatch.setattr(ml, "_prepare_owner_dir", vanish_after_prepare)
+    with pytest.raises(MkdirLockTimeoutError):
+        acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=None)
+    monkeypatch.setattr(ml, "_prepare_owner_dir", real_prepare)
+    assert not lock_path.exists(), "empty lock_path was stranded after ENOENT on .owner install"
+
+    # 2. With non-zero timeout, waiter cleans up empty lock_path, recreates prepared_owner_dir,
+    #    and acquires successfully on the next iteration.
+    vanished_once = False
+
+    def vanish_once(path: Path, tok: str) -> tuple[Path, float, float]:
+        nonlocal vanished_once
+        prepared, fs_t, mono_t = real_prepare(path, tok)
+        if not vanished_once:
+            vanished_once = True
+            ml._remove_detached_lock_dir(prepared)
+        return prepared, fs_t, mono_t
+
+    monkeypatch.setattr(ml, "_prepare_owner_dir", vanish_once)
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5, poll_interval=0.01, stale_after=None)
+    monkeypatch.setattr(ml, "_prepare_owner_dir", real_prepare)
+    try:
+        assert vanished_once is True
+        assert (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).is_file()
+    finally:
+        assert lease.release() is True
+
+    # 3. Wait loop periodically refreshes prepared_owner_dir mtime so shorter-timeout
+    #    contenders never prune an active waiter's staging directory.
+    holder = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=None)
+    staging_dirs: list[Path] = []
+
+    def track_and_backdate_prepare(path: Path, tok: str) -> tuple[Path, float, float]:
+        prepared, fs_t, mono_t = real_prepare(path, tok)
+        old = time.time() - 1000
+        os.utime(prepared, (old, old))
+        staging_dirs.append(prepared)
+        return prepared, fs_t, mono_t
+
+    monkeypatch.setattr(ml, "_prepare_owner_dir", track_and_backdate_prepare)
+    monkeypatch.setattr(ml, "_OWNER_REFRESH_INTERVAL_S", 0.01)
+
+    def release_soon() -> None:
+        time.sleep(0.05)
+        holder.release()
+
+    t = threading.Thread(target=release_soon)
+    t.start()
+    refreshed_lease = acquire_mkdir_lock(
+        lock_path, timeout=0.5, poll_interval=0.01, stale_after=None
+    )
+    t.join(timeout=5.0)
+    try:
+        assert len(staging_dirs) == 1
+        # The staging dir was refreshed before install (its mtime is now recent, not -1000s).
+        owner_st = os.lstat(lock_path / OWNER_DIR_NAME)
+        assert (time.time() - owner_st.st_mtime) < 60.0
+    finally:
+        assert refreshed_lease.release() is True
+
+
+def test_orphaned_quarantine_wrapper_recovers_after_retention_during_contention(
+    tmp_path: Path,
+) -> None:
+    """Expired orphaned Q wrapper is pruned during contention; fresh Q still blocks."""
+    lock_path = tmp_path / "resource.lock"
+    lock_path.mkdir()
+    _write_owner_record(
+        lock_path,
+        {
+            "version": 1,
+            "token": "orphantok1",
+            "host": platform.node(),
+            "boot_id": local_boot_id(),
+            "pidns": local_pidns(),
+            "pid": 2147483647,
+            "create_time": 1.0,
+        },
+    )
+    # 1. Fresh orphaned Q wrapper (age < retention_s) must NOT be pruned (ABA safety).
+    q_dir = tmp_path / ".resource.lock.stale-orphantok1"
+    q_dir.mkdir()
+    (q_dir / _lock_fs.QUARANTINED_SENTINEL).write_text("quarantined\n", encoding="utf-8")
+    with pytest.raises(MkdirLockTimeoutError):
+        acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=None)
+    assert q_dir.is_dir()
+
+    # 2. Once Q is older than retention_s, contention pruning removes Q and recovers the lock.
+    old = time.time() - 10_000
+    os.utime(q_dir, (old, old))
+    lease = acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=None)
+    try:
+        assert (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).is_file()
+        assert (
+            q_dir / _lock_fs.QUARANTINE_PAYLOAD_DIR / OWNER_DIR_NAME / OWNER_RECORD_NAME
+        ).is_file()
+    finally:
+        assert lease.release() is True
+
+
+def test_unreadable_owner_record_fails_closed_as_unexpected(tmp_path: Path) -> None:
+    """EACCES on .owner/record.json fails closed as unexpected instead of owner=None."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("chmod 000 does not deny root")
+
+    lock_path = tmp_path / "unreadable.lock"
+    lease = acquire_mkdir_lock(lock_path, timeout=0.1, stale_after=None)
+    record_file = lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME
+    record_file.chmod(0o000)
+    old = time.time() - 600
+    os.utime(lock_path, (old, old))
+    try:
+        insp = ml._inspect_lock_path(lock_path)
+        assert insp.kind == "unexpected"
+        with pytest.raises(MkdirLockTimeoutError):
+            acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=0.0)
+        with pytest.raises(OSError, match="cannot open"):
+            release_mkdir_lock(lock_path)
+    finally:
+        record_file.chmod(0o644)
+        assert lease.release() is True
+
+
+def test_release_into_retained_tombstone_refuses_symlink_wrapper(tmp_path: Path) -> None:
+    """Timed release refuses a symlink planted at .<name>.stale-<token> without touching target."""
+    lock_path = tmp_path / "resource.lock"
+    lease = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=60.0)
+    assert lease.token is not None
+
+    victim = tmp_path / "victim_dir"
+    victim.mkdir()
+    tombstone_link = tmp_path / f".resource.lock.stale-{lease.token}"
+    tombstone_link.symlink_to(victim, target_is_directory=True)
+    try:
+        with pytest.raises(OSError, match="symlink|non-directory"):
+            lease.release()
+        assert list(victim.iterdir()) == []
+        assert lock_path.is_dir()
+    finally:
+        tombstone_link.unlink()
+        assert lease.release() is True

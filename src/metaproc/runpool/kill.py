@@ -80,6 +80,8 @@ def _write_sentinel(
 
 def _kill_process_group(pid: int, sig: int) -> str:
     """Send a signal to a process group. Returns status string."""
+    if isinstance(pid, bool) or pid <= 0:
+        return "already_exited"
     try:
         pgid = os.getpgid(pid)
         os.killpg(pgid, sig)

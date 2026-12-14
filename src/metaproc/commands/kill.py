@@ -116,7 +116,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     )
 
     effective_sig = "SIGKILL" if force else sig
-    if owner_host != local_host() or boot_mismatch or pidns_mismatch:
+    if not owner_host or owner_host != local_host() or boot_mismatch or pidns_mismatch:
         return {
             "scope": "orchestrator",
             "status": "remote_orchestrator",

@@ -664,6 +664,7 @@ class RunPool:
         # Asyncio state (set on first submit).
         self._started = False
         self._shutdown_event = asyncio.Event()
+        self._suppress_status_writes: bool = False
         self._monitor_task: asyncio.Task[None] | None = None
         self._submission_tasks: set[asyncio.Task[None]] = set()
         self._submission_tasks_by_future: dict[
@@ -1369,6 +1370,8 @@ class RunPool:
         terminal ``pool_shutdown`` event into a run directory owned by another
         orchestrator.
         """
+        if not write_status:
+            self._suppress_status_writes = True
         if timeout_s is None:
             current_task = asyncio.current_task()
             timeout_s = 0.0 if current_task is not None and current_task.cancelling() else 30.0
@@ -2588,7 +2591,7 @@ class RunPool:
 
     def _write_status(self) -> None:
         """Write current status to the YAML file (if configured)."""
-        if self._status_path is None:
+        if self._suppress_status_writes or self._status_path is None:
             return
         try:
             status = self._build_status()

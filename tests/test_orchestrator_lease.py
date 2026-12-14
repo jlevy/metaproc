@@ -824,13 +824,37 @@ class TestLeaseHeartbeat:
         assert isinstance(res.exception, RuntimeError)
         assert not (run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE).exists()
 
-        # Verify displaced RunPool.shutdown(write_status=False) preserves foreign runpool-status.yaml.
+        # Verify displaced RunPool.shutdown(write_status=False) preserves foreign
+        # runpool-status.yaml and scale-state.yaml even while active tasks unwind.
         pool_dir = tmp_path / "pool-run"
-        status_path = pool_dir / STATE_DIR / "runpool-status.yaml"
-        status_path.parent.mkdir(parents=True)
+        state_dir = pool_dir / STATE_DIR
+        status_path = state_dir / "runpool-status.yaml"
+        scale_path = state_dir / "scale-state.yaml"
+        state_dir.mkdir(parents=True)
 
-        cfg = RunPoolConfig(state_dir=pool_dir / STATE_DIR, max_concurrency=1)
-        pool = RunPool(cfg, backend=LocalBackend())
-        status_path.write_text("pool_id: replacement-owner\n", encoding="utf-8")
-        asyncio.run(pool.shutdown(timeout_s=0.0, write_status=False))
+        async def _check_displaced_shutdown_with_active_task() -> None:
+            cfg = RunPoolConfig(
+                state_dir=state_dir,
+                max_concurrency=2,
+                host_admission_enabled=False,
+            )
+            pool = RunPool(cfg, backend=LocalBackend())
+            entered = asyncio.Event()
+
+            async def _active_code_work() -> None:
+                async with pool.admit_code():
+                    entered.set()
+                    await asyncio.sleep(30)
+
+            task = asyncio.create_task(_active_code_work())
+            await entered.wait()
+            status_path.write_text("pool_id: replacement-owner\n", encoding="utf-8")
+            scale_path.write_text("updated_at: replacement-owner\n", encoding="utf-8")
+
+            await pool.shutdown(timeout_s=0.0, write_status=False)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_check_displaced_shutdown_with_active_task())
         assert status_path.read_text(encoding="utf-8") == "pool_id: replacement-owner\n"
+        assert scale_path.read_text(encoding="utf-8") == "updated_at: replacement-owner\n"

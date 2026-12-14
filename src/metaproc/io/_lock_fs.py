@@ -89,6 +89,35 @@ def probe_fs_now(parent_dir: Path) -> float:
             probe.unlink()
 
 
+def touch_dir_fd_or_path(dir_fd: int | None, path: Path) -> None:
+    """Refresh mtime on *dir_fd* or *path* without following symlinks."""
+    if dir_fd is not None and os.utime in os.supports_fd:
+        os.utime(dir_fd, None)
+        return
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(path, None, follow_symlinks=False)
+        return
+    if not path.is_symlink():
+        os.utime(path, None)
+
+
+def write_sentinel_in_dir_fd(dir_fd: int, name: str = QUARANTINED_SENTINEL) -> None:
+    """Create a non-empty regular sentinel inside a pinned *dir_fd* without following symlinks."""
+    try:
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o644,
+            dir_fd=dir_fd,
+        )
+    except FileExistsError:
+        return
+    try:
+        os.write(fd, b"quarantined\n")
+    finally:
+        os.close(fd)
+
+
 def quarantine_dir_atomically(
     target: Path,
     quarantine_wrapper: Path,
@@ -102,12 +131,15 @@ def quarantine_dir_atomically(
     1. ``os.mkdir(quarantine_wrapper)`` elects at most one contender for this
        deterministic tombstone name; all other contenders fail atomically with
        ``FileExistsError`` and never touch *target*.
-    2. Immediately creates ``quarantine_wrapper/.quarantined`` so the wrapper is
+    2. On POSIX (``PINNED_DIR_HANDLES``), pins *quarantine_wrapper* via
+       ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW`` so sentinel creation, payload
+       rename, and mtime refresh cannot be redirected through a symlink swap.
+    3. Immediately creates ``quarantine_wrapper/.quarantined`` so the wrapper is
        non-empty even if *target* itself is empty (closing POSIX
        ``rename(dir, empty_dir)`` overwrites).
-    3. Re-verifies ``os.lstat(target)`` still matches ``(expected_dev, expected_ino)``
+    4. Re-verifies ``os.lstat(target)`` still matches ``(expected_dev, expected_ino)``
        so a successor that already replaced *target* is never evicted.
-    4. Moves *target* into ``quarantine_wrapper / "dir"`` via ``os.rename``.
+    5. Moves *target* into ``quarantine_wrapper / "dir"`` via ``os.rename``.
 
     Returns ``True`` when *target* is now free (quarantined by us or already
     absent), or ``False`` when another contender won election or *target* was
@@ -121,6 +153,57 @@ def quarantine_dir_atomically(
         log.debug("Could not create quarantine wrapper %s: %s", quarantine_wrapper, exc)
         return False
 
+    if PINNED_DIR_HANDLES:
+        try:
+            q_fd = os.open(
+                quarantine_wrapper,
+                os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        except OSError as exc:
+            log.debug("Could not pin quarantine wrapper %s: %s", quarantine_wrapper, exc)
+            return False
+
+        try:
+            with contextlib.suppress(OSError):
+                write_sentinel_in_dir_fd(q_fd)
+
+            try:
+                cur = os.lstat(target)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+
+            if not stat.S_ISDIR(cur.st_mode):
+                return False
+            if expected_ino != 0 and (cur.st_dev, cur.st_ino) != (expected_dev, expected_ino):
+                return False
+
+            try:
+                retry_on_win_permission(
+                    lambda: os.rename(target, QUARANTINE_PAYLOAD_DIR, dst_dir_fd=q_fd)
+                )
+            except FileNotFoundError:
+                return True
+            except FileExistsError:
+                return False
+            except OSError as exc:
+                log.debug(
+                    "Could not quarantine %s -> %s/%s: %s",
+                    target,
+                    quarantine_wrapper,
+                    QUARANTINE_PAYLOAD_DIR,
+                    exc,
+                )
+                return False
+
+            with contextlib.suppress(OSError):
+                touch_dir_fd_or_path(q_fd, quarantine_wrapper)
+            return True
+        finally:
+            os.close(q_fd)
+
+    # Platform fallback without dir_fd support (Windows).
     with contextlib.suppress(OSError):
         with (quarantine_wrapper / QUARANTINED_SENTINEL).open("x", encoding="utf-8") as fh:
             fh.write("quarantined\n")
@@ -149,7 +232,7 @@ def quarantine_dir_atomically(
         return False
 
     with contextlib.suppress(OSError):
-        os.utime(quarantine_wrapper, None)
+        touch_dir_fd_or_path(None, quarantine_wrapper)
     return True
 
 
@@ -178,33 +261,34 @@ def _remove_dir_fd_recursive(
         raise
 
     try:
-        for entry in os.scandir(dir_fd):
-            try:
-                child_st = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(child_st.st_mode):
-                msg = f"refusing to remove symlink {entry.name!r} inside {name_or_path}"
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                try:
+                    child_st = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(child_st.st_mode):
+                    msg = f"refusing to remove symlink {entry.name!r} inside {name_or_path}"
+                    raise OSError(msg)
+                if stat.S_ISREG(child_st.st_mode):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(entry.name, dir_fd=dir_fd)
+                    continue
+                if (
+                    stat.S_ISDIR(child_st.st_mode)
+                    and entry.name in allowed_subdirs
+                    and depth < max_depth
+                ):
+                    _remove_dir_fd_recursive(
+                        dir_fd,
+                        entry.name,
+                        allowed_subdirs=allowed_subdirs,
+                        depth=depth + 1,
+                        max_depth=max_depth,
+                    )
+                    continue
+                msg = f"refusing to remove unexpected entry {entry.name!r} inside {name_or_path}"
                 raise OSError(msg)
-            if stat.S_ISREG(child_st.st_mode):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(entry.name, dir_fd=dir_fd)
-                continue
-            if (
-                stat.S_ISDIR(child_st.st_mode)
-                and entry.name in allowed_subdirs
-                and depth < max_depth
-            ):
-                _remove_dir_fd_recursive(
-                    dir_fd,
-                    entry.name,
-                    allowed_subdirs=allowed_subdirs,
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                )
-                continue
-            msg = f"refusing to remove unexpected entry {entry.name!r} inside {name_or_path}"
-            raise OSError(msg)
     finally:
         os.close(dir_fd)
 

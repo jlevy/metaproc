@@ -276,3 +276,25 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
             out2 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
     assert out2 is not None and out2["status"] == "terminated"
     mock_kill.assert_called_once()
+
+    # 4. Empty owner_host fails closed as remote_orchestrator even if local_host() is empty.
+    empty_host = dict(v2_jitter, owner_host="")
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(empty_host), encoding="utf-8")
+    monkeypatch.setattr("metaproc.commands.kill.local_host", lambda: "")
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        out3 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
+    assert out3 is not None and out3["status"] == "remote_orchestrator"
+    mock_kill.assert_not_called()
+
+    # 5. _kill_process_group rejects non-positive and boolean PIDs without signaling.
+    from metaproc.runpool.kill import _kill_process_group  # noqa: PLC0415 -- PID safety test
+
+    with (
+        patch("metaproc.runpool.kill.os.getpgid") as mock_getpgid,
+        patch("metaproc.runpool.kill.os.killpg") as mock_killpg,
+    ):
+        for bad_pid in (0, -1, -12345, True, False):
+            assert _kill_process_group(bad_pid, signal.SIGTERM) == "already_exited"
+    mock_getpgid.assert_not_called()
+    mock_killpg.assert_not_called()

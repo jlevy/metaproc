@@ -64,8 +64,10 @@ DEFAULT_HOST_ADMISSION_TIMEOUT_S = 300.0
 EMPTY_SLOT_GRACE_S = 30.0
 UNRECORDED_LEASE_GRACE_S = 120.0
 SLOT_QUARANTINE_RETENTION_S = 300.0
+_CONTENTION_PRUNE_INTERVAL_S = 1.0
 
 _LEASE_FILE_NAME = "lease.json"
+_LEASE_INIT_SENTINEL = ".lease.init"
 _MAX_LEASE_FILE_BYTES = 262_144
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _DETACHED_SLOT_ALLOWED_SUBDIRS: frozenset[str] = frozenset()
@@ -173,24 +175,28 @@ def _parse_json_mapping(raw: bytes) -> dict[str, object] | None:
     return {str(key): value for key, value in cast("dict[object, object]", decoded).items()}
 
 
-def _read_lease_from_fd(dir_fd: int) -> tuple[dict[str, object] | None, bool]:
+def _read_lease_from_fd(dir_fd: int) -> tuple[bool, dict[str, object] | None, bool, str]:
     """Read ``lease.json`` from a pinned slot handle.
 
-    Returns ``(payload, vanished)`` where ``vanished=True`` means the file was
-    absent or became stale while reading.
+    Returns ``(ok, payload, vanished, detail)``. ``ok=False`` indicates an
+    unreadable, symlinked (``ELOOP``), or non-regular lease file that must fail
+    closed as ``unexpected`` rather than appearing empty; ``vanished=True``
+    means the file was absent or became stale (``ESTALE``) while reading.
     """
     try:
         fd = os.open(_LEASE_FILE_NAME, os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC, dir_fd=dir_fd)
     except FileNotFoundError:
-        return None, True
+        return True, None, True, ""
     except OSError as exc:
         if exc.errno == errno.ESTALE:
-            return None, True
-        return None, False
+            return True, None, True, ""
+        return False, None, False, f"cannot open {_LEASE_FILE_NAME!r}: {exc}"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_LEASE_FILE_BYTES:
-            return None, False
+        if not stat.S_ISREG(st.st_mode):
+            return False, None, False, f"{_LEASE_FILE_NAME!r} is not a regular file"
+        if st.st_size > _MAX_LEASE_FILE_BYTES:
+            return False, None, False, f"{_LEASE_FILE_NAME!r} exceeds max size"
         chunks: list[bytes] = []
         remaining = _MAX_LEASE_FILE_BYTES + 1
         while remaining > 0:
@@ -201,12 +207,12 @@ def _read_lease_from_fd(dir_fd: int) -> tuple[dict[str, object] | None, bool]:
             remaining -= len(chunk)
         raw = b"".join(chunks)
         if len(raw) > _MAX_LEASE_FILE_BYTES:
-            return None, False
-        return _parse_json_mapping(raw), False
+            return False, None, False, f"{_LEASE_FILE_NAME!r} exceeds max size"
+        return True, _parse_json_mapping(raw), False, ""
     except OSError as exc:
         if exc.errno == errno.ESTALE:
-            return None, True
-        return None, False
+            return True, None, True, ""
+        return False, None, False, f"cannot read {_LEASE_FILE_NAME!r}: {exc}"
     finally:
         os.close(fd)
 
@@ -318,25 +324,35 @@ def _inspect_slot_dir(slot_dir: Path) -> _SlotInspection:
     saw_lease_file = False
     try:
         fst = os.fstat(dir_fd)
-        for entry in os.scandir(dir_fd):
-            try:
-                child_st = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                mutated = True
-                continue
-            if stat.S_ISLNK(child_st.st_mode) or not stat.S_ISREG(child_st.st_mode):
-                return _SlotInspection(
-                    kind="unexpected",
-                    dev=fst.st_dev,
-                    ino=fst.st_ino,
-                    mtime=fst.st_mtime,
-                    mtime_ns=fst.st_mtime_ns,
-                    detail=f"slot directory contains unexpected entry {entry.name!r}",
-                )
-            if entry.name == _LEASE_FILE_NAME:
-                saw_lease_file = True
+        with os.scandir(dir_fd) as entries:
+            for entry in entries:
+                try:
+                    child_st = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    mutated = True
+                    continue
+                if stat.S_ISLNK(child_st.st_mode) or not stat.S_ISREG(child_st.st_mode):
+                    return _SlotInspection(
+                        kind="unexpected",
+                        dev=fst.st_dev,
+                        ino=fst.st_ino,
+                        mtime=fst.st_mtime,
+                        mtime_ns=fst.st_mtime_ns,
+                        detail=f"slot directory contains unexpected entry {entry.name!r}",
+                    )
+                if entry.name == _LEASE_FILE_NAME:
+                    saw_lease_file = True
 
-        payload, lease_vanished = _read_lease_from_fd(dir_fd)
+        ok, payload, lease_vanished, detail = _read_lease_from_fd(dir_fd)
+        if not ok:
+            return _SlotInspection(
+                kind="unexpected",
+                dev=fst.st_dev,
+                ino=fst.st_ino,
+                mtime=fst.st_mtime,
+                mtime_ns=fst.st_mtime_ns,
+                detail=detail,
+            )
         if saw_lease_file and lease_vanished:
             mutated = True
 
@@ -507,6 +523,7 @@ class HostAdmissionGate:
         self.poll_interval_s: float = poll_interval_s
         self.acquire_timeout_s: float | None = acquire_timeout_s
         self.namespace_dir: Path = self.root_dir / self.namespace
+        self._last_contention_prune_mono: float | None = None
 
     def _quarantine_retention_s(self) -> float:
         timeout_s = max(0.0, self.acquire_timeout_s or 0.0)
@@ -659,8 +676,8 @@ class HostAdmissionGate:
                     and (fst.st_dev, fst.st_ino) != (lease.dev, lease.ino)
                 ):
                     return
-                current, _vanished = _read_lease_from_fd(dir_fd)
-                if current is None or current.get("token") != lease.token:
+                ok, current, _vanished, _detail = _read_lease_from_fd(dir_fd)
+                if not ok or current is None or current.get("token") != lease.token:
                     return
                 current["child_pid"] = child_pid
                 current["child_create_time"] = _process_create_time(child_pid)
@@ -724,9 +741,55 @@ class HostAdmissionGate:
                 return None
             raise
 
+        dir_fd = -1
         slot_stat: os.stat_result | None = None
+        claimed_init = False
         try:
-            slot_stat = os.lstat(slot_dir)
+            if _PINNED_DIR_HANDLES:
+                try:
+                    dir_fd = os.open(
+                        slot_dir,
+                        os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                    )
+                except FileNotFoundError, NotADirectoryError:
+                    return None
+                except OSError as exc:
+                    if exc.errno in {errno.ELOOP, errno.ESTALE}:
+                        return None
+                    raise
+                slot_stat = os.fstat(dir_fd)
+                # Exclusive create-only init sentinel guarantees at most one
+                # creator can initialize this slot inode even if a stalled
+                # creator shares slot_dir with a successor.
+                try:
+                    init_fd = os.open(
+                        _LEASE_INIT_SENTINEL,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0o600,
+                        dir_fd=dir_fd,
+                    )
+                except FileExistsError, FileNotFoundError:
+                    return None
+                except OSError as exc:
+                    if exc.errno == errno.ESTALE:
+                        return None
+                    raise
+                os.close(init_fd)
+                claimed_init = True
+            else:
+                try:
+                    slot_stat = os.lstat(slot_dir)
+                except FileNotFoundError:
+                    return None
+                if not stat.S_ISDIR(slot_stat.st_mode):
+                    return None
+                try:
+                    with (slot_dir / _LEASE_INIT_SENTINEL).open("x", encoding="utf-8"):
+                        pass
+                except FileExistsError, FileNotFoundError:
+                    return None
+                claimed_init = True
+
             token = uuid.uuid4().hex
             ident = current_process_identity()
             lease = HostAdmissionLease(
@@ -761,15 +824,42 @@ class HostAdmissionGate:
                 "updated_at": _now(),
                 "metadata": metadata,
             }
-            self._write_lease_pinned(slot_dir, slot_stat.st_dev, slot_stat.st_ino, payload)
-        except BaseException:
-            if slot_stat is not None:
-                self._cleanup_failed_slot_init(slot_dir, slot_stat.st_dev, slot_stat.st_ino)
+
+            if _PINNED_DIR_HANDLES:
+                try:
+                    committed = _write_lease_in_dir_fd(
+                        dir_fd, slot_dir, slot_stat.st_dev, slot_stat.st_ino, payload
+                    )
+                except FileNotFoundError:
+                    return None
+                if not committed or not _dir_handle_matches_live_slot(slot_dir, dir_fd, slot_stat):
+                    return None
             else:
+                self._write_lease(slot_dir / _LEASE_FILE_NAME, payload)
+                try:
+                    live_st = os.lstat(slot_dir)
+                except FileNotFoundError:
+                    return None
+                if not stat.S_ISDIR(live_st.st_mode) or (
+                    slot_stat.st_ino != 0
+                    and (live_st.st_dev, live_st.st_ino) != (slot_stat.st_dev, slot_stat.st_ino)
+                ):
+                    return None
+        except BaseException:
+            if slot_stat is not None and claimed_init:
+                self._cleanup_failed_slot_init(slot_dir, slot_stat.st_dev, slot_stat.st_ino)
+            elif not claimed_init:
                 with contextlib.suppress(OSError):
-                    if not slot_dir.is_symlink() and not (slot_dir / _LEASE_FILE_NAME).exists():
+                    if (
+                        not slot_dir.is_symlink()
+                        and not (slot_dir / _LEASE_INIT_SENTINEL).exists()
+                        and not (slot_dir / _LEASE_FILE_NAME).exists()
+                    ):
                         os.rmdir(slot_dir)
             raise
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
         prune_fs_now = slot_stat.st_mtime if fs_now is None else fs_now
         _prune_expired_slot_quarantines(
@@ -788,31 +878,28 @@ class HostAdmissionGate:
             retry_on_win_permission(lambda: os.rename(slot_dir, detached))
             _remove_detached_slot_dir(detached)
 
-    def _write_lease_pinned(
+    def _quarantine_or_prune_expired(
         self,
         slot_dir: Path,
-        expected_dev: int,
-        expected_ino: int,
-        payload: Mapping[str, object],
-    ) -> None:
-        if _PINNED_DIR_HANDLES:
-            dir_fd = os.open(slot_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            try:
-                fst = os.fstat(dir_fd)
-                if (fst.st_dev, fst.st_ino) != (expected_dev, expected_ino):
-                    raise FileExistsError(
-                        f"host admission slot {slot_dir} was replaced during init"
-                    )
-                if not _write_lease_in_dir_fd(
-                    dir_fd, slot_dir, expected_dev, expected_ino, payload
-                ):
-                    raise FileNotFoundError(
-                        f"host admission slot {slot_dir} disappeared during init"
-                    )
-            finally:
-                os.close(dir_fd)
-            return
-        self._write_lease(slot_dir / _LEASE_FILE_NAME, payload)
+        inspection: _SlotInspection,
+        *,
+        fs_now: float,
+    ) -> bool:
+        if _quarantine_slot_dir(slot_dir, inspection):
+            return True
+        now_mono = time.monotonic()
+        if (
+            self._last_contention_prune_mono is None
+            or (now_mono - self._last_contention_prune_mono) >= _CONTENTION_PRUNE_INTERVAL_S
+        ):
+            _prune_expired_slot_quarantines(
+                self.namespace_dir,
+                now=fs_now,
+                retention_s=self._quarantine_retention_s(),
+            )
+            self._last_contention_prune_mono = now_mono
+            return _quarantine_slot_dir(slot_dir, inspection)
+        return False
 
     def _reclaim_if_stale(self, slot_dir: Path, *, fs_now: float | None = None) -> bool:
         inspection = _inspect_slot_dir(slot_dir)
@@ -832,7 +919,7 @@ class HostAdmissionGate:
         if payload is None:
             if age_s < EMPTY_SLOT_GRACE_S:
                 return False
-            return _quarantine_slot_dir(slot_dir, inspection)
+            return self._quarantine_or_prune_expired(slot_dir, inspection, fs_now=current_fs_now)
 
         if payload.get("child_pid") is None and age_s < UNRECORDED_LEASE_GRACE_S:
             return False
@@ -846,7 +933,7 @@ class HostAdmissionGate:
         # Fail closed on True (alive / AccessDenied) or None (remote/unknown scope).
         if owner_liveness is not False or child_liveness is not False:
             return False
-        return _quarantine_slot_dir(slot_dir, inspection)
+        return self._quarantine_or_prune_expired(slot_dir, inspection, fs_now=current_fs_now)
 
     def _read_lease(self, lease_file: Path) -> dict[str, object] | None:
         return _read_lease_file(lease_file)
