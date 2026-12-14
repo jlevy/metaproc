@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from typer.testing import CliRunner
 from metaproc.cli import app
 from metaproc.engine import repeat
 from metaproc.engine.dep_state import compute_step_state, infer_dep_states
+from metaproc.engine.run_status import scan_step_progress
 from metaproc.io import read_yaml_file
 from metaproc.io.state_io import read_attempt_history_at, write_repeat_at
 from metaproc.models.authored import ProcessStep
@@ -428,14 +430,44 @@ def test_closed_or_naive_deadline_never_launches(tmp_path: Path) -> None:
         assert not (tmp_path / "calls").exists()
 
 
-def test_changed_output_blocks_publication(tmp_path: Path) -> None:
-    job = Workflow(tmp_path, "{max_iterations: 1, preserve_outputs: {decision: drafts}}")
-    job.launch("--only", "refine")
-    (job.run / "decision.json").write_text('{"value": "replacement"}')
-    job.launch("--only", "publish", failure=True)
-    assert job.calls == "1"
+@pytest.mark.parametrize(
+    ("policy", "replacement"),
+    [
+        ("preserve_outputs: {decision: drafts}", '{"done": false, "value": "replacement"}'),
+        ("until: decision", '{"done": true}'),
+    ],
+)
+def test_status_and_reuse_agree_on_changed_output(
+    tmp_path: Path, policy: str, replacement: str
+) -> None:
+    job = Workflow(tmp_path, f"{{max_iterations: 1, {policy}}}")
     job.launch()
-    assert job.calls == "11P"
+    bundle = load_plan_bundle_from_run(job.run)
+    assert bundle is not None
+    plan = bundle.plan
+    path = job.run / "decision.json"
+    plan.deps["draft"] = ResolvedDep(path=str(path), produced_by="refine.decision")
+    original = path.read_bytes()
+    snapshot = tmp_path / "snapshot"
+    shutil.copytree(job.run, snapshot)
+    path.write_text(replacement)
+    copied = next(
+        t for t in scan_task_output_projection(snapshot).tasks if t.key.step_id == "refine"
+    )
+    assert copied.state == "completed" and copied.accepted_outputs
+    assert compute_step_state(job.run, plan, "refine") == StepState.missing
+    assert infer_dep_states(plan, job.run)["draft"] == "missing"
+    assert scan_step_progress(job.run, plan).nodes["refine"].state == "pending"
+    task = next(t for t in scan_task_output_projection(job.run).tasks if t.key.step_id == "refine")
+    assert task.state == "pending" and not task.accepted_outputs
+    job.launch("--only", "publish", failure=True)
+    path.write_bytes(original)
+    assert compute_step_state(job.run, plan, "refine") == StepState.current
+    job.launch()
+    assert job.calls == "1P"
+    path.write_text(replacement)
+    job.launch()
+    assert job.calls == "1P1P"
 
 
 def test_archive_collision_does_not_overwrite_evidence(

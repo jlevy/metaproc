@@ -170,6 +170,7 @@ class RunPlanStep(BaseModel):
     mode: Literal["code", "agent", "composite", "manual"]
     task_shape: Literal["scalar", "mapped"]
     repeated: bool = Field(default=False, exclude_if=lambda value: not value)
+    repeat_until: str | None = Field(default=None, exclude_if=lambda value: value is None)
     item_keys: list[str] | None
     outputs: dict[str, IOSpec] = Field(default_factory=dict)
     fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")

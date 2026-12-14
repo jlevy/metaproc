@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from metaproc.engine.dep_state import fingerprint_step
-from metaproc.engine.repeat import repeat_finished
+from metaproc.engine.repeat import decision_matches, digests_match, terminal_result
 from metaproc.io import artifact_exists, read_yaml_file, resolve_existing_artifact
 from metaproc.io.state_io import (
     read_result_at,
@@ -138,13 +138,6 @@ def scan_task_output_projection(
                 run_id=current_task_run_id,
                 step_id=step.step_id,
             )
-            if (
-                step.repeated
-                and status.state in _ACCEPTED_STATES
-                and not repeat_finished(state_dir, status)
-            ):
-                # Retain the attempt evidence while withholding intermediate outputs.
-                status = status.model_copy(update={"state": "pending", "completed_at": None})
             result_binding = _result_binding(status, result)
             current_step_hash = step.fingerprint if result is not None else None
             step_binding = _step_binding(result, current_step_hash=current_step_hash)
@@ -157,6 +150,22 @@ def scan_task_output_projection(
                 current_root=current_root,
                 original_root=original_root,
             )
+            if step.repeated and status.state in _ACCEPTED_STATES:
+                # Only open already rebased, run-contained files in a portable snapshot.
+                terminal = terminal_result(state_dir, status)
+                if (
+                    terminal is None
+                    or terminal != result
+                    or not _repeat_outputs_match(step, terminal, accepted_outputs)
+                ):
+                    status = status.model_copy(update={"state": "pending", "completed_at": None})
+                    unaccepted_outputs.extend(
+                        UnacceptedOutputProjection(
+                            **output.model_dump(), reason="task-not-successful"
+                        )
+                        for output in accepted_outputs
+                    )
+                    accepted_outputs = []
             tasks.append(
                 RuntimeTaskProjection(
                     key=key,
@@ -301,6 +310,7 @@ def _project_plan_steps(plan: Plan) -> tuple[RunPlanStep, ...]:
             mode=step.mode,
             task_shape="mapped" if step.fan_out is not None else "scalar",
             repeated=step.repeat is not None,
+            repeat_until=step.repeat.until if step.repeat else None,
             item_keys=None,
             outputs=step.outputs,
             fingerprint=fingerprint_step(step),
@@ -513,6 +523,17 @@ def _step_binding(
     if result.step_hash != current_step_hash:
         return "mismatch"
     return "exact"
+
+
+def _repeat_outputs_match(
+    step: RunPlanStep, result: ResultRecord, outputs: list[AcceptedOutputProjection]
+) -> bool:
+    paths = {output.name: Path(output.path) for output in outputs}
+    if step.repeat_until and (
+        step.repeat_until not in paths or not decision_matches(paths[step.repeat_until], result)
+    ):
+        return False
+    return digests_match(result, paths)
 
 
 def _project_outputs(

@@ -115,11 +115,21 @@ def preserved_match(target: ResolvedStep, variables: dict[str, str], result: Res
     """A replacement file cannot stand in for the result of a prior attempt."""
     if not target.repeat or not target.repeat.preserve_outputs:
         return True
+    names = target.repeat.preserve_outputs.keys()
+    if names != (result.repeat_digests or {}).keys():
+        return False
+    paths = {
+        name: resolve_existing_artifact(_output_path(target, variables, name)) for name in names
+    }
+    return digests_match(result, paths)
+
+
+def digests_match(result: ResultRecord, paths: dict[str, Path]) -> bool:
+    """Compare validated bytes at the caller's resolved, permitted paths."""
     try:
         return all(
-            _digest(resolve_existing_artifact(_output_path(target, variables, name)))
-            == (result.repeat_digests or {}).get(name)
-            for name in target.repeat.preserve_outputs
+            name in paths and _digest(paths[name]) == digest
+            for name, digest in (result.repeat_digests or {}).items()
         )
     except OSError:
         return False
@@ -183,41 +193,41 @@ def _checkpoint(state_dir: Path) -> RepeatRecord | None:
         raise CLIError(f"Cannot read repeat checkpoint at {state_dir}: {exc}") from exc
 
 
+def terminal_result(
+    state_dir: Path,
+    status: StatusRecord | None,
+) -> ResultRecord | None:
+    """Identify a stopped loop even when its outputs now need replacing."""
+    try:
+        record = read_repeat_at(state_dir)
+        if not record or not record.stop_reason:
+            return None
+        result = _success(state_dir, record, status)
+    except ValueError, OSError, YAMLError:
+        # Status views must still work. The executor reports an unreadable checkpoint.
+        return None
+    return result if result and result.attempt_id == record.last_attempt_id else None
+
+
 def repeat_finished(
     state_dir: Path,
     status: StatusRecord | None,
-    *,
-    decision: Path | None = None,
-    target: ResolvedStep | None = None,
+    target: ResolvedStep,
     variables: dict[str, str] | None = None,
 ) -> bool:
-    """An intermediate successful attempt cannot satisfy a downstream dependency."""
-    if status is None or status.state != "completed" or not status.attempt_id:
-        return False
-    try:
-        record = read_repeat_at(state_dir)
-        result = read_result_at(state_dir)
-    except ValueError, OSError, YAMLError:
-        # Status views must still work. The executor reports an unreadable checkpoint.
-        return False
+    """Status and execution must agree on whether a stopped loop can be reused."""
+    result = terminal_result(state_dir, status)
     return bool(
-        record
-        and record.stop_reason
-        and result
-        and result.state == "completed"
-        and result.validated
-        and record.step_hash == result.step_hash
-        and status.attempt_id == record.last_attempt_id == result.attempt_id
-        and status.step_id == record.step_id == result.step_id
-        and status.run_id == record.run_id == result.run_id
-        and decision_matches(decision, result)
-        and (target is None or preserved_match(target, variables or {}, result))
+        result
+        and decision_matches(decision_path(target, variables or {}), result)
+        and preserved_match(target, variables or {}, result)
     )
 
 
-def _success(state_dir: Path, record: RepeatRecord) -> ResultRecord | None:
+def _success(
+    state_dir: Path, record: RepeatRecord, status: StatusRecord | None
+) -> ResultRecord | None:
     """A failed retry can leave its predecessor's result on disk."""
-    status = read_status_at(state_dir)
     if status is None or status.state != "completed" or not status.attempt_id:
         return None
     result = read_result_at(state_dir)
@@ -228,7 +238,9 @@ def _success(state_dir: Path, record: RepeatRecord) -> ResultRecord | None:
         or result.attempt_id != status.attempt_id
         or result.step_hash != record.step_hash
         or result.run_id != record.run_id
+        or result.run_id != status.run_id
         or result.step_id != record.step_id
+        or result.step_id != status.step_id
     ):
         return None
     return result
@@ -267,7 +279,7 @@ async def run_repeated(
     else:
         # A crash can separate the result commit from the repeat checkpoint. Reconcile
         # that result exactly once before deciding whether another launch is needed.
-        result = _success(state_dir, record)
+        result = _success(state_dir, record, read_status_at(state_dir))
         if result is not None:
             validate_result_attempt_identity_at(state_dir, result)
             if not outputs_valid(result) or not preserved_match(target, variables, result):
@@ -325,6 +337,6 @@ async def run_repeated(
         progress(f"  Step '{target.step_id}': iteration {iteration}")
         if not await execute(iteration):
             return False
-        result = _success(state_dir, record)
+        result = _success(state_dir, record, read_status_at(state_dir))
         if result is None or result.attempt_id == record.last_attempt_id:
             raise CLIError(f"Step '{target.step_id}': missing new validated repeat result")

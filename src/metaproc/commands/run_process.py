@@ -184,6 +184,7 @@ from metaproc.engine.repeat import (
     repeat_decision,
     repeat_finished,
     run_repeated,
+    terminal_result,
 )
 from metaproc.engine.resource_finalization import finalize_run_resources
 from metaproc.engine.resource_sampling import (
@@ -1250,6 +1251,7 @@ def _publish_run_plan(
                     mode=step.mode,
                     task_shape="mapped" if step.fan_out is not None else "scalar",
                     repeated=step.repeat is not None,
+                    repeat_until=step.repeat.until if step.repeat else None,
                     item_keys=_resolved_run_plan_item_keys(
                         step,
                         step_def=step_defs.get(step.step_id),
@@ -2477,7 +2479,6 @@ def _is_step_completed(
         and not repeat_finished(
             paths_mod.step_task_state_dir(run_dir, step_id),
             record,
-            decision=decision_path(step, variables or {}),
             target=step,
             variables=variables,
         )
@@ -6662,10 +6663,11 @@ async def _orchestrate(
             # publish a new result. Its previous consumers must run again too.
             if step_force or (
                 target.repeat is not None
-                and repeat_finished(
+                and terminal_result(
                     paths_mod.step_task_state_dir(run_dir, step_id),
                     _read_step_status(run_dir, step_id),
                 )
+                is not None
             ):
                 invalidated = _invalidate_downstream(
                     run_dir,

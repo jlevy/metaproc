@@ -587,7 +587,6 @@ iteration count, last counted attempt ID and, at completion, the stop reason.
 An absolute deadline is saved on first entry.
 An interrupted `after_each` handoff can resume from the same validated attempt.
 Check the handler error and resume the same run to retry the handoff.
-A forced rerun starts a new loop.
 Files selected by `preserve_outputs` are copied into the configured run-relative
 directories before the next pass.
 An interruption after a result was committed but before the checkpoint was saved counts
@@ -595,6 +594,10 @@ that result once on resume if its outputs still validate and the recorded stop s
 matches the current file.
 An intermediate pass stays pending in the task view and its outputs remain unavailable
 to dependents until the loop stops.
+After a loop stops, status and resume both recheck the decision and the SHA-256 digests
+of preserved outputs.
+A changed decision or mismatched digest makes the result unavailable.
+Restoring the original bytes restores eligibility for reuse.
 A failed iteration resumes at the same number while time remains.
 Time spent paused counts against the duration.
 If the deadline has passed and the latest attempt failed, the loop fails.
