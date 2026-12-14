@@ -186,11 +186,15 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _checkpoint(state_dir: Path) -> RepeatRecord | None:
+def resumable_repeat(state_dir: Path, run_id: str, step_id: str) -> RepeatRecord | None:
+    """Only a checkpoint for an unfinished loop retains its clock and prior attempts."""
     try:
-        return read_repeat_at(state_dir)
+        record = read_repeat_at(state_dir)
     except (ValueError, OSError, YAMLError) as exc:
         raise CLIError(f"Cannot read repeat checkpoint at {state_dir}: {exc}") from exc
+    if record and (record.run_id, record.step_id) != (run_id, step_id):
+        raise CLIError(f"Repeat checkpoint at {state_dir} belongs to a different task")
+    return record if record and not record.stop_reason else None
 
 
 def terminal_result(
@@ -262,10 +266,8 @@ async def run_repeated(
     policy = target.repeat
     assert policy is not None
     state_dir = step_task_state_dir(run_dir, target.step_id)
-    record = _checkpoint(state_dir)
-    if record and (record.run_id, record.step_id) != (run_id, target.step_id):
-        raise CLIError(f"Repeat checkpoint at {state_dir} belongs to a different task")
-    if record is None or record.step_hash != step_hash or record.stop_reason:
+    record = resumable_repeat(state_dir, run_id, target.step_id)
+    if record is None or record.step_hash != step_hash:
         # Forced or invalidated steps and completed steps with missing outputs start afresh.
         record = RepeatRecord(
             run_id=run_id,
@@ -282,7 +284,7 @@ async def run_repeated(
         result = _success(state_dir, record, read_status_at(state_dir))
         if result is not None:
             validate_result_attempt_identity_at(state_dir, result)
-            if not outputs_valid(result) or not preserved_match(target, variables, result):
+            if not outputs_valid(result):
                 result = None
 
     while True:
@@ -307,8 +309,8 @@ async def run_repeated(
                 bindings["step.deadline"] = record.deadline.isoformat()
             if await after_each(bindings) and not record.stop_reason:
                 record.stop_reason = "after_each"
-            if not preserved_match(target, variables, result):
-                raise CLIError("repeat.after_each changed a preserved output")
+            if not outputs_valid(result):
+                raise CLIError("repeat.after_each invalidated a validated output or stop decision")
 
         now = _now()
         elapsed = (now - record.started_at).total_seconds()

@@ -12,6 +12,7 @@ from metaproc.adapters.base import StepEnvValidator
 from metaproc.adapters.registry import ADAPTER_REGISTRY, derive_variant, get_adapter
 from metaproc.config.env_vars import MetaprocEnv
 from metaproc.config.model_catalog import known_model_ids, model_route_rejection, removed_model_note
+from metaproc.engine.condition import parse_condition
 from metaproc.engine.discovery import discover_items_from_source
 from metaproc.engine.graph import validate_step_graph
 from metaproc.engine.lane_expand import materialize_execution_lanes
@@ -37,6 +38,7 @@ from metaproc.models.authored import (
     ProcessDefaults,
     ProcessSpec,
     ProcessStep,
+    RepeatPolicy,
 )
 from metaproc.models.execution_profile import (
     REMOVED_EXECUTION_PROFILES,
@@ -52,6 +54,19 @@ from metaproc.plugins.discovery import get_plugin_registry
 log = logging.getLogger(__name__)
 
 _STRICT_ENV_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+def _resolve_repeat(step: ProcessStep, params: dict[str, str]) -> RepeatPolicy | None:
+    policy = step.repeat
+    if not policy or not policy.condition:
+        return policy
+    name, expected = parse_condition(policy.condition)
+    if name not in params:
+        raise ValueError(f"step '{step.id}': unknown repeat.condition variable {name!r}")
+    if params[name] == expected:
+        return policy
+    # Keep the same handoff and output checks on the single-pass path.
+    return policy.model_copy(update={"max_iterations": 1, "max_duration_s": None, "deadline": None})
 
 
 def _coerce_config_value(key: str, value: str) -> object:
@@ -1315,7 +1330,7 @@ def build_plan(
                 ),
                 reuse_policy=step.reuse_policy or spec.defaults.reuse_policy,
                 fan_out=fan_out,
-                repeat=step.repeat,
+                repeat=_resolve_repeat(step, params),
                 handler=step.handler,
                 command=step.command,
                 with_=dict(step.with_ or {}),  # pyright: ignore[reportCallIssue]  # Pydantic populate_by_name: field name accepted at runtime; `with` alias is Python keyword

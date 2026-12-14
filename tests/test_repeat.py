@@ -99,7 +99,7 @@ class Workflow:
             ],
         )
         assert (result.exit_code != 0) == failure, (result.output, result.exception)
-        return result.output
+        return result.output or str(result.exception)
 
     @property
     def calls(self) -> str:
@@ -493,3 +493,79 @@ def test_invalid_handler_result_cannot_release_dependents(
     job.launch(failure=True)
     assert job.calls == "1"
     assert not (job.run / "final.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["repeat.yaml", "result.yaml", "decision.json"])
+def test_replacing_a_completed_loop_invalidates_prior_consumers(
+    tmp_path: Path, damage: str
+) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 1, until: decision}")
+    job.launch()
+    if damage == "decision.json":
+        (job.run / damage).write_text('{"done": true}')
+        # Selecting only the loop defers its consumers until the next full resume.
+        job.launch("--only", "refine")
+        assert job.calls == "1P1"
+    else:
+        (job.task / damage).unlink()
+    job.launch()
+    job.launch()
+    assert job.calls == "1P1P"
+
+
+def test_handoff_cannot_reverse_the_validated_stop_signal(tmp_path: Path) -> None:
+    job = Workflow(
+        tmp_path, '{max_iterations: 3, until: decision, after_each: "handlers.py:handoff"}'
+    )
+    (tmp_path / "handlers.py").write_text(
+        _HANDLERS
+        + """
+def handoff(context, step):
+    marker = Path(context["RUNS_DIR"]) / "changed"
+    if context["step.iteration"] == "2" and not marker.exists():
+        marker.touch()
+        (Path(context["RUNS_DIR"]) / "r1" / "decision.json").write_text('{"done": false}')
+    return False
+"""
+    )
+    job.launch(failure=True)
+    assert job.calls == "12"
+    assert not (job.run / "final.json").exists()
+    job.launch("--only", "publish", failure=True)
+    job.launch()
+    assert job.calls == "122P"
+
+
+def test_false_repeat_condition_runs_one_pass_without_a_deadline(tmp_path: Path) -> None:
+    job = Workflow(
+        tmp_path,
+        '{condition: "RUN_ID == other", deadline: "2000-01-01T00:00:00Z", '
+        'preserve_outputs: {decision: drafts}, after_each: "handlers.py:record"}',
+    )
+    (tmp_path / "handlers.py").write_text(
+        _HANDLERS
+        + """
+def record(context, step):
+    assert "step.deadline" not in context
+    (Path(context["RUNS_DIR"]) / "recorded").write_text(context["step.attempt_id"])
+    return False
+"""
+    )
+    job.launch()
+    job.launch()
+    assert job.calls == "1P"
+    result = read_yaml_file(job.task / "result.yaml")
+    assert result["attempt_id"] == (tmp_path / "recorded").read_text()
+    assert result["repeat_digests"]["decision"]
+
+
+def test_repeat_condition_selects_iterations(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, '{condition: "RUN_ID == r1", max_iterations: 2}')
+    job.launch()
+    assert job.calls == "12P"
+
+
+def test_unknown_condition_variable_cannot_bypass_deadline(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, '{condition: "TYPO == r1", deadline: "2000-01-01T00:00:00Z"}')
+    assert "unknown repeat.condition variable 'TYPO'" in job.launch(failure=True)
+    assert not (tmp_path / "calls").exists()

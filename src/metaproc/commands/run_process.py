@@ -181,10 +181,11 @@ from metaproc.engine.repeat import (
     decision_stamp,
     preservation_stamps,
     preserved_digests,
+    preserved_match,
     repeat_decision,
     repeat_finished,
+    resumable_repeat,
     run_repeated,
-    terminal_result,
 )
 from metaproc.engine.resource_finalization import finalize_run_resources
 from metaproc.engine.resource_sampling import (
@@ -6455,6 +6456,7 @@ async def _orchestrate(
                 outputs_valid=lambda result: (
                     not _declared_output_errors(target.outputs, variables, run_dir)
                     and decision_matches(decision_path(target, variables), result)
+                    and preserved_match(target, variables, result)
                 ),
                 execute=execute,
                 progress=out.progress,
@@ -6659,20 +6661,20 @@ async def _orchestrate(
                 events.step_skip(step_id, "previously completed")
                 out.progress(f"  Step '{step_id}': already completed — skipping")
                 continue
-            # A terminal loop that failed reuse (e.g. a changed decision) will
-            # publish a new result. Its previous consumers must run again too.
+            # A replacement loop invalidates even consumers outside --only. Keep
+            # interrupted loops intact and preserve explicit --only --force isolation.
+            cascade_plan = (collection_plan or plan) if target.repeat and not step_force else plan
             if step_force or (
                 target.repeat is not None
-                and terminal_result(
-                    paths_mod.step_task_state_dir(run_dir, step_id),
-                    _read_step_status(run_dir, step_id),
+                and resumable_repeat(
+                    paths_mod.step_task_state_dir(run_dir, step_id), run_id, step_id
                 )
-                is not None
+                is None
             ):
                 invalidated = _invalidate_downstream(
                     run_dir,
                     step_id,
-                    plan,
+                    cascade_plan,
                     variables=variables,
                 )
                 if invalidated:
@@ -6683,7 +6685,7 @@ async def _orchestrate(
                 # status.yamls to .stale so descendants re-execute too.
                 _maybe_cascade_for_fingerprint(
                     run_dir,
-                    plan,
+                    cascade_plan,
                     target,
                     variables=variables,
                     out=out,

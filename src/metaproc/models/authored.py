@@ -655,10 +655,11 @@ class RepeatDeadline(BaseModel):
 
 
 class RepeatPolicy(BaseModel):
-    """Sequential successful passes over one scalar step. Either limit can end the loop."""
+    """Sequential successful passes over one scalar step. Any bound can end the loop."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
 
+    condition: str | None = Field(default=None, min_length=1)
     max_iterations: int | None = Field(default=None, gt=0)
     max_duration_s: int | None = Field(default=None, gt=0)
     until: str | None = Field(default=None, min_length=1)

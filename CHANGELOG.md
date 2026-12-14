@@ -12,6 +12,7 @@ development series.
 - **A single agent or code step can repeat in the same workspace.** Set
   `repeat.max_iterations`, `repeat.max_duration_s`, or an absolute `repeat.deadline`. A
   replayable `after_each` handler can update shared inputs and end the loop.
+  Use `repeat.condition` to select between a single pass and a loop.
   Use `preserve_outputs` to save a file before the next pass overwrites it.
   An optional `until` output can end the loop early with a JSON boolean `done`. Retries
   keep the same iteration number, and a resume continues from the last validated pass.

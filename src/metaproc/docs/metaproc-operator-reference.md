@@ -598,6 +598,9 @@ After a loop stops, status and resume both recheck the decision and the SHA-256 
 of preserved outputs.
 A changed decision or mismatched digest makes the result unavailable.
 Restoring the original bytes restores eligibility for reuse.
+If a normal resume replaces the loop result, previous consumers run again.
+With `--only`, those consumers wait until the next run that selects them.
+An explicit `--only <step> --force` still runs in isolation.
 A failed iteration resumes at the same number while time remains.
 Time spent paused counts against the duration.
 If the deadline has passed and the latest attempt failed, the loop fails.

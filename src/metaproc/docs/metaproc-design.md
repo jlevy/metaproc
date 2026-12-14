@@ -841,6 +841,11 @@ steps:
 Supply a positive integer `max_iterations` or `max_duration_s`, an absolute `deadline`,
 or a combination of these bounds.
 The first bound reached ends the loop.
+To use the same step for one pass or several, set `repeat.condition` to an equality such
+as `mode == refine`. The plan checks the named variable and rejects a missing one.
+When the condition is false, the step runs once without a deadline or duration limit.
+The output checks and `after_each` handler still run on that pass.
+
 The optional `until` names a required, unconditional JSON file output.
 Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
 Only a boolean `true` ends the loop early.
@@ -891,13 +896,13 @@ Read `context["step.iteration"]`, `context["step.attempt_id"]` and, for an absol
 deadline, `context["step.deadline"]` (UTC). Key updates by attempt ID. If interrupted
 before the next attempt starts, the handler may run again for the same result.
 A failed handler blocks progress until a successful resume.
+The handler must leave the stop decision and validated outputs intact.
 
 `preserve_outputs` maps required file outputs to distinct run-relative directories.
 Before another pass, Metaproc copies each file to its directory under the successful
 attempt ID with the file extension.
 The working file stays available.
 Each attempt must rewrite it.
-The handler must leave it intact.
 Metaproc checks the recorded SHA-256 on recovery and refuses a conflicting archive.
 Only selected files are copied.
 
