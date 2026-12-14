@@ -703,6 +703,8 @@ def run_parallel(
         )
 
     step_def = find_step_def(spec, step)
+    if step_def.repeat is not None:
+        raise CLIError(f"step '{step}' uses repeat; use run-process --only {step}")
     merged = merge_defaults(step_def, spec.defaults)
     step_hash = fingerprint_step(target)
 

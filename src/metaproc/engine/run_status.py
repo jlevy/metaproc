@@ -25,6 +25,7 @@ from metaproc.engine.dep_state import (
     fingerprint_step,
     recorded_step_hash,
 )
+from metaproc.engine.repeat import repeat_finished
 from metaproc.io import read_yaml_file
 from metaproc.io.orchestrator_lease import is_orchestrator_alive
 from metaproc.io.state_io import read_run_plan, read_status_at
@@ -850,6 +851,14 @@ def _scan_step(run_dir: Path, step: ResolvedStep) -> NodeProgress:
     step_state_root = run_dir / STATE_DIR / "tasks" / step.step_id
     if step.fan_out is not None:
         return _scan_fan_out_step(step_state_root, expected_total=len(step.fan_out.items))
+    if step.repeat is not None:
+        status = read_status_at(step_state_root)
+        if (
+            status
+            and status.state == "completed"
+            and not repeat_finished(step_state_root, status, step)
+        ):
+            return NodeProgress(state="pending", completed=0, total=1)
     return _scan_scalar_step(step_state_root)
 
 

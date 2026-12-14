@@ -5317,9 +5317,12 @@ class TestCompositePoolDispatchPropagation:
         step_def.with_ = None
         step_def.for_each = None
 
-        target = MagicMock()
-        target.uses_path = str(child_spec_path)
-        target.artifact_namespace = "test-ns"
+        target = ResolvedStep(
+            step_id=step_def.id,
+            mode="composite",
+            uses_path=str(child_spec_path),
+            artifact_namespace="test-ns",
+        )
 
         # Use a sentinel — we only care that THIS object survives the trip;
         # don't need a real coordinator etc. to validate propagation.
@@ -5551,6 +5554,42 @@ class TestNonFanOutContentRetry:
         status = read_status_at(_task_state_dir_for(repo_dir / "runs" / run_id, "write-thing"))
         calls = len(counter.read_text()) if counter.exists() else 0
         return result, status, calls, target, observed_prompts
+
+    def test_repeat_keeps_a_content_retry_inside_the_same_iteration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+        spec = self._write_process(tmp_path, "")
+        spec.write_text(
+            spec.read_text().replace(
+                "prompt_prefix: write the thing",
+                "repeat: {max_iterations: 2}\n      prompt_prefix: pass {{step.iteration}}",
+            )
+        )
+        prompts: list[str] = []
+        self._register_adapter(monkeypatch, tmp_path / "counter", observed_prompts=prompts)
+        run = tmp_path / "runs" / "repeat-agent"
+        result = CliRunner().invoke(
+            app,
+            [
+                "run-process",
+                str(spec),
+                "--var",
+                f"RUNS_DIR={run.parent}",
+                "--var",
+                f"RUN_ID={run.name}",
+                "--var",
+                f"TARGET_PATH={run / 'thing.md'}",
+            ],
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert [prompt.splitlines()[0] for prompt in prompts] == ["pass 1", "pass 1", "pass 2"]
+        history = read_attempt_history_at(_task_state_dir_for(run, "write-thing"))
+        assert [record.disposition for record in history] == [
+            AttemptDisposition.retryable,
+            AttemptDisposition.succeeded,
+            AttemptDisposition.succeeded,
+        ]
 
     def test_missing_output_is_retried_and_the_second_attempt_succeeds(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

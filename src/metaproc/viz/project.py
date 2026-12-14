@@ -344,6 +344,10 @@ def _project_step_details(
         execution_profile=step.execution_profile,
         artifact_namespace=step.artifact_namespace,
         fan_out=_project_fan_out(step.fan_out),
+        repeat=step.repeat,
+        pass_key=step.pass_key,
+        fresh_outputs=step.fresh_outputs,
+        decision_output=step.decision_output,
         inputs_summary=_io_summaries(step.inputs, deps),
         outputs_summary=_io_summaries(step.outputs, deps),
     )

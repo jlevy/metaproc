@@ -93,7 +93,13 @@ def summarize(variables: dict[str, str], step: object) -> None:
 
 
 def select(variables: dict[str, str], step: object) -> None:
-    _log(variables, "select")
+    if "step.iteration" in variables:
+        iteration = variables["step.iteration"]
+        _log(variables, f"select:{iteration}")
+        if iteration == "2" and "b" not in _succeeded(step):
+            raise RuntimeError("partial input")
+    else:
+        _log(variables, "select")
     _write(step, "summary", ",".join(_succeeded(step)) + "\\n")
 
 
@@ -721,6 +727,26 @@ def test_resume_reruns_a_composite_consumers_child_steps(tmp_path: Path) -> None
 
     assert again.exit_code == 0, _message(again)
     assert _invocations(run_dir) == Counter({"scan:a": 1, "scan:b": 2, "select": 2, "report": 2})
+
+
+def test_changed_collection_restarts_an_interrupted_child_loop(tmp_path: Path) -> None:
+    process_path, runs_dir, run_dir = _setup(tmp_path, "composite", failing="b")
+    child = process_path.parent / "consume.process.md"
+    child.write_text(
+        child.read_text().replace(
+            "      mode: code", "      mode: code\n      repeat: {max_iterations: 2}"
+        )
+    )
+    launched = _run(process_path, runs_dir, run_dir.name)
+    assert launched.exit_code != 0, _message(launched)
+    assert _invocations(run_dir)["select:2"] == 1
+
+    (runs_dir / "fail-b").unlink()
+    resumed = _run(process_path, runs_dir, run_dir.name)
+    assert resumed.exit_code == 0, _message(resumed)
+    assert _invocations(run_dir)["select:1"] == 2
+    assert _invocations(run_dir)["select:2"] == 2
+    assert (run_dir / "report.txt").read_text() == "report:a,b\n"
 
 
 def test_resume_reruns_a_collector_inside_a_composite_child(tmp_path: Path) -> None:

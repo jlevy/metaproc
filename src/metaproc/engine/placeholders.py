@@ -37,6 +37,7 @@ FRAMEWORK_TEMPLATE_VARS = frozenset(
         "step.prompt_path",
         "step.prompt_paths",
         "step.outputs_list",
+        "step.iteration",
     }
 )
 
@@ -243,11 +244,12 @@ def validate_spec_placeholders(
     allowed = collect_deferred_variables(spec)
     errors: list[str] = []
 
-    def _check(text: str | None, context: str) -> None:
+    def _check(text: str | None, context: str, *, repeated: bool = False) -> None:
         if not text:
             return
         resolved = resolve_templates(text, variables)
-        errors.extend(check_unresolved_placeholders(resolved, context=context, allowed=allowed))
+        permitted = allowed | {"step.iteration"} if repeated else allowed
+        errors.extend(check_unresolved_placeholders(resolved, context=context, allowed=permitted))
 
     for name, decl in spec.inputs.items():
         _check(decl.path, f"process input '{name}'")
@@ -256,7 +258,14 @@ def validate_spec_placeholders(
     for name, decl in spec.outputs.items():
         _check(decl.path, f"process output '{name}'")
     for step in spec.steps:
-        _check(step.prompt_prefix, f"step '{step.id}' prompt_prefix")
+        if step.repeat and (deadline := step.repeat.deadline):
+            _check(
+                deadline if isinstance(deadline, str) else deadline.path,
+                f"step '{step.id}' repeat deadline",
+            )
+        _check(
+            step.prompt_prefix, f"step '{step.id}' prompt_prefix", repeated=step.repeat is not None
+        )
         for prompt_path in step.prompt_paths:
             _check(prompt_path, f"step '{step.id}' prompt_paths")
         for name, io in step.inputs.items():
@@ -265,7 +274,7 @@ def validate_spec_placeholders(
             _check(io.path, f"step '{step.id}' output '{name}'")
         _check(step.output_root, f"step '{step.id}' output_root")
         for env_key, env_val in step.env.items():
-            _check(env_val, f"step '{step.id}' env '{env_key}'")
+            _check(env_val, f"step '{step.id}' env '{env_key}'", repeated=step.repeat is not None)
     return errors
 
 

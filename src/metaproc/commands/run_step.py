@@ -155,6 +155,8 @@ def run_step(
         raise CLIError(f"step '{step}' not found. Available: {', '.join(available)}")
 
     step_def = find_step_def(spec, step)
+    if step_def.repeat is not None:
+        raise CLIError(f"step '{step}' uses repeat; use run-process --only {step}")
     merged = merge_defaults(step_def, spec.defaults)
     effective_outputs = target.outputs
     step_hash = fingerprint_step(target)

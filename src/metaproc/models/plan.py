@@ -14,6 +14,7 @@ from metaproc.models.authored import (
     DispatchBreaker,
     IOSpec,
     ParseConfig,
+    RepeatPolicy,
     RetryPolicy,
     StepSpend,
     ValueType,
@@ -70,6 +71,12 @@ class ResolvedStep(BaseModel):
     prompt_paths: list[str] = Field(default_factory=list)
     reuse_policy: str | None = None
     fan_out: FanOut | None = None
+    repeat: RepeatPolicy | None = None
+    # Child steps share a workspace. A new pass changes their fingerprint, while
+    # retrying an interrupted pass keeps the same key and reuses successful work.
+    pass_key: str | None = None
+    fresh_outputs: list[str] | None = None
+    decision_output: str | None = None
     handler: str | None = None
     command: str | None = None
     with_: dict[str, str] = Field(default_factory=dict, alias="with")
@@ -167,6 +174,8 @@ class RunPlanStep(BaseModel):
     step_id: str = Field(min_length=1)
     mode: Literal["code", "agent", "composite", "manual"]
     task_shape: Literal["scalar", "mapped"]
+    repeated: bool = Field(default=False, exclude_if=lambda value: not value)
+    repeat_until: str | None = Field(default=None, exclude_if=lambda value: value is None)
     item_keys: list[str] | None
     outputs: dict[str, IOSpec] = Field(default_factory=dict)
     fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")

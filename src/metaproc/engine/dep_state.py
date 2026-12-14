@@ -18,6 +18,7 @@ from pydantic import ValidationError as PydanticValidationError
 from ruamel.yaml import YAMLError as _RuamelYAMLError
 
 from metaproc.engine.placeholders import TEMPLATE_PATTERN, resolve_templates
+from metaproc.engine.repeat import repeat_finished
 from metaproc.io import read_yaml_file
 from metaproc.io.state_io import read_attempt_at, read_result_at, read_status_at
 from metaproc.models.plan import Plan, ResolvedDep, ResolvedStep
@@ -28,10 +29,10 @@ from metaproc.models.runtime import (
     ItemInputDigests,
     StepState,
 )
-from metaproc.paths import STATE_DIR, STATUS_FILE, normalize_path_key
+from metaproc.paths import STATE_DIR, STATUS_FILE, normalize_path_key, step_task_state_dir
 
 _PROCESS_STATUS_FILE = "process-status.yaml"
-_STALE_SUFFIX = ".yaml.stale"
+_STALE_STATUS = STATUS_FILE + ".stale"
 
 log = logging.getLogger(__name__)
 
@@ -321,10 +322,28 @@ def _referenced_runbook_paths(step: ResolvedStep) -> list[str]:
     return referenced
 
 
+def _repeat_complete(state_dir: Path, step: ResolvedStep) -> bool:
+    try:
+        status = read_status_at(state_dir)
+    except _STATE_READ_ERRORS as exc:
+        log.debug("skipping malformed status.yaml in %s: %s", state_dir, exc)
+        return False
+    return repeat_finished(state_dir, status, step)
+
+
 def infer_dep_states(plan: Plan, run_dir: Path | None = None) -> dict[str, str]:
     """Infer runtime state for every resolved dep in *plan*."""
     step_hashes = {step.step_id: fingerprint_step(step) for step in plan.steps}
     runtime_index = build_step_runtime_index(run_dir) if run_dir and run_dir.exists() else {}
+
+    unfinished: set[str] = set()
+    if run_dir is not None:
+        for step in plan.steps:
+            if step.repeat is None:
+                continue
+            state_dir = step_task_state_dir(run_dir, step.step_id)
+            if not _repeat_complete(state_dir, step):
+                unfinished.add(step.step_id)
 
     states: dict[str, str] = {}
     for dep_name, dep in plan.deps.items():
@@ -344,7 +363,7 @@ def infer_dep_states(plan: Plan, run_dir: Path | None = None) -> dict[str, str]:
             states[dep_name] = "stale"
             continue
         if exists:
-            states[dep_name] = "present"
+            states[dep_name] = "missing" if producer_step_id in unfinished else "present"
             continue
         if producer_step_id is None:
             states[dep_name] = "missing"
@@ -520,7 +539,7 @@ def _scan_step_task_files(run_dir: Path, step_id: str) -> tuple[bool, bool, bool
         elif rec.state == "completed":
             has_completed = True
 
-    for stale_path in tasks_root.rglob("*" + _STALE_SUFFIX):
+    for stale_path in tasks_root.rglob(_STALE_STATUS):
         if not stale_path.with_suffix("").exists():
             has_stale = True
             break
@@ -569,6 +588,11 @@ def compute_step_state(run_dir: Path, plan: Plan, step_id: str) -> StepState:
         # Plan no longer declares this step (e.g. renamed) — treat the
         # completion as legacy rather than inventing a fingerprint.
         return StepState.current
+
+    if step.repeat is not None:
+        state_dir = step_task_state_dir(run_dir, step_id)
+        if not _repeat_complete(state_dir, step):
+            return StepState.missing
 
     recorded = recorded_step_hash(run_dir, step_id)
     if recorded is None:

@@ -114,6 +114,7 @@ STATUS_FILE = "status.yaml"
 ATTEMPT_FILE = "attempt.yaml"
 ATTEMPT_ANOMALIES_FILE = "accepted-anomalies.yaml"
 RESULT_FILE = "result.yaml"
+REPEAT_FILE = "repeat.yaml"
 MANUAL_ACK_FILE = "manual-ack.yaml"
 COLLECTED_INPUTS_FILE = "collected-inputs.yaml"
 

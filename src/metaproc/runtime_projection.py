@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from metaproc.engine.dep_state import fingerprint_step
+from metaproc.engine.repeat import decision_matches, digests_match, terminal_result
 from metaproc.io import artifact_exists, read_yaml_file, resolve_existing_artifact
 from metaproc.io.state_io import (
     read_result_at,
@@ -37,6 +38,7 @@ from metaproc.paths import (
     ATTEMPT_ANOMALIES_FILE,
     ATTEMPT_FILE,
     ATTEMPTS_SUBDIR,
+    REPEAT_FILE,
     RESULT_FILE,
     RUN_PLAN_FILE,
     STATE_DIR,
@@ -148,6 +150,22 @@ def scan_task_output_projection(
                 current_root=current_root,
                 original_root=original_root,
             )
+            if step.repeated and status.state in _ACCEPTED_STATES:
+                # Only open already rebased, run-contained files in a portable snapshot.
+                terminal = terminal_result(state_dir, status)
+                if (
+                    terminal is None
+                    or terminal != result
+                    or not _repeat_outputs_match(step, terminal, accepted_outputs)
+                ):
+                    status = status.model_copy(update={"state": "pending", "completed_at": None})
+                    unaccepted_outputs.extend(
+                        UnacceptedOutputProjection(
+                            **output.model_dump(), reason="task-not-successful"
+                        )
+                        for output in accepted_outputs
+                    )
+                    accepted_outputs = []
             tasks.append(
                 RuntimeTaskProjection(
                     key=key,
@@ -291,6 +309,8 @@ def _project_plan_steps(plan: Plan) -> tuple[RunPlanStep, ...]:
             step_id=step.step_id,
             mode=step.mode,
             task_shape="mapped" if step.fan_out is not None else "scalar",
+            repeated=step.repeat is not None,
+            repeat_until=step.repeat.until if step.repeat else None,
             item_keys=None,
             outputs=step.outputs,
             fingerprint=fingerprint_step(step),
@@ -383,7 +403,7 @@ def _iter_task_state_dirs(
     tasks_root = scope_dir / STATE_DIR / TASKS_SUBDIR
     for step in sorted(steps, key=lambda entry: entry.step_id):
         step_dir = tasks_root / step.step_id
-        if step.mode == "composite" and step.task_shape == "scalar":
+        if step.mode == "composite" and step.task_shape == "scalar" and not step.repeated:
             continue
         if step.task_shape == "scalar":
             yield step, None, step_dir
@@ -417,9 +437,10 @@ def _is_contained_directory(candidate: Path, root: Path) -> bool:
 def _validate_state_record_containment(state_dir: Path, *, current_root: Path) -> None:
     """Refuse state-file symlinks that would make the reader leave the run tree."""
     _require_contained_file(state_dir / STATUS_FILE, current_root)
-    result_path = state_dir / RESULT_FILE
-    if result_path.exists() or result_path.is_symlink():
-        _require_contained_file(result_path, current_root)
+    for filename in (RESULT_FILE, REPEAT_FILE):
+        path = state_dir / filename
+        if path.exists() or path.is_symlink():
+            _require_contained_file(path, current_root)
 
     attempts_dir = state_dir / ATTEMPTS_SUBDIR
     if not attempts_dir.exists() and not attempts_dir.is_symlink():
@@ -502,6 +523,17 @@ def _step_binding(
     if result.step_hash != current_step_hash:
         return "mismatch"
     return "exact"
+
+
+def _repeat_outputs_match(
+    step: RunPlanStep, result: ResultRecord, outputs: list[AcceptedOutputProjection]
+) -> bool:
+    paths = {output.name: Path(output.path) for output in outputs}
+    if step.repeat_until and (
+        step.repeat_until not in paths or not decision_matches(paths[step.repeat_until], result)
+    ):
+        return False
+    return digests_match(result, paths)
 
 
 def _project_outputs(

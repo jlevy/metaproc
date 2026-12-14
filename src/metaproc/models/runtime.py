@@ -12,7 +12,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from metaproc.ids import typed_id_pattern
 from metaproc.models.authored import StepStatus
@@ -268,6 +268,24 @@ class ItemInputDigests(BaseModel):
     """
 
 
+class RepeatRecord(BaseModel):
+    """Committed progress of a repeated scalar task in a process run."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_: Literal["metaproc:Repeat/0.1"] = Field(default="metaproc:Repeat/0.1", alias="schema")
+    run_id: str
+    step_id: str
+    step_hash: str
+    started_at: AwareDatetime
+    completed: int = Field(default=0, ge=0)
+    last_attempt_id: str | None = Field(default=None, pattern=typed_id_pattern("att"))
+    deadline: AwareDatetime | None = None
+    stop_reason: (
+        Literal["until", "max_iterations", "max_duration_s", "deadline", "latest_start"] | None
+    ) = None
+
+
 class ResultRecord(BaseModel):
     """Validated outcome — written to .state/result.yaml after output check."""
 
@@ -279,6 +297,10 @@ class ResultRecord(BaseModel):
     outputs: dict[str, str] = Field(default_factory=dict)
     published_at: str = ""
     step_hash: str | None = None
+    repeat_done: bool | None = None
+    repeat_latest_start: AwareDatetime | None = None
+    repeat_producers: dict[str, str] | None = None
+    repeat_digests: dict[str, str] | None = None
     item_inputs: ItemInputDigests | None = None
     """Input digests of a mapped code item, or ``None`` for any other task and for a
     result written before this field existed, which keeps its key-based reuse."""

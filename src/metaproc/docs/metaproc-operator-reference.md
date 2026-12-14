@@ -575,6 +575,55 @@ Use `--from <step> --force` to re-run the consumer and its downstream after edit
 generated runbook in place.
 `--from` alone only narrows the walk: a completed step it selects is still reused.
 
+### Resuming a loop
+
+Run `run-process` with the same run ID to resume a
+[repeated step](metaproc-design.md#sequential-iterations).
+Use `--only STEP` on that command to select the loop alone.
+A standalone `run-step` cannot advance a loop.
+
+The step’s `.state/tasks/<step>/repeat.yaml` records its original start time, successful
+iteration count, last counted attempt ID and, at completion, the stop reason.
+An absolute deadline is saved on first entry.
+For a repeated composite, inspect the child steps under `<run>/<step>/` and resume the
+parent run. Metaproc reuses successful work within the interrupted pass.
+Before reusing a completed composite, Metaproc checks the child’s bound inputs and
+compares its current plan with the one recorded for that pass.
+An input bound with `on_change: new_run` still requires a new run if its value changes.
+Editing a referenced child prompt reruns the loop and its downstream steps.
+Select the entire composite when using `--only`. A decision’s optional `latest_start`
+stops admission after the recorded time, including after an outage.
+Supply an ISO timestamp with a UTC offset.
+Numeric durations are invalid.
+Files selected by `preserve_outputs` are copied into the configured run-relative
+directories before the next pass.
+If a run stops between counting a pass and starting the next one, resume verifies that
+pass before it can advance.
+If the result or its protected files are missing or changed, restore the validated files
+and resume. The original cutoff still applies.
+An interruption after a result was committed but before the checkpoint was saved counts
+that result once on resume if its outputs still validate and the recorded stop signal
+matches the current file.
+An intermediate pass stays pending in the task view and its outputs remain unavailable
+to dependents until the loop stops.
+After a loop stops, status and resume both recheck the decision and the SHA-256 digests
+of preserved outputs.
+A changed decision or mismatched digest makes the result unavailable.
+Restoring the original bytes restores eligibility for reuse.
+If a normal resume replaces the loop result, previous consumers run again.
+With `--only`, those consumers wait until the next run that selects them.
+An explicit `--only <step> --force` still runs in isolation.
+A failed iteration resumes at the same number while time remains.
+Time spent paused counts against the duration.
+After expiry a composite can still finish dependent code steps for an admitted pass.
+If recovery requires a new root step or agent call, the loop fails.
+A result from an earlier attempt could refer to files the failed attempt changed.
+Inspect the attempt history before deciding how to recover.
+A forced rerun or a changed loop definition starts a fresh loop.
+If a composite’s collected inputs change, its child loops restart with the new inputs.
+Use a version of Metaproc that supports `repeat` to inspect or resume a run containing
+loops. Older runs and ordinary steps need no migration.
+
 ### When a collected input changes
 
 A step that declares a `collect:` input is handed a fan-in document that the
@@ -595,8 +644,8 @@ When the outcome digest differs, the orchestrator:
    `Step '<step>': collected input '<input>' from '<mapped step>' changed since the step last ran — invalidated: <steps>`.
 
 The comparison is by content, never modification time.
-Every composite and mapped step is re-entered on resume, and re-entering a consumer
-rewrites its documents, so an unchanged resume reuses everything.
+Ordinary composites and mapped steps are re-entered on resume, and re-entering a
+consumer rewrites its documents, so an unchanged resume reuses everything.
 A fan-in document keeps each item’s full error, including the attempt log path it names
 (`(traceback: <path>.log)` or `; log: <path>.log`), so a consumer reading a failure can
 open its evidence. An item that fails again rewrites the document with its new attempt’s

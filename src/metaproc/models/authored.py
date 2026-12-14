@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from pathlib import PurePath
 from typing import ClassVar, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -645,6 +646,41 @@ class ForEach(BaseModel):
 # ── ProcessStep (unified) ───────────────────────────────────────
 
 
+class RepeatDeadline(BaseModel):
+    """An absolute time in a JSON file produced before the first iteration."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(min_length=1)
+    extract: str = Field(min_length=1)
+
+
+class RepeatPolicy(BaseModel):
+    """Sequential successful passes over one scalar step. Any bound can end the loop."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
+
+    condition: str | None = Field(default=None, min_length=1)
+    max_iterations: int | None = Field(default=None, gt=0)
+    max_duration_s: int | None = Field(default=None, gt=0)
+    until: str | None = Field(default=None, min_length=1)
+    deadline: str | RepeatDeadline | None = None
+    preserve_outputs: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def bounded(self) -> RepeatPolicy:
+        if self.deadline == "" or not (self.max_iterations or self.max_duration_s or self.deadline):
+            raise ValueError("repeat requires max_iterations, max_duration_s or deadline")
+        folders = list((self.preserve_outputs or {}).values())
+        if any(
+            not PurePath(d).parts or PurePath(d).anchor or ".." in PurePath(d).parts
+            for d in folders
+        ):
+            raise ValueError("repeat.preserve_outputs requires run-relative directories")
+        if len(set(map(PurePath, folders))) != len(folders):
+            raise ValueError("repeat.preserve_outputs requires distinct directories")
+        return self
+
+
 class ProcessStep(BaseModel):
     """A single step in a process — supports all four modes."""
 
@@ -675,8 +711,9 @@ class ProcessStep(BaseModel):
     handler: str | None = None
     command: str | None = None
 
-    # fan-out
+    # Parallel or sequential repetition
     for_each: ForEach | None = None
+    repeat: RepeatPolicy | None = None
 
     # IO contracts
     inputs: dict[str, IOSpec] = Field(default_factory=dict)
@@ -725,6 +762,31 @@ class ProcessStep(BaseModel):
     @model_validator(mode="after")
     def validate_step_contract(self) -> ProcessStep:
         """Validate mode-specific field requirements."""
+        if self.repeat is not None:
+            if self.mode not in {"agent", "code", "composite"} or self.for_each is not None:
+                raise ValueError(
+                    f"step '{self.id}': repeat requires a scalar agent, code or composite step"
+                )
+            protected = set(self.repeat.preserve_outputs or {})
+            if self.repeat.until:
+                protected.add(self.repeat.until)
+            for name in sorted(protected):
+                port = self.outputs.get(name)
+                decision = name == self.repeat.until
+                if (
+                    not port
+                    or not port.path
+                    or port.kind != "file"
+                    or port.optional
+                    or port.condition is not None
+                    or (decision and port.format != "json")
+                ):
+                    field, kind = (
+                        ("until", "JSON file") if decision else ("preserve_outputs", "file")
+                    )
+                    raise ValueError(
+                        f"step '{self.id}': repeat.{field} requires a required, unconditional {kind} output: {name}"
+                    )
         if self.mode == "composite" and not self.uses:
             msg = f"step '{self.id}': composite mode requires 'uses'"
             raise ValueError(msg)

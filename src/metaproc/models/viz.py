@@ -25,6 +25,7 @@ from metaproc.models.authored import (
     DispatchBreaker,
     IOSpec,
     ParseConfig,
+    RepeatPolicy,
     RetryPolicy,
     StepSpend,
 )
@@ -191,6 +192,10 @@ class StepDetails(BaseModel):
     artifact_namespace: str | None = None
 
     fan_out: FanOutDetails | None = None
+    repeat: RepeatPolicy | None = None
+    pass_key: str | None = None
+    fresh_outputs: list[str] | None = None
+    decision_output: str | None = None
 
     # Compact IO summaries for on-canvas step cards. Longer form stays in
     # ``inputs`` / ``outputs`` above and the side-panel detail view.
