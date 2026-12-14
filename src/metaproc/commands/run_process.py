@@ -498,10 +498,13 @@ class RunPoolOwner:
         self.lane_profiles = set() if code_only else {execution_profile}
         return self.pool
 
-    async def close(self) -> None:
+    async def close(self, *, immediate: bool = False, write_status: bool = True) -> None:
         """Drain every submission before the parent run releases its lease."""
         if self.pool is not None:
-            await self.pool.shutdown()
+            await self.pool.shutdown(
+                timeout_s=0.0 if immediate else None,
+                write_status=write_status,
+            )
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -638,11 +641,14 @@ class RunExecutionContext(_PlanningProfiles):
         """Drain started synchronous work before the run releases its lease."""
         self.sync_executor.shutdown(wait=True, cancel_futures=True)
 
-    async def aclose(self) -> None:
+    async def aclose(self, *, lease_lost: bool = False) -> None:
         """Drain the adaptive pool, then the run-owned synchronous executor."""
         try:
             if self.run_pool_owner is not None:
-                await self.run_pool_owner.close()
+                await self.run_pool_owner.close(
+                    immediate=lease_lost,
+                    write_status=not lease_lost,
+                )
         finally:
             self.close()
 
@@ -7942,9 +7948,9 @@ def run_process_command(
         command_summary += f" --initial-concurrency {initial_concurrency}"
     acquire_lease(run_dir, owner_type="local", command_summary=command_summary, force=force)
     heartbeat = LeaseHeartbeat(run_dir)
-    heartbeat.start()
 
     try:
+        heartbeat.start()
         # Find and record a resume's changes only now that this orchestrator holds the lease:
         # a launch refused above left the run as it found it, and the config compared here is
         # the one no other resume can rewrite until this run ends. A resume refused here has
@@ -8048,10 +8054,13 @@ def run_process_command(
                         )
                     )
 
-                    def _on_lease_lost(_reason: str) -> None:
+                    def _cancel_on_loop() -> None:
                         execution_context.cancellation_event.set()
+                        orch_task.cancel()
+
+                    def _on_lease_lost(_reason: str) -> None:
                         with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(orch_task.cancel)
+                            loop.call_soon_threadsafe(_cancel_on_loop)
 
                     heartbeat.set_on_lease_lost(_on_lease_lost)
                     primary_error: BaseException | None = None
@@ -8070,7 +8079,7 @@ def run_process_command(
                     finally:
                         heartbeat.set_on_lease_lost(None)
                         try:
-                            await execution_context.aclose()
+                            await execution_context.aclose(lease_lost=heartbeat.lost_event.is_set())
                         except BaseException as cleanup_exc:
                             if primary_error is None and not heartbeat.lost_event.is_set():
                                 raise
@@ -8101,6 +8110,10 @@ def run_process_command(
                 if not scope_selections
                 else None
             )
+            if heartbeat.lost_event.is_set():
+                raise OrchestratorLeaseLostError(
+                    f"Orchestrator lease lost during validation: {heartbeat.lost_reason}"
+                )
             if validation is not None and validation.errors:
                 error = CLIError(
                     "process output validation failed:\n  " + "\n  ".join(validation.errors),
@@ -8146,15 +8159,27 @@ def run_process_command(
                         raise
                     log.exception("resource finalization interrupted for %s", run_dir)
                 # Reads the resource summary written above and logs its own failures.
-                try:
-                    finalize_operations_summary(run_dir, outcome=finalization_state)
-                except BaseException:
-                    if terminal_error is None:
-                        raise
-                    log.exception("operations summary interrupted for %s", run_dir)
+                if heartbeat.lost_event.is_set():
+                    log.error(
+                        "Skipping operations summary for %s because the orchestrator lease was lost (%s)",
+                        run_dir,
+                        heartbeat.lost_reason,
+                    )
+                else:
+                    try:
+                        finalize_operations_summary(run_dir, outcome=finalization_state)
+                    except BaseException:
+                        if terminal_error is None:
+                            raise
+                        log.exception("operations summary interrupted for %s", run_dir)
     finally:
         heartbeat.stop()
         release_lease(run_dir)
+
+    if heartbeat.lost_event.is_set():
+        raise OrchestratorLeaseLostError(
+            f"Orchestrator lease lost during finalization: {heartbeat.lost_reason}"
+        )
 
     overall_elapsed = fmt_timedelta(time.monotonic() - overall_start)
     out.progress(f"\n=== Process '{spec.name}' completed ({overall_elapsed}) ===")

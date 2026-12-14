@@ -156,3 +156,32 @@ def test_writer_serializes_concurrent_thread_writes(tmp_path: Path) -> None:
     assert not errors
     parsed = read_events(target)
     assert len(parsed) == 100
+
+
+def test_jsonl_loggers_idempotent_open_and_close_clears_handle_on_error(tmp_path: Path) -> None:
+    from typing import Any, cast  # noqa: PLC0415 -- test handle injection
+
+    from metaproc.runpool.events import EventLogger  # noqa: PLC0415 -- shared logger contract test
+    from metaproc.runpool.process_events import (  # noqa: PLC0415 -- shared logger contract test
+        ProcessEventLogger,
+    )
+
+    for idx, cls in enumerate((ResourceEventLogger, EventLogger, ProcessEventLogger)):
+        logger = cls(tmp_path / f"log-{idx}.jsonl")
+        logger.open()
+        first_handle = logger._file
+        assert first_handle is not None
+        # Repeated open() must keep the existing handle instead of leaking a second fd.
+        logger.open()
+        assert logger._file is first_handle
+
+        # Even if close() raises OSError, self._file must be cleared to None.
+        class _BrokenHandle:
+            def close(self) -> None:
+                raise OSError("simulated flush-on-close error")
+
+        first_handle.close()
+        cast("Any", logger)._file = _BrokenHandle()
+        with pytest.raises(OSError, match="simulated flush-on-close error"):
+            logger.close()
+        assert logger._file is None

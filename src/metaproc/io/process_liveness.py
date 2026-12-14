@@ -20,6 +20,8 @@ from pathlib import Path
 import psutil
 
 PROCESS_CREATE_TIME_TOLERANCE_S = 1.0
+BOOT_TIME_FALLBACK_TOLERANCE_S = 5
+_BOOT_FALLBACK_PREFIX = "boot:"
 _LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _LINUX_PIDNS_PATH = "/proc/self/ns/pid"
 
@@ -83,7 +85,7 @@ def _detect_boot_id() -> str | None:
             return macos_boot_id
 
     try:
-        return f"boot:{int(psutil.boot_time())}"
+        return f"{_BOOT_FALLBACK_PREFIX}{int(psutil.boot_time())}"
     except Exception:  # noqa: BLE001 -- defensive fallback when boot_time is unavailable
         return None
 
@@ -96,6 +98,29 @@ def _cached_boot_id() -> str | None:
 def local_boot_id() -> str | None:
     """Return this host's boot-session identifier (cached once per process)."""
     return _cached_boot_id()
+
+
+def boot_ids_match(recorded: str | None, current: str | None) -> bool:
+    """Compare boot-session identifiers, tolerating ±5s jitter on ``boot:<int>`` fallbacks.
+
+    UUID boot IDs (Linux ``/proc/sys/kernel/random/boot_id`` and macOS
+    ``kern.bootsessionuuid``) require exact string equality. Fallback tokens
+    derived from ``psutil.boot_time()`` (used on Windows) can jitter by ±1s
+    across processes or small NTP slews, so they match within
+    :data:`BOOT_TIME_FALLBACK_TOLERANCE_S`.
+    """
+    if recorded is None or current is None:
+        return False
+    if recorded == current:
+        return True
+    if recorded.startswith(_BOOT_FALLBACK_PREFIX) and current.startswith(_BOOT_FALLBACK_PREFIX):
+        try:
+            rec_ts = int(recorded[len(_BOOT_FALLBACK_PREFIX) :])
+            cur_ts = int(current[len(_BOOT_FALLBACK_PREFIX) :])
+        except ValueError:
+            return False
+        return abs(rec_ts - cur_ts) <= BOOT_TIME_FALLBACK_TOLERANCE_S
+    return False
 
 
 def local_pidns() -> str | None:
@@ -202,8 +227,16 @@ def probe_process_liveness(
     pidns: str | None = None,
     create_time: float | None = None,
     require_host: bool = True,
+    require_boot_id: bool = True,
+    require_pidns: bool = True,
 ) -> bool | None:
     """Probe whether a recorded process is alive within the local scope.
+
+    By default, strict scope checks fail closed (returning ``None``) whenever
+    *host*, *boot_id* (when :func:`local_boot_id` is available), or *pidns*
+    (when :func:`local_pidns` is available on Linux) is missing or does not
+    match the local scope. Callers reading legacy v1 records that predate
+    boot/pidns metadata may pass ``require_boot_id=False, require_pidns=False``.
 
     Returns:
         - ``True`` when the process matches local scope and is alive (or fails
@@ -211,7 +244,8 @@ def probe_process_liveness(
         - ``False`` when the process matches local scope and is proven dead (or
           has a boolean / non-positive PID).
         - ``None`` ("unknown", never "dead") when host, boot session, or PID
-          namespace does not match local scope, or when *pid* is ``None``.
+          namespace is missing (under strict scope) or mismatches local scope,
+          or when *pid* is ``None``.
     """
     if host:
         if host != local_host():
@@ -219,15 +253,19 @@ def probe_process_liveness(
     elif require_host:
         return None
 
+    current_boot = local_boot_id()
     if boot_id is not None:
-        current_boot = local_boot_id()
-        if current_boot is None or boot_id != current_boot:
+        if not boot_ids_match(boot_id, current_boot):
             return None
+    elif require_boot_id and current_boot is not None:
+        return None
 
+    current_pidns = local_pidns()
     if pidns is not None:
-        current_pidns = local_pidns()
         if current_pidns is None or pidns != current_pidns:
             return None
+    elif require_pidns and current_pidns is not None:
+        return None
 
     if isinstance(pid, bool):
         return False

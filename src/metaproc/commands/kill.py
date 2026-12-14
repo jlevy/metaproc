@@ -15,9 +15,13 @@ import typer
 
 from metaproc.cli import app, get_output
 from metaproc.io import read_yaml_file
-from metaproc.io.orchestrator_lease import clear_orchestrator_lease
+from metaproc.io.orchestrator_lease import (
+    LEASE_SCHEMA_VERSION,
+    clear_orchestrator_lease,
+)
 from metaproc.io.process_liveness import (
     PROCESS_CREATE_TIME_TOLERANCE_S,
+    boot_ids_match,
     is_local_pid_alive,
     local_boot_id,
     local_host,
@@ -81,9 +85,10 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     PID.
     """
     lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
-    if not lease_path.exists():
+    try:
+        raw = read_yaml_file(lease_path)
+    except FileNotFoundError:
         return None
-    raw = read_yaml_file(lease_path)
     if not isinstance(raw, dict):
         return None
 
@@ -95,13 +100,23 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     raw_pidns = raw.get("owner_pidns")
     owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
     owner_create_time = parse_float(raw.get("owner_create_time"))
+    raw_schema = raw.get("lease_schema")
+    is_v2 = (
+        isinstance(raw_schema, int)
+        and not isinstance(raw_schema, bool)
+        and raw_schema >= LEASE_SCHEMA_VERSION
+    )
+    current_boot = local_boot_id()
+    current_pidns = local_pidns()
+    boot_mismatch = (is_v2 and current_boot is not None and owner_boot_id is None) or (
+        owner_boot_id is not None and not boot_ids_match(owner_boot_id, current_boot)
+    )
+    pidns_mismatch = (is_v2 and current_pidns is not None and owner_pidns is None) or (
+        owner_pidns is not None and owner_pidns != current_pidns
+    )
 
     effective_sig = "SIGKILL" if force else sig
-    if (
-        owner_host != local_host()
-        or (owner_boot_id is not None and owner_boot_id != local_boot_id())
-        or (owner_pidns is not None and owner_pidns != local_pidns())
-    ):
+    if owner_host != local_host() or boot_mismatch or pidns_mismatch:
         return {
             "scope": "orchestrator",
             "status": "remote_orchestrator",

@@ -34,14 +34,17 @@ class EventLogger:
     def open(self) -> None:
         """Open the event log for appending."""
         with self._lock:
+            if self._file is not None:
+                return
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
 
     def close(self) -> None:
         with self._lock:
-            if self._file is not None:
-                self._file.close()
-                self._file = None
+            fh = self._file
+            self._file = None
+            if fh is not None:
+                fh.close()
 
     @property
     def path(self) -> Path:

@@ -62,10 +62,11 @@ renderer are local implementations.
 | `strip_template_frontmatter` | `metaproc.io.templating` | Remove the template contract from a rendered document |
 | `TemplateRenderError` | `metaproc.io.templating` | Error raised for missing or unused strict template values |
 
-Typed envelope helpers (`load_frontmatter_typed`, `load_yaml_typed`) and state-file
-helpers in `metaproc.io.state_io`, `metaproc.io.dispatch_manifest`,
-`metaproc.io.claimed_items`, `metaproc.io.orchestrator_lease`, `metaproc.io.overrides`
-stay on their submodules.
+Typed envelope helpers (`load_frontmatter_typed`, `load_yaml_typed`), scoped process
+liveness (`metaproc.io.process_liveness`), directory-backed locking
+(`metaproc.io.mkdir_lock`), and state-file helpers in `metaproc.io.state_io`,
+`metaproc.io.dispatch_manifest`, `metaproc.io.claimed_items`,
+`metaproc.io.orchestrator_lease`, `metaproc.io.overrides` stay on their submodules.
 Callers that need those specialized contracts import them directly from their owning
 module.
 
@@ -88,6 +89,7 @@ module.
 | Copy a file or tree into a published location | `metaproc.io.copyfile_atomic` / `copytree_atomic` |
 | Private scratch file with no published destination | `metaproc.io.temp_output_file()` |
 | Create-only claim (lock, lease, slot) | `metaproc.io.mkdir_lock.acquire_mkdir_lock` |
+| Scoped cross-host process liveness probe | `metaproc.io.process_liveness.probe_process_liveness` |
 | Iterate JSONL records as dicts (plain or compressed) | `metaproc.io.iter_jsonl_objects(path)` |
 | Iterate JSONL with line numbers (plain or compressed) | `metaproc.io.iter_jsonl_records(path)` |
 | Render a strict document template | `metaproc.io.render_template(text, values)` |

@@ -31,7 +31,10 @@ import typer
 from metaproc import paths as paths_mod
 from metaproc.cli import app
 from metaproc.io import read_yaml_file
-from metaproc.io.orchestrator_lease import is_orchestrator_alive
+from metaproc.io.orchestrator_lease import (
+    is_orchestrator_lease_alive,
+    read_orchestrator_lease,
+)
 from metaproc.io.process_liveness import parse_pid
 
 # Pool-event names that signal a halt/failure worth surfacing in recent_halts.
@@ -122,17 +125,12 @@ def gather_pulse(run_dir: Path) -> PulseMetrics:
     orch_pid: int | None = None
     hb_age_s: int | None = None
     orch_state = "dead"
-    lease = state / paths_mod.ORCHESTRATOR_LEASE_FILE
-    if lease.exists():
-        try:
-            data = read_yaml_file(lease) or {}
-        except FileNotFoundError:
-            data = {}
-        if isinstance(data, dict):
-            orch_pid = parse_pid(data.get("owner_pid"))
-            hb_age_s = _iso_age_s(data.get("last_heartbeat_at"))
-            if is_orchestrator_alive(run_dir):
-                orch_state = "alive"
+    lease_data = read_orchestrator_lease(run_dir)
+    if lease_data is not None:
+        orch_pid = parse_pid(lease_data.get("owner_pid"))
+        hb_age_s = _iso_age_s(lease_data.get("last_heartbeat_at"))
+        if is_orchestrator_lease_alive(lease_data):
+            orch_state = "alive"
 
     done: int | None = None
     total: int | None = None

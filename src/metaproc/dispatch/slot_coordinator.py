@@ -245,8 +245,7 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLockLease:
         )
     except MkdirLockTimeoutError as exc:
         msg = (
-            f"V-B safe-mode: could not acquire per-label lock {lock_path} "
-            f"within {timeout_s:g}s (held by another dispatch). The "
+            f"V-B safe-mode: {exc}. The "
             f"adapter and label combination is fan-out-saturated; either "
             f"wait, dispatch with a different label, or inspect and remove "
             f"the lock directory if you confirm no live process holds it."
@@ -412,6 +411,7 @@ class SlotCoordinator:
             if selection.vehicle is _Vehicle.LOGIN_CREDENTIALS:
                 label_lock_path = vehicle_b_label_lock_path(selection.adapter, selection.label)
                 label_lock_lease = _acquire_vehicle_b_label_lock(label_lock_path)
+            counter_acquired = False
             try:
                 # Vehicle-aware materialization: pass the selection's
                 # vehicle and blob through to the adapter so Vehicle A
@@ -421,39 +421,41 @@ class SlotCoordinator:
                 adapter_impl.materialize_credential(
                     slot_dir, selection.blob, vehicle=selection.vehicle
                 )
-            except Exception:
-                # If materialize raises, release the V-B lock on the way
-                # out so the label isn't stuck blocked on a crashed
-                # bootstrap.
+
+                # Acquisition-time counter +1. Pair with -1 in
+                # :meth:`teardown` so success and failure release
+                # symmetrically. ROUND_ROBIN doesn't read this counter, but
+                # we increment unconditionally so the snapshot embedded in
+                # ``auth_lease_acquired`` events accurately reflects all
+                # in-flight leases regardless of policy.
+                self._active_counter.acquire(selection.adapter, selection.label)
+                counter_acquired = True
+                return SlotLease(
+                    adapter=selection.adapter,
+                    label=selection.label,
+                    slot_dir=slot_dir,
+                    holder=holder,
+                    scope_env=adapter_impl.credential_scope_env(
+                        slot_dir, vehicle=selection.vehicle, blob=selection.blob
+                    ),
+                    scrub_env=adapter_impl.credential_scrub_env(vehicle=selection.vehicle),
+                    bootstrap_fp=selection.fingerprint,
+                    label_lock_path=label_lock_path,
+                    label_lock_lease=label_lock_lease,
+                    run_id=run_id,
+                    step_id=step,
+                    item=item,
+                    attempt=attempt,
+                    session_log_path=session_log_path,
+                )
+            except BaseException:
+                # If bootstrap raises or is interrupted, unwind the counter and
+                # release the V-B lock so the label isn't stuck blocked.
+                if counter_acquired:
+                    self._active_counter.release(selection.adapter, selection.label)
                 if label_lock_lease is not None or label_lock_path is not None:
                     _release_vehicle_b_label_lock(label_lock_lease, label_lock_path)
                 raise
-
-            # Acquisition-time counter +1. Pair with -1 in
-            # :meth:`teardown` so success and failure release
-            # symmetrically. ROUND_ROBIN doesn't read this counter, but
-            # we increment unconditionally so the snapshot embedded in
-            # ``auth_lease_acquired`` events accurately reflects all
-            # in-flight leases regardless of policy.
-            self._active_counter.acquire(selection.adapter, selection.label)
-            return SlotLease(
-                adapter=selection.adapter,
-                label=selection.label,
-                slot_dir=slot_dir,
-                holder=holder,
-                scope_env=adapter_impl.credential_scope_env(
-                    slot_dir, vehicle=selection.vehicle, blob=selection.blob
-                ),
-                scrub_env=adapter_impl.credential_scrub_env(vehicle=selection.vehicle),
-                bootstrap_fp=selection.fingerprint,
-                label_lock_path=label_lock_path,
-                label_lock_lease=label_lock_lease,
-                run_id=run_id,
-                step_id=step,
-                item=item,
-                attempt=attempt,
-                session_log_path=session_log_path,
-            )
 
     # ── Slot teardown ───────────────────────────────────────────
 

@@ -762,18 +762,24 @@ class LocalFilesystemBackend:
             return ""
         return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{digest}"
 
-    def _load_document(self) -> dict[str, Any]:
-        """Read + validate the JSON document, returning a defaulted shape on miss."""
-
-        if not self._path.exists():
-            return {"schema_version": self.SCHEMA_VERSION, "adapters": {}}
+    def _load_document_with_etag(self) -> tuple[dict[str, Any], str]:
+        """Read + validate the JSON document and compute its etag from one file open."""
+        default_doc: dict[str, Any] = {"schema_version": self.SCHEMA_VERSION, "adapters": {}}
         try:
-            raw = self._path.read_text()
+            with self._path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                raw_bytes = fh.read()
+        except FileNotFoundError:
+            return default_doc, ""
         except OSError as exc:
             msg = f"failed to read {self._path}: {exc}"
             raise RuntimeError(msg) from exc
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        etag = f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{digest}"
+        raw = raw_bytes.decode("utf-8")
         if not raw.strip():
-            return {"schema_version": self.SCHEMA_VERSION, "adapters": {}}
+            return default_doc, etag
         doc = json.loads(raw)
         if not isinstance(doc, dict):
             msg = f"{self._path}: expected JSON object at top level"
@@ -786,7 +792,7 @@ class LocalFilesystemBackend:
             # / quota_group fields; ``_entry_from_record`` applies safe
             # defaults at read time. The next write rewrites the doc with
             # schema_version 2 in place — migration is transparent.
-            return doc_dict
+            return doc_dict, etag
         if sv != self.SCHEMA_VERSION:
             msg = (
                 f"{self._path}: unsupported schema_version {sv!r}; "
@@ -794,9 +800,21 @@ class LocalFilesystemBackend:
                 "file up and re-create with `metaproc auth push`."
             )
             raise RuntimeError(msg)
-        return doc_dict
+        return doc_dict, etag
 
-    def _entry_from_record(self, adapter: str, label: str, record: dict[str, Any]) -> PoolEntry:
+    def _load_document(self) -> dict[str, Any]:
+        """Read + validate the JSON document, returning a defaulted shape on miss."""
+        doc, _etag = self._load_document_with_etag()
+        return doc
+
+    def _entry_from_record(
+        self,
+        adapter: str,
+        label: str,
+        record: dict[str, Any],
+        *,
+        etag: str | None = None,
+    ) -> PoolEntry:
         state_dict: Any = record.get("state") or {}
         if not isinstance(state_dict, dict):
             state_dict = {}
@@ -857,11 +875,11 @@ class LocalFilesystemBackend:
             label=label,
             blob=record.get("blob", ""),
             state=state,
-            etag=self._compute_etag(),
+            etag=etag if etag is not None else self._compute_etag(),
         )
 
     def get_entry(self, adapter: str, label: str) -> PoolEntry:
-        doc = self._load_document()
+        doc, etag = self._load_document_with_etag()
         adapters_raw = doc.get("adapters")
         if not isinstance(adapters_raw, dict):
             msg = f"no pool entry for {adapter}/{label}"
@@ -872,10 +890,12 @@ class LocalFilesystemBackend:
         if not isinstance(entries, dict) or label not in cast("dict[str, Any]", entries):
             msg = f"no pool entry for {adapter}/{label}"
             raise KeyError(msg)
-        return self._entry_from_record(adapter, label, cast("dict[str, Any]", entries)[label])
+        return self._entry_from_record(
+            adapter, label, cast("dict[str, Any]", entries)[label], etag=etag
+        )
 
     def list_entries(self, adapter: str | None = None) -> list[PoolEntry]:
-        doc = self._load_document()
+        doc, etag = self._load_document_with_etag()
         entries: list[PoolEntry] = []
         adapters_raw = doc.get("adapters", {})
         adapters = cast("dict[str, Any]", adapters_raw) if isinstance(adapters_raw, dict) else {}
@@ -891,7 +911,9 @@ class LocalFilesystemBackend:
                 if not isinstance(record, dict):
                     continue
                 entries.append(
-                    self._entry_from_record(a_name, label, cast("dict[str, Any]", record))
+                    self._entry_from_record(
+                        a_name, label, cast("dict[str, Any]", record), etag=etag
+                    )
                 )
         return entries
 

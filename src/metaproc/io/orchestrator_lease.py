@@ -21,7 +21,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Self
@@ -51,7 +51,7 @@ HEARTBEAT_INTERVAL_S = 30
 STALE_THRESHOLD_S = 120  # 4x heartbeat — generous for NFS latency
 LEASE_LOCK_TIMEOUT_S = 5.0
 LEASE_LOCK_RETRY_S = 0.05
-LEASE_LOCK_STALE_S = 30.0
+LEASE_LOCK_STALE_S: float | None = None
 
 _owned_lease_tokens: dict[Path, str] = {}
 _owned_lease_tokens_lock = threading.Lock()
@@ -117,8 +117,23 @@ def _forget_owned_lease(path: Path) -> None:
         _owned_lease_tokens.pop(key, None)
 
 
-def _probe_lease_owner(lease: dict[str, object]) -> bool | None:
-    """Probe scoped owner liveness; returns True (alive), False (dead), or None (unknown)."""
+def _is_v2_lease(lease: Mapping[str, object]) -> bool:
+    raw_schema = lease.get("lease_schema")
+    return (
+        isinstance(raw_schema, int)
+        and not isinstance(raw_schema, bool)
+        and raw_schema >= LEASE_SCHEMA_VERSION
+    )
+
+
+def _probe_lease_owner(lease: Mapping[str, object]) -> bool | None:
+    """Probe scoped owner liveness; returns True (alive), False (dead), or None (unknown).
+
+    Schema v2 leases require strict host, ``boot_id``, and Linux ``pidns``
+    scope matching so missing or mismatched scope metadata fails closed. Legacy
+    v1 leases without ``lease_schema`` retain lenient single-host PID probing
+    for backward compatibility.
+    """
     raw_host = lease.get("owner_host")
     owner_host = raw_host if isinstance(raw_host, str) and raw_host else None
     raw_pid = lease.get("owner_pid")
@@ -128,6 +143,7 @@ def _probe_lease_owner(lease: dict[str, object]) -> bool | None:
     raw_pidns = lease.get("owner_pidns")
     owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
     owner_create_time = parse_float(lease.get("owner_create_time"))
+    strict_scope = _is_v2_lease(lease)
 
     return probe_process_liveness(
         pid=owner_pid,
@@ -136,21 +152,19 @@ def _probe_lease_owner(lease: dict[str, object]) -> bool | None:
         pidns=owner_pidns,
         create_time=owner_create_time,
         require_host=True,
+        require_boot_id=strict_scope,
+        require_pidns=strict_scope,
     )
 
 
 def _is_lease_stale(
-    lease: dict[str, object],
+    lease: Mapping[str, object],
     *,
     lease_path: Path | None = None,
     fs_now: float | None = None,
 ) -> bool:
     """Check if a lease has expired based on server mtime (v2) or heartbeat timestamp (v1)."""
-    if (
-        lease.get("lease_schema") == LEASE_SCHEMA_VERSION
-        and lease_path is not None
-        and fs_now is not None
-    ):
+    if _is_v2_lease(lease) and lease_path is not None and fs_now is not None:
         try:
             lease_mtime = lease_path.stat().st_mtime
         except FileNotFoundError:
@@ -171,6 +185,19 @@ def _is_lease_stale(
     return age > STALE_THRESHOLD_S
 
 
+def read_orchestrator_lease(run_dir: Path) -> dict[str, object] | None:
+    """Best-effort read of ``run_dir/.state/orchestrator-lease.yaml`` for status callers."""
+    return _read_yaml_mapping(_lease_path(run_dir))
+
+
+def is_orchestrator_lease_alive(data: Mapping[str, object]) -> bool:
+    """Return True if an already-loaded orchestrator lease mapping is live."""
+    owner_alive = _probe_lease_owner(data)
+    if owner_alive is not None:
+        return owner_alive
+    return not _is_lease_stale(data)
+
+
 def is_orchestrator_alive(run_dir: Path) -> bool:
     """Return True if ``run_dir`` has a live orchestrator lease.
 
@@ -183,15 +210,10 @@ def is_orchestrator_alive(run_dir: Path) -> bool:
     Intended as a lightweight liveness probe for consumers outside the
     lease-acquire path (e.g. ``metaproc status``, ``metaproc pulse``).
     """
-    path = _lease_path(run_dir)
-    data = _read_yaml_mapping(path)
+    data = read_orchestrator_lease(run_dir)
     if data is None:
         return False
-
-    owner_alive = _probe_lease_owner(data)
-    if owner_alive is not None:
-        return owner_alive
-    return not _is_lease_stale(data)
+    return is_orchestrator_lease_alive(data)
 
 
 def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -> bool:
@@ -204,10 +226,16 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
     """
     path = _lease_path(run_dir)
     with _LeaseWriteLock(run_dir):
-        raw = _read_yaml_mapping(path)
+        if owner_token is None:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return False
+            return True
+        raw = _read_lease_mapping_strict(path, allow_corrupt=False)
         if raw is None:
             return False
-        if owner_token is not None and raw.get("owner_token") != owner_token:
+        if raw.get("owner_token") != owner_token:
             return False
         path.unlink(missing_ok=True)
     return True
@@ -252,6 +280,45 @@ def _read_yaml_mapping(path: Path) -> dict[str, object] | None:
     return raw if isinstance(raw, dict) else None
 
 
+def _read_lease_mapping_strict(
+    path: Path,
+    *,
+    allow_corrupt: bool = False,
+) -> dict[str, object] | None:
+    """Read an orchestrator lease mapping, treating ONLY ``FileNotFoundError`` as absent.
+
+    Propagates ``OSError`` (e.g., NFS ``ESTALE``, ``EIO``, ``EACCES``) so
+    read-modify-write paths never mistake transient I/O errors for an absent
+    lease, and raises :class:`CLIError` on malformed/non-mapping YAML unless
+    *allow_corrupt* is ``True``.
+    """
+    try:
+        raw = read_yaml_file(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise
+    except Exception as exc:
+        if allow_corrupt:
+            log.warning("Ignoring malformed orchestrator lease at %s: %s", path, exc)
+            return None
+        msg = (
+            f"Malformed orchestrator lease at {path}: {exc}. "
+            "Inspect the lease file or use --force to take over."
+        )
+        raise CLIError(msg) from exc
+    if not isinstance(raw, dict):
+        if allow_corrupt:
+            log.warning("Ignoring non-mapping orchestrator lease at %s", path)
+            return None
+        msg = (
+            f"Malformed orchestrator lease at {path}: expected a YAML mapping. "
+            "Inspect the lease file or use --force to take over."
+        )
+        raise CLIError(msg)
+    return raw
+
+
 class _LeaseWriteLock:
     """Serialize lease mutations across hosts using the shared hardened mkdir lock."""
 
@@ -272,7 +339,7 @@ class _LeaseWriteLock:
                 stale_after=LEASE_LOCK_STALE_S,
             )
         except MkdirLockTimeoutError as exc:
-            msg = f"Timed out waiting for lease lock: {self._path}"
+            msg = f"Timed out waiting for lease lock {self._path}: {exc}"
             raise CLIError(msg) from exc
         return self
 
@@ -313,24 +380,25 @@ def acquire_lease(
     owner_token = secrets.token_hex(16)
     ident = current_process_identity()
     with _LeaseWriteLock(run_dir) as lock:
-        raw = _read_yaml_mapping(path)
-        if raw is not None and not force:
-            can_take, reason = _can_take_over(
-                raw,
-                lease_path=path,
-                lock_path=lock.lock_path,
-            )
-            if not can_take:
-                owner_desc = (
-                    f"{raw.get('owner_type', '?')} on {raw.get('owner_host', '?')} "
-                    f"(PID {raw.get('owner_pid', '?')})"
+        if not force:
+            raw = _read_lease_mapping_strict(path, allow_corrupt=False)
+            if raw is not None:
+                can_take, reason = _can_take_over(
+                    raw,
+                    lease_path=path,
+                    lock_path=lock.lock_path,
                 )
-                raise CLIError(
-                    f"Another orchestrator holds the lease: {owner_desc}. "
-                    f"Last heartbeat: {raw.get('last_heartbeat_at', 'unknown')}. "
-                    f"Use --force to take over."
-                )
-            log.info("Taking over stale lease (%s)", reason)
+                if not can_take:
+                    owner_desc = (
+                        f"{raw.get('owner_type', '?')} on {raw.get('owner_host', '?')} "
+                        f"(PID {raw.get('owner_pid', '?')})"
+                    )
+                    raise CLIError(
+                        f"Another orchestrator holds the lease: {owner_desc}. "
+                        f"Last heartbeat: {raw.get('last_heartbeat_at', 'unknown')}. "
+                        f"Use --force to take over."
+                    )
+                log.info("Taking over stale lease (%s)", reason)
 
         now = _now_iso()
         data: dict[str, object] = {
@@ -363,7 +431,7 @@ def update_heartbeat(run_dir: Path) -> bool:
     """
     path = _lease_path(run_dir)
     with _LeaseWriteLock(run_dir):
-        raw = _read_yaml_mapping(path)
+        raw = _read_lease_mapping_strict(path, allow_corrupt=False)
         if raw is None or not _owns_current_lease(path, raw):
             return False
 
@@ -382,7 +450,7 @@ def release_lease(run_dir: Path) -> None:
     path = _lease_path(run_dir)
     try:
         with _LeaseWriteLock(run_dir):
-            raw = _read_yaml_mapping(path)
+            raw = _read_lease_mapping_strict(path, allow_corrupt=False)
             if raw is None or not _owns_current_lease(path, raw):
                 return
             path.unlink(missing_ok=True)

@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import platform
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -14,6 +16,8 @@ import pytest
 
 from metaproc.runpool import host_admission as ha
 from metaproc.runpool.host_admission import (
+    DEFAULT_HOST_ADMISSION_TIMEOUT_S,
+    EMPTY_SLOT_GRACE_S,
     SLOT_QUARANTINE_RETENTION_S,
     UNRECORDED_LEASE_GRACE_S,
     HostAdmissionGate,
@@ -352,15 +356,251 @@ def test_host_admission_refuses_symlinks_and_fails_closed_on_remote_scope(tmp_pa
 def test_host_admission_prunes_expired_quarantines(tmp_path: Path) -> None:
     slots_root = tmp_path / "slots"
     namespace_dir = slots_root / "local-agents"
-    expired = namespace_dir / ".slot-0.stale-oldtok"
-    expired.mkdir(parents=True)
-    (expired / ".quarantined").write_text("old\n", encoding="utf-8")
-    old_mtime = time.time() - (SLOT_QUARANTINE_RETENTION_S + 30)
-    os.utime(expired, (old_mtime, old_mtime))
+    # Retention must exceed acquire_timeout_s + SLOT_QUARANTINE_RETENTION_S.
+    still_retained = namespace_dir / ".slot-0.stale-midtok"
+    still_retained.mkdir(parents=True)
+    (still_retained / ".quarantined").write_text("mid\n", encoding="utf-8")
+    mid_mtime = time.time() - (SLOT_QUARANTINE_RETENTION_S + 30)
+    os.utime(still_retained, (mid_mtime, mid_mtime))
+
+    expired_stale = namespace_dir / ".slot-0.stale-oldtok"
+    expired_stale.mkdir(parents=True)
+    (expired_stale / ".quarantined").write_text("old\n", encoding="utf-8")
+    expired_released = namespace_dir / ".slot-0.released-crashed"
+    expired_released.mkdir(parents=True)
+    old_mtime = time.time() - (DEFAULT_HOST_ADMISSION_TIMEOUT_S + SLOT_QUARANTINE_RETENTION_S + 30)
+    os.utime(expired_stale, (old_mtime, old_mtime))
+    os.utime(expired_released, (old_mtime, old_mtime))
 
     gate = HostAdmissionGate(root_dir=slots_root, limit=1, poll_interval_s=0.01)
     lease = asyncio.run(gate.acquire(label="fresh", pool_id="p"))
     try:
-        assert not expired.exists()
+        assert still_retained.is_dir()
+        assert not expired_stale.exists()
+        assert not expired_released.exists()
     finally:
         gate.release(lease)
+
+
+def test_posix_pinned_dir_handles_enabled_and_record_child_race_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX dir_fd test")
+    assert ha._PINNED_DIR_HANDLES is True
+
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+
+    # 1. Concurrent replacement during record_child cannot clobber successor's lease.json.
+    lease1 = asyncio.run(gate.acquire(label="first", pool_id="p1"))
+    real_write = ha._write_lease_in_dir_fd
+    lease2_holder: list[ha.HostAdmissionLease] = []
+    swapped = False
+
+    def swap_before_write(
+        dir_fd: int,
+        slot_dir: Path,
+        expected_dev: int,
+        expected_ino: int,
+        payload: dict[str, object],
+    ) -> bool:
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            gate.release(lease1)
+            lease2_holder.append(asyncio.run(gate.acquire(label="second", pool_id="p2")))
+        return real_write(dir_fd, slot_dir, expected_dev, expected_ino, payload)
+
+    monkeypatch.setattr(ha, "_write_lease_in_dir_fd", swap_before_write)
+    gate.record_child(lease1, child_pid=os.getpid(), external_id="stale", backend="local")
+    monkeypatch.setattr(ha, "_write_lease_in_dir_fd", real_write)
+
+    assert len(lease2_holder) == 1
+    lease2 = lease2_holder[0]
+    try:
+        payload = json.loads(lease2.lease_file.read_text(encoding="utf-8"))
+        assert payload["token"] == lease2.token
+        assert payload["child_pid"] is None
+    finally:
+        gate.release(lease2)
+
+    # 2. Concurrent removal during record_child does not raise FileNotFoundError.
+    lease3 = asyncio.run(gate.acquire(label="third", pool_id="p3"))
+
+    def unlink_before_write(
+        dir_fd: int,
+        slot_dir: Path,
+        expected_dev: int,
+        expected_ino: int,
+        payload: dict[str, object],
+    ) -> bool:
+        gate.release(lease3)
+        return real_write(dir_fd, slot_dir, expected_dev, expected_ino, payload)
+
+    monkeypatch.setattr(ha, "_write_lease_in_dir_fd", unlink_before_write)
+    gate.record_child(lease3, child_pid=os.getpid(), external_id="gone", backend="local")
+    monkeypatch.setattr(ha, "_write_lease_in_dir_fd", real_write)
+    assert not lease3.slot_dir.exists()
+
+
+def test_stale_fd_slot_inspection_race_never_evicts_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    l1 = asyncio.run(gate.acquire(label="l1", pool_id="p1"))
+    old = time.time() - (EMPTY_SLOT_GRACE_S + 60)
+    os.utime(l1.slot_dir, (old, old))
+
+    real_read_fd = ha._read_lease_from_fd
+    l2_in_scan = threading.Event()
+    l3_active = threading.Event()
+    paused = False
+
+    def hooked_read_fd(dir_fd: int) -> tuple[dict[str, object] | None, bool]:
+        nonlocal paused
+        if not paused:
+            paused = True
+            l2_in_scan.set()
+            assert l3_active.wait(timeout=5.0)
+        return real_read_fd(dir_fd)
+
+    monkeypatch.setattr(ha, "_read_lease_from_fd", hooked_read_fd)
+    inspections: list[ha._SlotInspection] = []
+    t = threading.Thread(target=lambda: inspections.append(ha._inspect_slot_dir(l1.slot_dir)))
+    t.start()
+    assert l2_in_scan.wait(timeout=5.0)
+
+    gate.release(l1)
+    l3 = asyncio.run(gate.acquire(label="l3", pool_id="p3"))
+    l3_active.set()
+    t.join(timeout=5.0)
+
+    try:
+        assert len(inspections) == 1
+        assert inspections[0].kind == "absent"
+        assert l3.slot_dir.is_dir()
+        payload = json.loads(l3.lease_file.read_text(encoding="utf-8"))
+        assert payload["token"] == l3.token
+    finally:
+        gate.release(l3)
+
+
+def test_empty_slot_quarantine_single_reclaimer_protects_successor(tmp_path: Path) -> None:
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    slot_dir = gate.namespace_dir / "slot-0"
+    slot_dir.mkdir(parents=True)
+    old = time.time() - (EMPTY_SLOT_GRACE_S + 60)
+    os.utime(slot_dir, (old, old))
+
+    snap1 = ha._inspect_slot_dir(slot_dir)
+    snap2 = ha._inspect_slot_dir(slot_dir)
+    assert snap1.kind == "valid" and snap1.payload is None
+
+    assert ha._quarantine_slot_dir(slot_dir, snap1) is True
+    l2 = asyncio.run(gate.acquire(label="l2", pool_id="p2"))
+    try:
+        assert ha._quarantine_slot_dir(slot_dir, snap2) is False
+        assert l2.slot_dir.is_dir()
+        payload = json.loads(l2.lease_file.read_text(encoding="utf-8"))
+        assert payload["token"] == l2.token
+    finally:
+        gate.release(l2)
+
+
+def test_windows_transient_permission_error_retries_on_slot_mkdir_and_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    slot_dir = gate.namespace_dir / "slot-0"
+    real_mkdir = os.mkdir
+    real_rename = os.rename
+    mkdir_flaky = 0
+    release_flaky = 0
+
+    def flaky_mkdir(
+        path: os.PathLike[str] | str, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        nonlocal mkdir_flaky
+        if Path(path) == slot_dir and mkdir_flaky < 2:
+            mkdir_flaky += 1
+            raise PermissionError("simulated WinError 5")
+        real_mkdir(path, mode, dir_fd=dir_fd)
+
+    def flaky_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal release_flaky
+        if Path(src) == slot_dir and release_flaky < 2:
+            release_flaky += 1
+            raise PermissionError("simulated WinError 32")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("os.mkdir", flaky_mkdir)
+    lease = asyncio.run(gate.acquire(label="win", pool_id="pwin"))
+    assert mkdir_flaky == 2
+
+    monkeypatch.setattr("os.rename", flaky_rename)
+    gate.release(lease)
+    assert release_flaky == 2
+    assert not slot_dir.exists()
+
+
+def test_host_admission_uses_fs_server_clock_not_skewed_wall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.04
+    )
+    slot_dir = gate.namespace_dir / "slot-0"
+    slot_dir.mkdir(parents=True)
+
+    # Skew local wall clock +3600s ahead; fresh empty slot must still be protected by server clock.
+    real_time = time.time
+    monkeypatch.setattr("time.time", lambda: real_time() + 3600.0)
+    with pytest.raises(TimeoutError):
+        asyncio.run(gate.acquire(label="skew", pool_id="pskew"))
+    assert slot_dir.is_dir()
+
+
+def test_base_exception_during_slot_init_cleans_up_empty_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    slot_dir = gate.namespace_dir / "slot-0"
+
+    def interrupt_init() -> object:
+        raise KeyboardInterrupt("simulated interrupt during slot init")
+
+    monkeypatch.setattr(ha, "current_process_identity", interrupt_init)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(gate.acquire(label="boom", pool_id="pboom"))
+    assert not slot_dir.exists()
+
+
+def test_int_or_none_non_finite_and_strict_scope_slot_liveness() -> None:
+    assert ha._int_or_none(float("nan")) is None
+    assert ha._int_or_none(float("inf")) is None
+    assert ha._int_or_none(float("-inf")) is None
+    assert ha._int_or_none(42.0) == 42
+
+    # Scoped slot record missing owner_boot_id must fail closed (None), not return dead (False).
+    scoped_missing_boot: dict[str, object] = {
+        "owner_host": platform.node(),
+        "owner_boot_id": None,
+        "owner_pidns": None,
+        "owner_pid": 2147483647,
+        "owner_create_time": 1.0,
+    }
+    assert (
+        ha._slot_process_liveness(
+            scoped_missing_boot,
+            pid_key="owner_pid",
+            create_time_key="owner_create_time",
+        )
+        is None
+    )

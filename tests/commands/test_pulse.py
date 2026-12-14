@@ -260,3 +260,31 @@ def test_gather_pulse_uses_scoped_liveness_and_rejects_boolean_pid(tmp_path: Pat
         encoding="utf-8",
     )
     assert gather_pulse(run).orch_state == "alive"
+
+    # 4. Malformed lease YAML does not crash gather_pulse, and valid lease is read once.
+    (state / "orchestrator-lease.yaml").write_text("::: [malformed\n", encoding="utf-8")
+    malformed = gather_pulse(run)
+    assert malformed.orch_state == "dead"
+    assert malformed.orch_pid is None
+
+    (state / "orchestrator-lease.yaml").write_text(
+        f"owner_host: remote-worker.example\nowner_pid: 2147483647\nlast_heartbeat_at: '{fresh}'\n",
+        encoding="utf-8",
+    )
+    from unittest.mock import patch  # noqa: PLC0415 -- read-count assertion
+
+    from metaproc.io import read_yaml_file as real_read  # noqa: PLC0415 -- read-count assertion
+
+    read_calls = 0
+
+    def counting_read(path: Path) -> object:
+        nonlocal read_calls
+        if path.name == "orchestrator-lease.yaml":
+            read_calls += 1
+        return real_read(path)
+
+    with patch("metaproc.io.orchestrator_lease.read_yaml_file", side_effect=counting_read):
+        m_once = gather_pulse(run)
+    assert m_once.orch_state == "alive"
+    assert m_once.orch_pid == 2147483647
+    assert read_calls == 1

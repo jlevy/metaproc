@@ -15,7 +15,7 @@ from metaproc.io.mkdir_lock import MkdirLockTimeoutError, mkdir_lock
 from metaproc.paths import CLAIMED_ITEMS_FILE, step_state_dir
 
 CLAIM_LOCK_DIR = ".claim.lock"
-CLAIM_LOCK_TIMEOUT_S = 30.0
+CLAIM_LOCK_TIMEOUT_S = 90.0
 CLAIM_LOCK_POLL_S = 0.05
 CLAIM_LOCK_STALE_S = 60.0
 

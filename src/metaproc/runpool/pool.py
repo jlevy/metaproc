@@ -1355,8 +1355,20 @@ class RunPool:
             exc.add_note(f"RunPool shutdown also failed: {cleanup_exc!r}")
             log.exception("RunPool shutdown failed while handling the caller's exception")
 
-    async def shutdown(self, timeout_s: float | None = None) -> None:
-        """Graceful shutdown, or immediate shutdown during task cancellation."""
+    async def shutdown(
+        self,
+        timeout_s: float | None = None,
+        *,
+        write_status: bool = True,
+    ) -> None:
+        """Graceful shutdown, or immediate shutdown during task cancellation.
+
+        When *write_status* is ``False`` (for example after losing the
+        orchestrator lease), remaining tasks are torn down and log handles are
+        closed without overwriting ``runpool-status.yaml`` or emitting a
+        terminal ``pool_shutdown`` event into a run directory owned by another
+        orchestrator.
+        """
         if timeout_s is None:
             current_task = asyncio.current_task()
             timeout_s = 0.0 if current_task is not None and current_task.cancelling() else 30.0
@@ -1417,16 +1429,18 @@ class RunPool:
 
             if not self._code_tasks and not self._submission_tasks:
                 self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
-            self._write_status()
+            if write_status:
+                self._write_status()
             try:
                 if self._event_logger is not None:
                     try:
-                        self._event_logger.pool_shutdown(
-                            self._pool_id,
-                            self._completed_count,
-                            self._failed_count,
-                            self._killed_count,
-                        )
+                        if write_status:
+                            self._event_logger.pool_shutdown(
+                                self._pool_id,
+                                self._completed_count,
+                                self._failed_count,
+                                self._killed_count,
+                            )
                     finally:
                         self._event_logger.close()
             finally:

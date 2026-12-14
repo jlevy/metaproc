@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import platform
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,7 +15,10 @@ from unittest.mock import MagicMock, patch
 import psutil
 import pytest
 
+from metaproc.io import _lock_fs
+from metaproc.io import mkdir_lock as ml
 from metaproc.io.mkdir_lock import (
+    DEFAULT_STALE_AFTER_S,
     EMPTY_LOCK_GRACE_S,
     OWNER_DIR_NAME,
     OWNER_RECORD_NAME,
@@ -25,6 +30,7 @@ from metaproc.io.mkdir_lock import (
     release_mkdir_lock,
 )
 from metaproc.io.process_liveness import (
+    boot_ids_match,
     is_local_pid_alive,
     local_boot_id,
     local_pidns,
@@ -401,12 +407,25 @@ def test_quarantine_retention_and_age_bounded_pruning(tmp_path: Path) -> None:
     old = time.time() - 3600
     os.utime(lock_path, (old, old))
 
-    # Also plant an expired tombstone and a symlink disguised as a tombstone.
+    # Also plant expired tombstones (.stale-*, .released-*, .owner-*) and a symlink decoy.
     expired_tombstone = tmp_path / ".resource.lock.stale-expiredtok"
     expired_tombstone.mkdir()
     (expired_tombstone / ".quarantined").write_text("old\n", encoding="utf-8")
+    expired_released = tmp_path / ".resource.lock.released-oldrel"
+    expired_released.mkdir()
+    expired_owner = tmp_path / ".resource.lock.owner-crashed"
+    expired_owner.mkdir()
+    (expired_owner / OWNER_RECORD_NAME).write_text("{}", encoding="utf-8")
     expired_mtime = time.time() - (QUARANTINE_RETENTION_S + 60)
-    os.utime(expired_tombstone, (expired_mtime, expired_mtime))
+    for sidecar in (expired_tombstone, expired_released, expired_owner):
+        os.utime(sidecar, (expired_mtime, expired_mtime))
+
+    # A 400s-old tombstone must survive when caller timeout=600s (retention >= timeout + 300s).
+    mid_tombstone = tmp_path / ".resource.lock.stale-midtok"
+    mid_tombstone.mkdir()
+    (mid_tombstone / ".quarantined").write_text("mid\n", encoding="utf-8")
+    mid_mtime = time.time() - (QUARANTINE_RETENTION_S + 100)
+    os.utime(mid_tombstone, (mid_mtime, mid_mtime))
 
     external_target = tmp_path / "external_target"
     external_target.mkdir()
@@ -418,12 +437,33 @@ def test_quarantine_retention_and_age_bounded_pruning(tmp_path: Path) -> None:
     try:
         fresh_tombstone = tmp_path / ".resource.lock.stale-deadtok1"
         assert fresh_tombstone.is_dir()
-        assert (fresh_tombstone / OWNER_DIR_NAME / OWNER_RECORD_NAME).is_file()
+        assert (fresh_tombstone / _lock_fs.QUARANTINED_SENTINEL).is_file()
+        assert (
+            fresh_tombstone / _lock_fs.QUARANTINE_PAYLOAD_DIR / OWNER_DIR_NAME / OWNER_RECORD_NAME
+        ).is_file()
         assert not expired_tombstone.exists()
+        assert not expired_released.exists()
+        assert not expired_owner.exists()
+        assert not mid_tombstone.exists()
         assert symlink_tombstone.is_symlink()
         assert (external_target / "keep.txt").read_text(encoding="utf-8") == "safe"
     finally:
         lease.release()
+
+    # Verify retention_s scales with timeout: 400s-old tombstone is kept when timeout=600s,
+    # and a 950s-old tombstone (> 600 + 300) is pruned.
+    long_kept = tmp_path / ".resource.lock.stale-kept-long"
+    long_kept.mkdir()
+    (long_kept / ".quarantined").write_text("kept\n", encoding="utf-8")
+    os.utime(long_kept, (time.time() - 400, time.time() - 400))
+    long_expired = tmp_path / ".resource.lock.stale-expired-long"
+    long_expired.mkdir()
+    (long_expired / ".quarantined").write_text("old\n", encoding="utf-8")
+    os.utime(long_expired, (time.time() - 950, time.time() - 950))
+
+    with mkdir_lock(lock_path, timeout=600.0, stale_after=None):
+        assert long_kept.is_dir()
+        assert not long_expired.exists()
 
 
 def test_empty_lock_grace_protects_fresh_empty_lock_dir(tmp_path: Path) -> None:
@@ -458,14 +498,32 @@ def test_remote_lock_age_uses_fs_server_clock_not_skewed_local_wall_clock(
             "create_time": 100.0,
         },
     )
+    server_now = os.lstat(lock_path).st_mtime
 
-    # Simulate local wall clock skewed +3600s ahead of the filesystem server.
+    # 1. Fresh shifted server timestamp (server_now - lock_mtime == 10s <= 60s): must NOT evict
+    #    even when local wall clock is skewed +3600s ahead.
+    real_prepare = ml._prepare_owner_dir
+
+    def prepare_shifted(path: Path, tok: str, *, offset: float) -> tuple[Path, float, float]:
+        prepared, _probe_mtime, probe_mono = real_prepare(path, tok)
+        return prepared, server_now + offset, probe_mono
+
     real_time = time.time
-    monkeypatch.setattr("metaproc.io.mkdir_lock.time.time", lambda: real_time() + 3600.0)
-
+    monkeypatch.setattr("time.time", lambda: real_time() + 3600.0)
+    monkeypatch.setattr(
+        ml, "_prepare_owner_dir", lambda path, tok: prepare_shifted(path, tok, offset=10.0)
+    )
     with pytest.raises(MkdirLockTimeoutError):
         acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=60.0)
-    assert release_mkdir_lock(lock_path) is True
+
+    # 2. Expired shifted server timestamp (server_now - lock_mtime == 120s > 60s): MUST evict
+    #    even when local wall clock is skewed -3600s behind.
+    monkeypatch.setattr("time.time", lambda: real_time() - 3600.0)
+    monkeypatch.setattr(
+        ml, "_prepare_owner_dir", lambda path, tok: prepare_shifted(path, tok, offset=120.0)
+    )
+    lease = acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=60.0)
+    assert lease.release() is True
 
 
 def test_windows_transient_permission_error_retries_bounded_by_deadline(
@@ -473,25 +531,70 @@ def test_windows_transient_permission_error_retries_bounded_by_deadline(
 ) -> None:
     lock_path = tmp_path / "resource.lock"
     real_mkdir = os.mkdir
-    attempts = 0
+    real_rename = os.rename
+    mkdir_attempts = 0
 
     def flaky_mkdir(
         path: os.PathLike[str] | str, mode: int = 0o777, *, dir_fd: int | None = None
     ) -> None:
-        nonlocal attempts
-        if Path(path) == lock_path and attempts < 2:
-            attempts += 1
+        nonlocal mkdir_attempts
+        if Path(path) == lock_path and mkdir_attempts < 2:
+            mkdir_attempts += 1
             raise PermissionError("simulated WinError 5")
         real_mkdir(path, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr("metaproc.io.mkdir_lock.sys.platform", "win32")
-    monkeypatch.setattr("metaproc.io.mkdir_lock.os.mkdir", flaky_mkdir)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("os.mkdir", flaky_mkdir)
 
     lease = acquire_mkdir_lock(lock_path, timeout=0.5, poll_interval=0.01)
-    assert attempts == 2
-    assert lease.release() is True
+    assert mkdir_attempts == 2
 
-    # Persistent PermissionError times out with MkdirLockTimeoutError.
+    # Transient PermissionError during release retries boundedly and still unlocks.
+    release_attempts = 0
+
+    def flaky_release_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal release_attempts
+        if Path(src) == lock_path and release_attempts < 2:
+            release_attempts += 1
+            raise PermissionError("simulated WinError 32 handle contention")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.rename", flaky_release_rename)
+    assert lease.release() is True
+    assert release_attempts == 2
+    assert not lock_path.exists()
+    monkeypatch.setattr("os.rename", real_rename)
+
+    # Transient PermissionError during .owner install retries boundedly and succeeds.
+    install_attempts = 0
+
+    def flaky_install_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal install_attempts
+        if str(dst).endswith(OWNER_DIR_NAME) and install_attempts < 2:
+            install_attempts += 1
+            raise PermissionError("simulated WinError 5 during owner install")
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.mkdir", real_mkdir)
+    monkeypatch.setattr("os.rename", flaky_install_rename)
+    lease2 = acquire_mkdir_lock(lock_path, timeout=0.5, poll_interval=0.01)
+    assert install_attempts == 2
+    monkeypatch.setattr("os.rename", real_rename)
+    assert lease2.release() is True
+
+    # Persistent PermissionError on mkdir times out with MkdirLockTimeoutError.
     def always_denied(
         path: os.PathLike[str] | str, mode: int = 0o777, *, dir_fd: int | None = None
     ) -> None:
@@ -499,6 +602,364 @@ def test_windows_transient_permission_error_retries_bounded_by_deadline(
             raise PermissionError("persistent WinError 5")
         real_mkdir(path, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr("metaproc.io.mkdir_lock.os.mkdir", always_denied)
+    monkeypatch.setattr("os.mkdir", always_denied)
     with pytest.raises(MkdirLockTimeoutError, match="transient permission error"):
         acquire_mkdir_lock(lock_path, timeout=0.04, poll_interval=0.01)
+
+
+def test_default_stale_after_is_fail_closed_none() -> None:
+    assert DEFAULT_STALE_AFTER_S is None
+
+
+def test_timed_release_retains_tombstone_blocking_delayed_waiter_aba(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Normal release under timed stale_after retains .stale-<token>/dir to block delayed waiters."""
+    lock_path = tmp_path / "resource.lock"
+    h1 = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=0.05)
+    assert h1.retain_release_tombstone is True
+    assert h1.token is not None
+
+    # Rewrite H1's owner record as a remote host with backdated mtime so W1 deems it stale.
+    _write_owner_record(
+        lock_path,
+        {
+            "version": 1,
+            "token": h1.token,
+            "host": "remote-worker.example",
+            "boot_id": "remote-boot",
+            "pidns": None,
+            "pid": 1234,
+            "create_time": 100.0,
+        },
+    )
+    old = time.time() - 600
+    os.utime(lock_path, (old, old))
+
+    w1_paused = threading.Event()
+    h2_active = threading.Event()
+    w1_results: list[MkdirLockLease] = []
+    real_quarantine = ml._quarantine_stale_lock
+    paused_once = False
+
+    def hooked_quarantine(path: Path, inspection: ml._LockInspection) -> bool:
+        nonlocal paused_once
+        if not paused_once and inspection.safe_owner_token == h1.token:
+            paused_once = True
+            w1_paused.set()
+            assert h2_active.wait(timeout=5.0)
+        return real_quarantine(path, inspection)
+
+    monkeypatch.setattr(ml, "_quarantine_stale_lock", hooked_quarantine)
+
+    def run_w1() -> None:
+        with pytest.raises(MkdirLockTimeoutError):
+            lease = acquire_mkdir_lock(
+                lock_path, timeout=0.15, poll_interval=0.01, stale_after=0.05
+            )
+            w1_results.append(lease)
+
+    t_w1 = threading.Thread(target=run_w1)
+    t_w1.start()
+    assert w1_paused.wait(timeout=5.0)
+
+    # H1 releases normally -> retains .resource.lock.stale-<h1.token>/dir.
+    assert h1.release() is True
+    tombstone = tmp_path / f".resource.lock.stale-{h1.token}"
+    assert tombstone.is_dir()
+    assert (
+        tombstone / _lock_fs.QUARANTINE_PAYLOAD_DIR / OWNER_DIR_NAME / OWNER_RECORD_NAME
+    ).is_file()
+
+    # H2 acquires and enters its critical section.
+    h2 = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=0.05)
+    h2_active.set()
+    t_w1.join(timeout=5.0)
+
+    try:
+        assert w1_results == []
+        assert lock_path.is_dir()
+        rec = json.loads(
+            (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).read_text(encoding="utf-8")
+        )
+        assert rec["token"] == h2.token
+        # A third contender cannot enter while H2 holds the lock.
+        with pytest.raises(MkdirLockTimeoutError):
+            acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=0.05)
+    finally:
+        assert h2.release() is True
+
+
+def test_local_stale_fd_inspection_race_never_evicts_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Waiter holding an old dir_fd across H1 release + H2 acquire never synthesizes owner=None."""
+    lock_path = tmp_path / "resource.lock"
+    h1 = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=None)
+    old = time.time() - 600
+    os.utime(lock_path, (old, old))
+
+    w1_in_scan = threading.Event()
+    h2_active = threading.Event()
+    real_read_owner = ml._read_owner_dir_fd
+    paused = False
+
+    def hooked_read_owner(parent_fd: int) -> tuple[bool, dict[str, object] | None, bool, str]:
+        nonlocal paused
+        if not paused:
+            paused = True
+            w1_in_scan.set()
+            assert h2_active.wait(timeout=5.0)
+        return real_read_owner(parent_fd)
+
+    monkeypatch.setattr(ml, "_read_owner_dir_fd", hooked_read_owner)
+
+    inspections: list[ml._LockInspection] = []
+
+    def run_inspect() -> None:
+        inspections.append(ml._inspect_lock_path(lock_path))
+
+    t = threading.Thread(target=run_inspect)
+    t.start()
+    assert w1_in_scan.wait(timeout=5.0)
+
+    assert h1.release() is True
+    h2 = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=0.05)
+    h2_active.set()
+    t.join(timeout=5.0)
+
+    try:
+        assert len(inspections) == 1
+        assert inspections[0].kind == "absent"
+        assert lock_path.is_dir()
+        rec = json.loads(
+            (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).read_text(encoding="utf-8")
+        )
+        assert rec["token"] == h2.token
+    finally:
+        assert h2.release() is True
+
+
+def test_two_waiters_empty_dir_quarantine_never_overwrites_successor(tmp_path: Path) -> None:
+    """Single-reclaimer mkdir election prevents a second empty-dir waiter from evicting H2."""
+    lock_path = tmp_path / "resource.lock"
+    lock_path.mkdir()
+    old = time.time() - 600
+    os.utime(lock_path, (old, old))
+
+    # Both waiters snapshot the exact same expired empty lock directory I0.
+    snap1 = ml._inspect_lock_path(lock_path)
+    snap2 = ml._inspect_lock_path(lock_path)
+    assert snap1.kind == "valid" and snap1.owner is None
+    assert snap2 == snap1
+
+    # W1 wins election and quarantines I0 -> Q/dir; H2 acquires I2.
+    assert ml._quarantine_stale_lock(lock_path, snap1) is True
+    h2 = acquire_mkdir_lock(lock_path, timeout=0.5, stale_after=0.05)
+    try:
+        # W2 attempts to quarantine using its stale snapshot -> blocked by os.mkdir(Q) EEXIST.
+        assert ml._quarantine_stale_lock(lock_path, snap2) is False
+        assert lock_path.is_dir()
+        rec = json.loads(
+            (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).read_text(encoding="utf-8")
+        )
+        assert rec["token"] == h2.token
+    finally:
+        assert h2.release() is True
+
+
+def test_stalled_creator_pinned_owner_install_cannot_hijack_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Creator stalled after mkdir+open installs into its own quarantined inode, never successor I2."""
+    if not ml._PINNED_DIR_HANDLES:
+        pytest.skip("requires POSIX dir_fd support")
+
+    lock_path = tmp_path / "resource.lock"
+    c1_opened_fd = threading.Event()
+    c2_acquired = threading.Event()
+    real_rename = os.rename
+    c1_stalled = False
+
+    def hooked_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal c1_stalled
+        if dst == OWNER_DIR_NAME and dst_dir_fd is not None and not c1_stalled:
+            c1_stalled = True
+            c1_opened_fd.set()
+            assert c2_acquired.wait(timeout=5.0)
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.rename", hooked_rename)
+
+    c1_outcome: list[object] = []
+
+    def run_c1() -> None:
+        try:
+            c1_outcome.append(acquire_mkdir_lock(lock_path, timeout=0.05, poll_interval=0.01))
+        except MkdirLockTimeoutError as exc:
+            c1_outcome.append(exc)
+
+    t1 = threading.Thread(target=run_c1)
+    t1.start()
+    assert c1_opened_fd.wait(timeout=5.0)
+
+    # C2 quarantines C1's empty I1 and acquires I2 with its own .owner/.
+    c2 = acquire_mkdir_lock(lock_path, timeout=0.5, is_stale=lambda _p: True)
+    c2_acquired.set()
+    t1.join(timeout=5.0)
+
+    try:
+        assert len(c1_outcome) == 1
+        assert isinstance(c1_outcome[0], MkdirLockTimeoutError)
+        assert lock_path.is_dir()
+        rec = json.loads(
+            (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).read_text(encoding="utf-8")
+        )
+        assert rec["token"] == c2.token
+        assert c2.ino == os.lstat(lock_path).st_ino
+    finally:
+        assert c2.release() is True
+
+
+def test_strict_scope_fails_closed_on_missing_boot_id_or_pidns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing boot_id or Linux pidns fails closed instead of probing local PIDs."""
+    lock_path = tmp_path / "strict.lock"
+    lock_path.mkdir()
+    _write_owner_record(
+        lock_path,
+        {
+            "version": 1,
+            "token": "missing-pidns",
+            "host": platform.node(),
+            "boot_id": local_boot_id(),
+            "pidns": None,
+            "pid": 2147483647,
+            "create_time": 100.0,
+        },
+    )
+    monkeypatch.setattr("metaproc.io.process_liveness.local_pidns", lambda: "pid:[4026531836]")
+    with pytest.raises(MkdirLockTimeoutError):
+        acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=None)
+    assert release_mkdir_lock(lock_path) is True
+
+    lock_path.mkdir()
+    _write_owner_record(
+        lock_path,
+        {
+            "version": 1,
+            "token": "missing-boot",
+            "host": platform.node(),
+            "boot_id": None,
+            "pidns": "pid:[4026531836]",
+            "pid": 2147483647,
+            "create_time": 100.0,
+        },
+    )
+    with pytest.raises(MkdirLockTimeoutError):
+        acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=None)
+    assert release_mkdir_lock(lock_path) is True
+
+
+def test_boot_time_fallback_tolerance() -> None:
+    """boot:<int> fallback tolerates +-5s jitter while UUID boot IDs require exact equality."""
+    assert boot_ids_match("boot:1700000000", "boot:1700000001") is True
+    assert boot_ids_match("boot:1700000000", "boot:1700000005") is True
+    assert boot_ids_match("boot:1700000000", "boot:1700000006") is False
+    assert (
+        boot_ids_match(
+            "11111111-2222-3333-4444-555555555555", "11111111-2222-3333-4444-555555555555"
+        )
+        is True
+    )
+    assert (
+        boot_ids_match(
+            "11111111-2222-3333-4444-555555555555", "aaaaaaaa-2222-3333-4444-555555555555"
+        )
+        is False
+    )
+    assert boot_ids_match("boot:1700000000", "11111111-2222-3333-4444-555555555555") is False
+
+
+def test_lease_release_raises_oserror_on_unreadable_or_corrupted_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Token/inode-bound lease.release() raises OSError on corrupted or unreadable held locks."""
+    lock_path = tmp_path / "corrupt.lock"
+    lease = acquire_mkdir_lock(lock_path, timeout=0.1)
+
+    # 1. Unexpected subdirectory injected inside our held lock raises OSError.
+    foreign = lock_path / "unexpected_subdir"
+    foreign.mkdir()
+    with pytest.raises(OSError, match="unexpected subdirectory"):
+        lease.release()
+    foreign.rmdir()
+
+    # 2. Unreadable lock (EACCES during os.open -> ino=0, kind="unexpected") raises OSError.
+    real_open = os.open
+
+    def deny_lock_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if Path(path) == lock_path:
+            raise PermissionError("simulated EACCES")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.open", deny_lock_open)
+    with pytest.raises(OSError, match="simulated EACCES"):
+        lease.release()
+    monkeypatch.setattr("os.open", real_open)
+
+    # Clean up cleanly once restored.
+    assert lease.release() is True
+
+
+def test_multiprocess_counter_oracle_no_lost_updates(tmp_path: Path) -> None:
+    """Multi-process non-atomic read-yield-write counter under mkdir_lock loses zero updates."""
+    lock_path = tmp_path / "counter.lock"
+    counter_path = tmp_path / "counter.txt"
+    counter_path.write_text("0", encoding="utf-8")
+
+    workers = 4
+    increments_per_worker = 15
+    worker_script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from metaproc.io.mkdir_lock import mkdir_lock\n"
+        "lock_p, cnt_p, n = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])\n"
+        "for _ in range(n):\n"
+        "    with mkdir_lock(lock_p, timeout=20.0, poll_interval=0.005):\n"
+        "        val = int(cnt_p.read_text(encoding='utf-8'))\n"
+        "        time.sleep(0.002)\n"
+        "        cnt_p.write_text(str(val + 1), encoding='utf-8')\n"
+    )
+
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                worker_script,
+                str(lock_path),
+                str(counter_path),
+                str(increments_per_worker),
+            ],
+        )
+        for _ in range(workers)
+    ]
+    for proc in procs:
+        assert proc.wait(timeout=30.0) == 0
+
+    assert int(counter_path.read_text(encoding="utf-8")) == workers * increments_per_worker
+    assert not lock_path.exists()
