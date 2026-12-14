@@ -664,7 +664,6 @@ class RepeatPolicy(BaseModel):
     max_duration_s: int | None = Field(default=None, gt=0)
     until: str | None = Field(default=None, min_length=1)
     deadline: str | RepeatDeadline | None = None
-    after_each: str | None = Field(default=None, min_length=1)
     preserve_outputs: dict[str, str] | None = None
 
     @model_validator(mode="after")
@@ -764,32 +763,29 @@ class ProcessStep(BaseModel):
     def validate_step_contract(self) -> ProcessStep:
         """Validate mode-specific field requirements."""
         if self.repeat is not None:
-            if self.mode not in {"agent", "code"} or self.for_each is not None:
-                raise ValueError(f"step '{self.id}': repeat requires a scalar agent or code step")
-            for name in self.repeat.preserve_outputs or {}:
+            if self.mode not in {"agent", "code", "composite"} or self.for_each is not None:
+                raise ValueError(
+                    f"step '{self.id}': repeat requires a scalar agent, code or composite step"
+                )
+            protected = set(self.repeat.preserve_outputs or {})
+            if self.repeat.until:
+                protected.add(self.repeat.until)
+            for name in sorted(protected):
                 port = self.outputs.get(name)
+                decision = name == self.repeat.until
                 if (
                     not port
                     or not port.path
                     or port.kind != "file"
                     or port.optional
-                    or port.condition
+                    or port.condition is not None
+                    or (decision and port.format != "json")
                 ):
-                    raise ValueError(
-                        f"step '{self.id}': repeat.preserve_outputs requires a required, unconditional file output: {name}"
+                    field, kind = (
+                        ("until", "JSON file") if decision else ("preserve_outputs", "file")
                     )
-            if self.repeat.until is not None:
-                signal = self.outputs.get(self.repeat.until)
-                if (
-                    signal is None
-                    or not signal.path
-                    or signal.kind != "file"
-                    or signal.format != "json"
-                    or signal.optional
-                    or signal.condition is not None
-                ):
                     raise ValueError(
-                        f"step '{self.id}': repeat.until must name a required, unconditional JSON file output"
+                        f"step '{self.id}': repeat.{field} requires a required, unconditional {kind} output: {name}"
                     )
         if self.mode == "composite" and not self.uses:
             msg = f"step '{self.id}': composite mode requires 'uses'"

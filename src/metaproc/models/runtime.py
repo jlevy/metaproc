@@ -282,7 +282,7 @@ class RepeatRecord(BaseModel):
     last_attempt_id: str | None = Field(default=None, pattern=typed_id_pattern("att"))
     deadline: AwareDatetime | None = None
     stop_reason: (
-        Literal["until", "max_iterations", "max_duration_s", "deadline", "after_each"] | None
+        Literal["until", "max_iterations", "max_duration_s", "deadline", "latest_start"] | None
     ) = None
 
 
@@ -298,6 +298,8 @@ class ResultRecord(BaseModel):
     published_at: str = ""
     step_hash: str | None = None
     repeat_done: bool | None = None
+    repeat_latest_start: AwareDatetime | None = None
+    repeat_producers: dict[str, str] | None = None
     repeat_digests: dict[str, str] | None = None
     item_inputs: ItemInputDigests | None = None
     """Input digests of a mapped code item, or ``None`` for any other task and for a

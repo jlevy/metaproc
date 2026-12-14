@@ -5317,9 +5317,12 @@ class TestCompositePoolDispatchPropagation:
         step_def.with_ = None
         step_def.for_each = None
 
-        target = MagicMock()
-        target.uses_path = str(child_spec_path)
-        target.artifact_namespace = "test-ns"
+        target = ResolvedStep(
+            step_id=step_def.id,
+            mode="composite",
+            uses_path=str(child_spec_path),
+            artifact_namespace="test-ns",
+        )
 
         # Use a sentinel — we only care that THIS object survives the trip;
         # don't need a real coordinator etc. to validate propagation.

@@ -232,7 +232,11 @@ def test_interrupted_checkpoint_reconciles_once(
     "attrs",
     [
         {"mode": "manual"},
-        {"mode": "composite", "uses": "deps.child"},
+        {
+            "mode": "composite",
+            "uses": "deps.child",
+            "for_each": {"over": "roster", "bind": "x", "bind_fields": ["x"]},
+        },
         {"mode": "agent", "for_each": {"over": "roster", "bind": "x", "bind_fields": ["x"]}},
     ],
 )
@@ -330,38 +334,62 @@ def test_compressed_decision_can_end_loop(tmp_path: Path) -> None:
     assert job.calls == "12"
 
 
-_HANDOFF = """\
-def handoff(context, step):
-    base = Path(context["RUNS_DIR"])
-    iteration = int(context["step.iteration"])
-    receipt = base / f"handoff-{iteration}"
-    if receipt.exists():
-        assert receipt.read_text() == context["step.attempt_id"]
-    receipt.write_text(context["step.attempt_id"])
-    assert context["step.deadline"] == "2026-01-01T00:05:00+00:00"
-    if (base / "interrupt").exists():
-        raise RuntimeError("handoff interrupted")
-    return iteration == 2
+_PASS = """\
+---
+process:
+  name: pass
+  steps:
+    - id: draft
+      mode: code
+      handler: handlers.py:refine
+      outputs:
+        draft: {path: "{{run.dir}}/../decision.json", kind: file, format: json}
+    - id: review
+      mode: code
+      handler: handlers.py:review
+      needs: [draft]
+      outputs:
+        stop: {path: "{{run.dir}}/stop.json", kind: file, format: json}
+---
 """
 
 
-def handoff_job(root: Path, monkeypatch: pytest.MonkeyPatch) -> Workflow:
-    monkeypatch.setattr(repeat, "_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
-    job = Workflow(
-        root,
-        '{deadline: {path: "{{run.dir}}/window.json", extract: end}, '
-        'preserve_outputs: {decision: drafts}, after_each: "handlers.py:handoff"}',
+def composite_job(root: Path, policy: str = "max_iterations: 3") -> Workflow:
+    job = Workflow(root, "{" + policy + ", until: stop, preserve_outputs: {decision: drafts}}")
+    parent = job.path.read_text().replace(
+        "  steps:", "  deps:\n    child: {path: ./pass.process.md, as: path}\n  steps:"
     )
-    job.run.mkdir()
-    (job.run / "window.json").write_text('{"end":"2026-01-01T00:05:00Z"}')
-    (root / "handlers.py").write_text(_HANDLERS + _HANDOFF)
+    parent = parent.replace(
+        'mode: code\n      handler: "handlers.py:refine"', "mode: composite\n      uses: deps.child"
+    )
+    job.path.write_text(
+        parent.replace(
+            "        decision: {path:",
+            '        stop: {path: "{{run.dir}}/refine/stop.json", kind: file, format: json}\n        decision: {path:',
+        )
+    )
+    (root / "pass.process.md").write_text(_PASS)
+    (root / "handlers.py").write_text(
+        _HANDLERS
+        + """
+def review(context, step):
+    base = Path(context["RUNS_DIR"])
+    if (base / "interrupt").exists():
+        raise RuntimeError("review interrupted")
+    proposal = base / "r1/decision.json"
+    decision = json.loads(proposal.read_bytes())
+    if (base / "tamper").exists():
+        proposal.write_text("{}")
+    if (base / "cutoff").exists():
+        decision["latest_start"] = (base / "cutoff").read_text()
+    (Path(context["run.dir"]) / "stop.json").write_text(json.dumps(decision))
+"""
+    )
     return job
 
 
-def test_handoff_retries_without_repeating_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    job = handoff_job(tmp_path, monkeypatch)
+def test_composite_resumes_failed_review_without_repeating_draft(tmp_path: Path) -> None:
+    job = composite_job(tmp_path)
     marker = tmp_path / "interrupt"
     marker.touch()
     job.launch(failure=True)
@@ -371,23 +399,31 @@ def test_handoff_retries_without_repeating_success(
     job.launch()
     job.launch()
     assert job.calls == "12P"
-    first = (tmp_path / "handoff-1").read_text()
-    assert read_yaml_file(job.run / "drafts" / f"{first}.json")["value"] == 1
+    drafts = read_attempt_history_at(step_task_state_dir(job.run / "refine", "draft"))
+    assert len(drafts) == 2
+    assert read_yaml_file(job.run / "drafts" / f"{drafts[0].attempt_id}.json")["value"] == 1
     assert read_yaml_file(job.run / "final.json")["value"] == 2
-    assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "after_each"
+    assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "until"
 
 
-def test_deadline_survives_interrupted_handoff(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("expire", ["deadline", "latest_start"])
+def test_composite_rechecks_clock_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expire: str
 ) -> None:
-    job = handoff_job(tmp_path, monkeypatch)
+    job = composite_job(tmp_path, 'deadline: {path: "{{run.dir}}/window.json", extract: end}')
+    job.run.mkdir()
+    (job.run / "window.json").write_text('{"end":"2026-01-01T00:05:00Z"}')
+    if expire == "latest_start":
+        (tmp_path / "cutoff").write_text("2026-01-01T00:02:00Z")
+    monkeypatch.setattr(repeat, "_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
     interrupt_checkpoint(job, monkeypatch, 1)
     assert job.calls == "1"
     (job.run / "window.json").write_text('{"end":"2030-01-01T00:00:00Z"}')
-    monkeypatch.setattr(repeat, "_now", lambda: datetime(2026, 1, 1, 0, 5, tzinfo=UTC))
+    minute = 5 if expire == "deadline" else 3
+    monkeypatch.setattr(repeat, "_now", lambda: datetime(2026, 1, 1, 0, minute, tzinfo=UTC))
     job.launch()
     assert job.calls == "1P"
-    assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "deadline"
+    assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == expire
 
 
 def test_preservation_requires_fresh_output(tmp_path: Path) -> None:
@@ -410,7 +446,7 @@ def test_preservation_requires_fresh_output(tmp_path: Path) -> None:
         {"max_iterations": 2, "preserve_outputs": {"decision": "/absolute"}},
     ],
 )
-def test_invalid_handoff_policy(policy: dict[str, object]) -> None:
+def test_invalid_preservation_policy(policy: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="repeat"):
         ProcessStep.model_validate(
             {
@@ -473,23 +509,29 @@ def test_status_and_reuse_agree_on_changed_output(
 def test_archive_collision_does_not_overwrite_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job = handoff_job(tmp_path, monkeypatch)
+    job = composite_job(tmp_path)
     interrupt_checkpoint(job, monkeypatch, 1)
     (job.run / "drafts").mkdir()
-    archive = job.run / "drafts" / ((tmp_path / "handoff-1").read_text() + ".json")
+    archive = (
+        job.run
+        / "drafts"
+        / (
+            read_attempt_history_at(step_task_state_dir(job.run / "refine", "draft"))[0].attempt_id
+            + ".json"
+        )
+    )
     archive.write_text("conflict")
     job.launch(failure=True)
     assert archive.read_text() == "conflict"
     assert job.calls == "1"
 
 
-def test_invalid_handler_result_cannot_release_dependents(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    job = handoff_job(tmp_path, monkeypatch)
-    (tmp_path / "handlers.py").write_text(
-        _HANDLERS + _HANDOFF.replace("return iteration == 2", "return 'false'")
-    )
+@pytest.mark.parametrize("marker", ["invalid", "tamper", "no-write"])
+def test_composite_cannot_publish_invalid_or_stale_results(tmp_path: Path, marker: str) -> None:
+    job = composite_job(tmp_path)
+    (tmp_path / marker).touch()
+    job.run.mkdir()
+    (job.run / "decision.json").write_text('{"done":false}')
     job.launch(failure=True)
     assert job.calls == "1"
     assert not (job.run / "final.json").exists()
@@ -513,50 +555,13 @@ def test_replacing_a_completed_loop_invalidates_prior_consumers(
     assert job.calls == "1P1P"
 
 
-def test_handoff_cannot_reverse_the_validated_stop_signal(tmp_path: Path) -> None:
-    job = Workflow(
-        tmp_path, '{max_iterations: 3, until: decision, after_each: "handlers.py:handoff"}'
-    )
-    (tmp_path / "handlers.py").write_text(
-        _HANDLERS
-        + """
-def handoff(context, step):
-    marker = Path(context["RUNS_DIR"]) / "changed"
-    if context["step.iteration"] == "2" and not marker.exists():
-        marker.touch()
-        (Path(context["RUNS_DIR"]) / "r1" / "decision.json").write_text('{"done": false}')
-    return False
-"""
-    )
-    job.launch(failure=True)
-    assert job.calls == "12"
-    assert not (job.run / "final.json").exists()
-    job.launch("--only", "publish", failure=True)
-    job.launch()
-    assert job.calls == "122P"
-
-
 def test_false_repeat_condition_runs_one_pass_without_a_deadline(tmp_path: Path) -> None:
-    job = Workflow(
-        tmp_path,
-        '{condition: "RUN_ID == other", deadline: "2000-01-01T00:00:00Z", '
-        'preserve_outputs: {decision: drafts}, after_each: "handlers.py:record"}',
-    )
-    (tmp_path / "handlers.py").write_text(
-        _HANDLERS
-        + """
-def record(context, step):
-    assert "step.deadline" not in context
-    (Path(context["RUNS_DIR"]) / "recorded").write_text(context["step.attempt_id"])
-    return False
-"""
-    )
+    job = composite_job(tmp_path, 'condition: "RUN_ID == other", deadline: "2000-01-01T00:00:00Z"')
     job.launch()
     job.launch()
     assert job.calls == "1P"
-    result = read_yaml_file(job.task / "result.yaml")
-    assert result["attempt_id"] == (tmp_path / "recorded").read_text()
-    assert result["repeat_digests"]["decision"]
+    assert read_yaml_file(job.task / "result.yaml")["repeat_digests"]["decision"]
+    assert read_yaml_file(job.run / "refine" / "stop.json")["value"] == 1
 
 
 def test_repeat_condition_selects_iterations(tmp_path: Path) -> None:
@@ -568,4 +573,40 @@ def test_repeat_condition_selects_iterations(tmp_path: Path) -> None:
 def test_unknown_condition_variable_cannot_bypass_deadline(tmp_path: Path) -> None:
     job = Workflow(tmp_path, '{condition: "TYPO == r1", deadline: "2000-01-01T00:00:00Z"}')
     assert "unknown repeat.condition variable 'TYPO'" in job.launch(failure=True)
+    assert not (tmp_path / "calls").exists()
+
+
+@pytest.mark.parametrize("failed_step", ["draft", "review"])
+def test_expired_pass_can_finish_review_but_cannot_start_a_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_step: str,
+) -> None:
+    job = composite_job(tmp_path, "max_duration_s: 30")
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(repeat, "_now", lambda: start)
+    marker = tmp_path / ("fail-1" if failed_step == "draft" else "interrupt")
+    marker.touch()
+    job.launch(failure=True)
+    assert job.calls == "1"
+    marker.unlink()
+    monkeypatch.setattr(repeat, "_now", lambda: start + timedelta(minutes=1))
+    job.launch(failure=failed_step == "draft")
+    assert job.calls == ("1" if failed_step == "draft" else "1P")
+
+
+def test_composite_cannot_reuse_a_modified_child_after_review_failure(tmp_path: Path) -> None:
+    job = composite_job(tmp_path)
+    marker = tmp_path / "interrupt"
+    marker.touch()
+    job.launch(failure=True)
+    marker.unlink()
+    (job.run / "decision.json").write_text('{"done":true,"value":99}')
+    job.launch()
+    assert job.calls == "112P"
+
+
+def test_composite_cannot_skip_review_by_selecting_a_child(tmp_path: Path) -> None:
+    job = composite_job(tmp_path)
+    job.launch("--only-scope-step", "refine/draft", "--only", "refine", failure=True)
     assert not (tmp_path / "calls").exists()

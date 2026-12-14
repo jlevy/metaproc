@@ -800,7 +800,7 @@ fan-out dispatch.
 | `handler` | code | file-relative Python callable (`file.py:function`) |
 | `command` | code | shell command string (subprocess) |
 | `for_each` | agent, code, composite | items-file-driven fan-out declaration |
-| `repeat` | scalar agent, code | [Sequential iterations](#sequential-iterations) bounded by count or elapsed time |
+| `repeat` | scalar agent, code, composite | [Sequential iterations](#sequential-iterations) bounded by count or elapsed time |
 | `inputs` | all | declared input artifact contracts |
 | `outputs` | all | declared output artifact contracts |
 | `output_root` | agent, code, manual | per-step output root override |
@@ -844,7 +844,7 @@ The first bound reached ends the loop.
 To use the same step for one pass or several, set `repeat.condition` to an equality such
 as `mode == refine`. The plan checks the named variable and rejects a missing one.
 When the condition is false, the step runs once without a deadline or duration limit.
-The output checks and `after_each` handler still run on that pass.
+The full step, including any child steps and output checks, still runs on that pass.
 
 The optional `until` names a required, unconditional JSON file output.
 Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
@@ -863,40 +863,57 @@ Use `{{step.iteration}}` in the prompt or step environment and
 The value is a decimal string starting at one.
 Keep the declared output paths stable.
 
-### Handing off an iteration
+### Repeating a group of steps
 
-Use `after_each` when a trusted code handler needs to refresh the next pass’s inputs or
-decide whether to stop.
-For example, a reviewer can update a shared index before the next draft.
-The step below reads its deadline from a file written by `prepare`.
+A composite can run a child process once per pass.
+Use ordinary dependencies inside the child, for example a writer followed by a review
+step that reads its draft and writes a decision.
+Declare the subset of outputs that the parent uses on the composite.
 
 ```yaml
-- id: draft
-  mode: agent
-  needs: [prepare]
-  prompt_prefix: "Write the next draft to {{run.dir}}/draft.json."
-  repeat:
-    deadline: {path: "{{run.dir}}/window.json", extract: end}
-    after_each: "handlers.py:review"
-    preserve_outputs: {draft: previous}
-  outputs:
-    draft: {path: "{{run.dir}}/draft.json", kind: file, format: json}
+deps:
+  revision: {path: ./revision.process.md, as: path}
+steps:
+  - id: refine
+    mode: composite
+    uses: deps.revision
+    repeat:
+      max_iterations: 5
+      until: decision
+      preserve_outputs: {draft: previous}
+    outputs:
+      draft: {path: "{{run.dir}}/refine/draft.json", kind: file, format: json}
+      decision: {path: "{{run.dir}}/refine/decision.json", kind: file, format: json}
 ```
 
-An absolute `deadline` accepts an ISO timestamp with an offset, a template resolving to
-one, or a JSON file path and a top-level field as above.
-Metaproc saves the resolved deadline at loop entry.
-It checks the deadline before the first pass and after each handoff, including on
-resume. If time expires without a valid current result, dependent steps remain blocked.
+The child sees `{{run.dir}}` as the parent’s `refine/` directory.
+Pass shared paths through `with` when the child also needs the parent’s workspace.
+For each preserved output and stop signal, one child step must declare a required,
+unconditional file output at the same path.
+Metaproc checks for a fresh write on every attempt of that step.
+A review cannot replace a validated draft, and the archive uses the writer’s attempt ID.
 
-The handler takes `(context, step)` like a code step.
-It runs after a validated result, including the final one.
-Return `True` to stop or `False` to allow another pass if the bounds permit.
-Read `context["step.iteration"]`, `context["step.attempt_id"]` and, for an absolute
-deadline, `context["step.deadline"]` (UTC). Key updates by attempt ID. If interrupted
-before the next attempt starts, the handler may run again for the same result.
-A failed handler blocks progress until a successful resume.
-The handler must leave the stop decision and validated outputs intact.
+A repeated composite supports scalar code and agent steps in the child.
+Each pass uses the same child workspace, logs and attempt history.
+A new pass changes the child fingerprints.
+If review fails, resuming that pass can reuse the validated draft and retry just the
+review. Dependents of the composite wait for the final pass.
+Select the whole loop with `--only refine`.
+
+An absolute `deadline` accepts an ISO timestamp with an offset, a template resolving to
+one, or a JSON file path and a top-level field, for example
+`deadline: {path: "{{run.dir}}/window.json", extract: end}`. Metaproc saves the resolved
+deadline at loop entry.
+If time expires without a valid result, dependent steps remain blocked.
+An interrupted composite can finish dependent code steps after expiry, provided it needs
+no new root step or agent launch.
+
+When the next pass needs a minimum time window, the decision writer may include an
+offset-aware ISO timestamp, for example
+`{"done": false, "latest_start": "2026-01-01T15:00:00Z"}`. Metaproc checks this cutoff
+again on resume.
+After it passes, the last valid result becomes final even if the overall
+deadline is later. A decision cannot extend the loop’s bounds.
 
 `preserve_outputs` maps required file outputs to distinct run-relative directories.
 Before another pass, Metaproc copies each file to its directory under the successful
@@ -1454,8 +1471,8 @@ A child scope’s adoption and release events go to that scope’s own
 `.logs/dispatch-config-changes.jsonl`. A refused `run-process` resume records and
 rewrites nothing. A child scope refused mid-run fails its composite step with the
 refusal, which the level walk records as any other step failure, and the scope itself is
-untouched; a scalar composite is re-entered on every resume that reaches it, so the
-check runs on every resume, not only on a forced one.
+untouched; an ordinary scalar composite is re-entered on every resume that reaches it,
+so the check runs on every resume, not only on a forced one.
 A record that cannot be read refuses, as a corrupt `run-config.yaml` does.
 
 **What a binding is not.** It is the value the launch resolved, compared as a string:
@@ -1691,8 +1708,8 @@ omitting it. A run where half the declared work never started otherwise looks ex
 like a run where it all succeeded.
 
 Two shape rules follow from where records actually live.
-A scalar composite is represented by its child scope rather than a synthetic parent
-task, because no parent task record exists.
+An ordinary scalar composite is represented by its child scope.
+A repeated composite also has a parent task recording the outcome of each pass.
 A mapped composite keeps its parent item tasks, because those records do own each mapped
 attempt and result.
 

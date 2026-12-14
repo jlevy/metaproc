@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import BaseModel, StrictBool
+from pydantic import AwareDatetime, BaseModel, StrictBool
 from ruamel.yaml import YAMLError
 
 from metaproc.engine.placeholders import resolve_templates
 from metaproc.engine.validation import resolve_output_fpath
 from metaproc.errors import CLIError
 from metaproc.io import ArtifactPath, copyfile_atomic, resolve_existing_artifact
+from metaproc.io.digests import file_sha256
 from metaproc.io.state_io import (
     compute_item_dir,
     read_repeat_at,
@@ -24,13 +24,14 @@ from metaproc.io.state_io import (
     write_repeat_at,
 )
 from metaproc.models.authored import RepeatDeadline
-from metaproc.models.plan import ResolvedStep
+from metaproc.models.plan import Plan, ResolvedStep
 from metaproc.models.runtime import RepeatRecord, ResultRecord, StatusRecord
 from metaproc.paths import step_task_state_dir
 
 
 class _Decision(BaseModel):
     done: StrictBool
+    latest_start: AwareDatetime | None = None
 
 
 def _output_path(target: ResolvedStep, variables: dict[str, str], name: str) -> Path:
@@ -44,9 +45,8 @@ def _output_path(target: ResolvedStep, variables: dict[str, str], name: str) -> 
 
 
 def decision_path(target: ResolvedStep, variables: dict[str, str]) -> Path | None:
-    if target.repeat is None or target.repeat.until is None:
-        return None
-    return _output_path(target, variables, target.repeat.until)
+    name = target.repeat.until if target.repeat else target.decision_output
+    return _output_path(target, variables, name) if name else None
 
 
 def _deadline(source: str | RepeatDeadline | None, variables: dict[str, str]) -> datetime | None:
@@ -89,15 +89,9 @@ def preservation_stamps(
     target: ResolvedStep, variables: dict[str, str]
 ) -> dict[str, tuple[Path, DecisionStamp | None]]:
     """Check each retry independently, including retries internal to an adapter."""
-    if not target.repeat or not target.repeat.preserve_outputs:
-        return {}
-    paths = {key: _output_path(target, variables, key) for key in target.repeat.preserve_outputs}
+    names = target.repeat.preserve_outputs if target.repeat else target.fresh_outputs
+    paths = {key: _output_path(target, variables, key) for key in names or ()}
     return {key: (path, decision_stamp(path)) for key, path in paths.items()}
-
-
-def _digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def preserved_digests(
@@ -107,15 +101,16 @@ def preserved_digests(
     for name, (path, stamp) in before.items():
         if decision_stamp(path) == stamp:
             raise CLIError(f"Attempt did not update preserved output {name}: {path}")
-        digests[name] = _digest(resolve_existing_artifact(path))
+        digests[name] = file_sha256(resolve_existing_artifact(path))
     return digests or None
 
 
 def preserved_match(target: ResolvedStep, variables: dict[str, str], result: ResultRecord) -> bool:
     """A replacement file cannot stand in for the result of a prior attempt."""
-    if not target.repeat or not target.repeat.preserve_outputs:
+    expected = target.repeat.preserve_outputs if target.repeat else target.fresh_outputs
+    if not expected:
         return True
-    names = target.repeat.preserve_outputs.keys()
+    names = set(expected)
     if names != (result.repeat_digests or {}).keys():
         return False
     paths = {
@@ -128,7 +123,7 @@ def digests_match(result: ResultRecord, paths: dict[str, Path]) -> bool:
     """Compare validated bytes at the caller's resolved, permitted paths."""
     try:
         return all(
-            name in paths and _digest(paths[name]) == digest
+            name in paths and file_sha256(paths[name]) == digest
             for name, digest in (result.repeat_digests or {}).items()
         )
     except OSError:
@@ -143,22 +138,27 @@ def _preserve(
     for name, directory in (target.repeat.preserve_outputs or {}).items():
         source = resolve_existing_artifact(_output_path(target, variables, name))
         folder = run_dir / directory
-        dest = folder / f"{result.attempt_id}{source.suffix}"
-        if not folder.resolve().is_relative_to(run_dir.resolve()) or dest.is_symlink():
+        producer = (result.repeat_producers or {}).get(name, result.attempt_id)
+        dest = folder / f"{producer}{source.suffix}"
+        if (
+            not folder.resolve().is_relative_to(run_dir.resolve())
+            or dest.parent != folder
+            or dest.is_symlink()
+        ):
             raise CLIError(f"Invalid repeat archive path: {dest}")
         expected = (result.repeat_digests or {})[name]
         if not dest.exists():
             copyfile_atomic(source, dest, make_parents=True)
-        if _digest(dest) != expected:
+        if file_sha256(dest) != expected:
             raise CLIError(f"Archived output differs from validated attempt: {dest}")
 
 
-def _read_decision(path: Path) -> bool:
+def _read_decision(path: Path) -> _Decision:
     with ArtifactPath(resolve_existing_artifact(path)).open_binary() as stream:
-        return _Decision.model_validate_json(stream.read()).done
+        return _Decision.model_validate_json(stream.read())
 
 
-def repeat_decision(path: Path | None, before: DecisionStamp | None) -> bool | None:
+def repeat_decision(path: Path | None, before: DecisionStamp | None) -> _Decision | None:
     """Only a decision written during this attempt can advance the loop."""
     if path is None:
         return None
@@ -177,9 +177,90 @@ def decision_matches(path: Path | None, result: ResultRecord) -> bool:
     if path is None:
         return True
     try:
-        return _read_decision(path) is result.repeat_done
+        signal = _read_decision(path)
+        return (
+            signal.done is result.repeat_done and signal.latest_start == result.repeat_latest_start
+        )
     except ValueError, OSError:
         return False
+
+
+def bind_composite_pass(
+    target: ResolvedStep,
+    variables: dict[str, str],
+    run_dir: Path,
+    plan: Plan,
+    child_vars: dict[str, str],
+) -> None:
+    """Give a pass stable child fingerprints and guard the outputs at their writers."""
+    policy = target.repeat
+    assert policy is not None
+    record = read_repeat_at(step_task_state_dir(run_dir, target.step_id))
+    assert record is not None
+    for step in plan.steps:
+        if step.repeat or step.fan_out or step.mode not in {"code", "agent"}:
+            raise CLIError(
+                "A repeated composite requires scalar code or agent children without repeat"
+            )
+        step.pass_key = f"{record.started_at.isoformat()}/{variables['step.iteration']}"
+    protected = set(policy.preserve_outputs or {})
+    if policy.until:
+        protected.add(policy.until)
+    for name in sorted(protected):
+        path = _output_path(target, variables, name).resolve()
+        writers = [
+            (child, key)
+            for child in plan.steps
+            for key, port in child.outputs.items()
+            if port.path
+            and port.kind == "file"
+            and not port.optional
+            and port.condition is None
+            and _output_path(child, child_vars, key).resolve() == path
+        ]
+        if len(writers) != 1:
+            raise CLIError(
+                f"Repeated composite output '{name}' requires one unconditional child writer"
+            )
+        writer, key = writers[0]
+        writer.fresh_outputs = [*(writer.fresh_outputs or []), key]
+        if name == policy.until:
+            writer.decision_output = key
+
+
+def composite_evidence(
+    target: ResolvedStep,
+    variables: dict[str, str],
+    plan: Plan,
+    child_dir: Path,
+    child_vars: dict[str, str],
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """Only publish bytes still bound to the child attempt that produced them."""
+    assert target.repeat is not None
+    by_path: dict[Path, tuple[str, str]] = {}
+    for child in plan.steps:
+        if not child.fresh_outputs:
+            continue
+        state = step_task_state_dir(child_dir, child.step_id)
+        status, result = read_status_at(state), read_result_at(state)
+        if (
+            status is None
+            or status.state != "completed"
+            or result is None
+            or not result.validated
+            or result.state != "completed"
+            or not result.attempt_id
+            or status.attempt_id != result.attempt_id
+            or not outputs_match(child, child_vars, result)
+        ):
+            raise CLIError(f"Child '{child.step_id}' has no current validated repeat output")
+        validate_result_attempt_identity_at(state, result)
+        for name, digest in (result.repeat_digests or {}).items():
+            by_path[_output_path(child, child_vars, name).resolve()] = result.attempt_id, digest
+    sources, digests = {}, {}
+    for name in target.repeat.preserve_outputs or {}:
+        sources[name], digests[name] = by_path[_output_path(target, variables, name).resolve()]
+    return sources or None, digests or None
 
 
 def _now() -> datetime:
@@ -221,10 +302,12 @@ def repeat_finished(
 ) -> bool:
     """Status and execution must agree on whether a stopped loop can be reused."""
     result = terminal_result(state_dir, status)
-    return bool(
-        result
-        and decision_matches(decision_path(target, variables or {}), result)
-        and preserved_match(target, variables or {}, result)
+    return result is not None and outputs_match(target, variables or {}, result)
+
+
+def outputs_match(target: ResolvedStep, variables: dict[str, str], result: ResultRecord) -> bool:
+    return decision_matches(decision_path(target, variables), result) and preserved_match(
+        target, variables, result
     )
 
 
@@ -257,9 +340,8 @@ async def run_repeated(
     run_id: str,
     step_hash: str,
     variables: dict[str, str],
-    after_each: Callable[[dict[str, str]], Awaitable[bool]] | None,
     outputs_valid: Callable[[ResultRecord], bool],
-    execute: Callable[[int], Awaitable[bool]],
+    execute: Callable[[int, bool], Awaitable[bool]],
     progress: Callable[[str], None],
 ) -> bool:
     """Admit one pass at a time. The ordinary scalar executor owns attempts and retries."""
@@ -267,7 +349,8 @@ async def run_repeated(
     assert policy is not None
     state_dir = step_task_state_dir(run_dir, target.step_id)
     record = resumable_repeat(state_dir, run_id, target.step_id)
-    if record is None or record.step_hash != step_hash:
+    resuming = record is not None and record.step_hash == step_hash
+    if record is None or not resuming:
         # Forced or invalidated steps and completed steps with missing outputs start afresh.
         record = RepeatRecord(
             run_id=run_id,
@@ -296,35 +379,31 @@ async def run_repeated(
             elif policy.max_iterations is not None and record.completed >= policy.max_iterations:
                 record.stop_reason = "max_iterations"
 
-        # The handler is replayable by attempt ID. A restart before the next launch
-        # must refresh its decision, without charging for another successful pass.
-        if result and after_each:
-            assert result.attempt_id
-            bindings = {
-                **variables,
-                "step.iteration": str(record.completed),
-                "step.attempt_id": result.attempt_id,
-            }
-            if record.deadline:
-                bindings["step.deadline"] = record.deadline.isoformat()
-            if await after_each(bindings) and not record.stop_reason:
-                record.stop_reason = "after_each"
-            if not outputs_valid(result):
-                raise CLIError("repeat.after_each invalidated a validated output or stop decision")
-
+        finish_only = False
         now = _now()
         elapsed = (now - record.started_at).total_seconds()
         expired = record.deadline is not None and now >= record.deadline
         if not record.stop_reason and (
             expired or (policy.max_duration_s is not None and elapsed >= policy.max_duration_s)
         ):
-            if not result:
+            if result:
+                record.stop_reason = "deadline" if expired else "max_duration_s"
+            elif resuming and target.mode == "composite":
+                # An admitted pass may still owe a dependent code step. The
+                # scheduler forbids a new root or agent launch during this repair.
+                finish_only = True
+            else:
                 raise CLIError(
                     f"Step '{target.step_id}': repeat deadline elapsed without a current successful result"
                 )
-            record.stop_reason = "deadline" if expired else "max_duration_s"
 
         if result:
+            if (
+                not record.stop_reason
+                and result.repeat_latest_start
+                and now > result.repeat_latest_start
+            ):
+                record.stop_reason = "latest_start"
             write_repeat_at(state_dir, record)
         if record.stop_reason:
             progress(
@@ -337,7 +416,7 @@ async def run_repeated(
 
         iteration = record.completed + 1
         progress(f"  Step '{target.step_id}': iteration {iteration}")
-        if not await execute(iteration):
+        if not await execute(iteration, finish_only):
             return False
         result = _success(state_dir, record, read_status_at(state_dir))
         if result is None or result.attempt_id == record.last_attempt_id:

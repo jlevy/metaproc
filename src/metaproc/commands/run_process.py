@@ -176,12 +176,14 @@ from metaproc.engine.placeholders import (
 from metaproc.engine.preflight import run_preflight
 from metaproc.engine.process_scope import expand_process_vars, is_dep_ref
 from metaproc.engine.repeat import (
-    decision_matches,
+    DecisionStamp,
+    bind_composite_pass,
+    composite_evidence,
     decision_path,
     decision_stamp,
+    outputs_match,
     preservation_stamps,
     preserved_digests,
-    preserved_match,
     repeat_decision,
     repeat_finished,
     resumable_repeat,
@@ -278,6 +280,7 @@ from metaproc.models.runtime import (
     AttemptRecord,
     InputBinding,
     InputBindingsRecord,
+    ItemInputDigests,
     OutputFailure,
     ResultRecord,
     StatusRecord,
@@ -525,6 +528,7 @@ class RunExecutionContext:
     sync_executor: ThreadPoolExecutor
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
+    finish_pass_only: bool = False
     # What a resume's run-config.yaml records for planning composite children and
     # deriving step namespaces: the removed profiles the run used, and the adapter
     # defaults its derived namespaces compare against (`_ResumePlanRecord`).
@@ -2485,6 +2489,21 @@ def _is_step_completed(
         )
     ):
         return False
+    if step is not None and step.pass_key is not None:
+        # Child steps can reuse a result within a pass only. A stale status from
+        # the previous pass (or a changed shared file) must not suppress the writer.
+        prior = read_result_at(paths_mod.step_task_state_dir(run_dir, step_id))
+        if (
+            not record
+            or record.state != "completed"
+            or not prior
+            or not prior.validated
+            or prior.state != "completed"
+            or prior.attempt_id != record.attempt_id
+            or prior.step_hash != fingerprint_step(step)
+            or not outputs_match(step, variables or {}, prior)
+        ):
+            return False
     if record is not None and record.state == "completed":
         decision = "step status.yaml"
 
@@ -2752,6 +2771,54 @@ def _verify_ancestors(
 # ── Step execution dispatch ───────────────────────────────────────
 
 
+def _complete_step(
+    state_dir: Path,
+    running: StatusRecord,
+    target: ResolvedStep,
+    variables: dict[str, str],
+    step_hash: str,
+    *,
+    before_decision: DecisionStamp | None = None,
+    before_outputs: dict[str, tuple[Path, DecisionStamp | None]] | None = None,
+    anomalies: Sequence[str] | None = None,
+    item_inputs: ItemInputDigests | None = None,
+    child: _PreparedCompositeScope | None = None,
+) -> None:
+    """Publish one validated result after checking the writer's own attempt."""
+    output_paths = resolve_record_output_paths(target.outputs, variables)
+    producers = None
+    try:
+        if child:
+            producers, digests = composite_evidence(
+                target, variables, child.plan, child.identity.run_dir, child.variables
+            )
+        else:
+            digests = preserved_digests(before_outputs or {})
+        signal = repeat_decision(decision_path(target, variables), before_decision)
+    except (CLIError, OSError, ValueError) as exc:
+        mark_failed_at(state_dir, running_record=running, error=str(exc))
+        raise
+    completed = mark_completed_at(state_dir, running_record=running, anomalies=anomalies)
+    write_result_at(
+        state_dir,
+        ResultRecord(
+            run_id=running.run_id,
+            step_id=target.step_id,
+            attempt_id=completed.attempt_id,
+            state="completed",
+            validated=True,
+            outputs=output_paths,
+            step_hash=step_hash,
+            published_at=_now_iso(),
+            item_inputs=item_inputs,
+            repeat_digests=digests,
+            repeat_done=signal.done if signal else None,
+            repeat_latest_start=signal.latest_start if signal else None,
+            repeat_producers=producers,
+        ),
+    )
+
+
 async def _execute_code_step(
     *,
     spec: ProcessSpec,
@@ -2971,25 +3038,15 @@ async def _execute_code_step(
             )
             return False
 
-    output_paths = resolve_record_output_paths(effective_outputs, variables)
-    done = repeat_decision(decision, before_decision)
-    digests = preserved_digests(before_outputs)
-    completed = mark_completed_at(state_dir, running_record=running_record)
-    write_result_at(
+    _complete_step(
         state_dir,
-        ResultRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt_id=completed.attempt_id,
-            state="completed",
-            validated=True,
-            outputs=output_paths,
-            repeat_done=done,
-            repeat_digests=digests,
-            published_at=_now_iso(),
-            step_hash=step_hash,
-            item_inputs=item_inputs,
-        ),
+        running_record,
+        target,
+        variables,
+        step_hash,
+        before_decision=before_decision,
+        before_outputs=before_outputs,
+        item_inputs=item_inputs,
     )
     return True
 
@@ -3685,7 +3742,7 @@ async def _execute_agent_step(
         prompt_paths=target.prompt_paths,
     )
 
-    if target.repeat:
+    if target.repeat or target.pass_key:
         log_path = log_path.with_name(
             f"{log_path.stem}-pass{step_vars['step.iteration']}{log_path.suffix}"
         )
@@ -3806,7 +3863,7 @@ async def _execute_agent_step(
             # inline prompt contents (notably codex-cli) must receive a real, readable path;
             # a synthetic placeholder makes the run fail before dispatch.
             ts = datetime.now(tz=UTC).strftime("%H%M%S")
-            if target.repeat:
+            if target.repeat or target.pass_key:
                 ts += f"-pass{step_vars['step.iteration']}"
             prompt_file = logs_dir / f"prompt-{step_id}-attempt{attempt}-{ts}.txt"
             attempt_prompt = append_output_failure_feedback(
@@ -4340,26 +4397,15 @@ async def _execute_agent_step(
     finally:
         auth_events.close()
 
-    output_paths = resolve_record_output_paths(effective_outputs, step_vars)
-    done = repeat_decision(decision, before_decision)
-    digests = preserved_digests(before_outputs)
-    completed = mark_completed_at(
-        state_dir, running_record=running_record, anomalies=accepted_anomalies
-    )
-    write_result_at(
+    _complete_step(
         state_dir,
-        ResultRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt_id=completed.attempt_id,
-            state="completed",
-            validated=True,
-            outputs=output_paths,
-            repeat_done=done,
-            repeat_digests=digests,
-            published_at=_now_iso(),
-            step_hash=step_hash,
-        ),
+        running_record,
+        target,
+        step_vars,
+        step_hash,
+        before_decision=before_decision,
+        before_outputs=before_outputs,
+        anomalies=accepted_anomalies,
     )
     return True
 
@@ -4446,6 +4492,8 @@ def _prepare_composite_scope(
         recorded_profiles=execution_context.recorded_profiles,
         namespace_default_models=execution_context.namespace_default_models,
     )
+    if target.repeat is not None:
+        bind_composite_pass(target, variables, run_dir, child_plan, child_vars)
     if profile_pinned and child_plan.artifact_namespace:
         child_vars.setdefault("ARTIFACT_NAMESPACE", child_plan.artifact_namespace)
         child_vars.setdefault("VARIANT", child_plan.artifact_namespace)
@@ -4533,6 +4581,37 @@ async def _execute_composite_step(
             force=not execution_context.scope_through_target,
         )
 
+    if not target.repeat:
+        return await _run_child_scope(prepared, child_context, out, step_id)
+
+    state_dir = paths_mod.step_task_state_dir(run_dir, step_id)
+    running = mark_running_at(
+        state_dir, run_id=run_id, step_id=step_id, item={"step": step_id}, scope_path=scope_path
+    )
+    try:
+        await _run_child_scope(prepared, child_context, out, step_id)
+        errors = _declared_output_errors(target.outputs, variables, run_dir)
+        if errors:
+            raise CLIError(f"Step '{step_id}': invalid composite outputs: " + "; ".join(errors))
+    except asyncio.CancelledError:
+        mark_failed_at(
+            state_dir,
+            running_record=running,
+            error="child process cancelled",
+            attempt_disposition=AttemptDisposition.cancelled,
+        )
+        raise
+    except Exception as exc:
+        mark_failed_at(state_dir, running_record=running, error=str(exc))
+        raise
+    _complete_step(state_dir, running, target, variables, fingerprint_step(target), child=prepared)
+    return True
+
+
+async def _run_child_scope(
+    prepared: _PreparedCompositeScope, child_context: RunExecutionContext, out: Any, step_id: str
+) -> bool:
+    child_path = prepared.identity.scope_path
     try:
         with ProcessEventLogger(paths_mod.process_events_log(prepared.identity.run_dir)) as events:
             await _orchestrate(
@@ -6164,6 +6243,8 @@ def _scope_selected_steps(
             return selected
         return {next_step, *downstream(steps, next_step)}
     selected_step = next(step for step in steps if step.step_id == next_step)
+    if selected_step.repeat is not None:
+        raise CLIError("Select the entire repeated step to preserve its iteration boundary")
     if selected_step.mode != "composite":
         raise CLIError(
             f"selected scope step {next_step!r} in {'/'.join(scope_path) or 'root'} "
@@ -6397,7 +6478,7 @@ async def _orchestrate(
                 out.progress(f"  Step '{member_id}': FAILED")
             return step_id, not failed_members
 
-        async def execute(iteration: int | None = None) -> bool:
+        async def execute(iteration: int | None = None, finish_only: bool = False) -> bool:
             bindings = (
                 variables if iteration is None else {**variables, "step.iteration": str(iteration)}
             )
@@ -6413,7 +6494,9 @@ async def _orchestrate(
                 run_dir=run_dir,
                 run_id=run_id,
                 scope_path=scope_path,
-                execution_context=execution_context,
+                execution_context=dataclasses.replace(execution_context, finish_pass_only=True)
+                if finish_only
+                else execution_context,
                 scope_execution_profile=scope_execution_profile,
                 peer_allowed_targets=peer_allowed_targets,
                 events=events,
@@ -6423,40 +6506,15 @@ async def _orchestrate(
         if target.repeat is None:
             success = await execute()
         else:
-            handoff = target.repeat.after_each
-            handler = (
-                cast(
-                    Callable[[StepContext, ProcessStep], object],
-                    resolve_code_handler(handoff, process_dir),
-                )
-                if handoff
-                else None
-            )
-
-            async def after_each(bindings: dict[str, str]) -> bool:
-                assert handler is not None
-                context = StepContext(
-                    bindings, cancel_requested=execution_context.cancellation_event.is_set
-                )
-                step = step_def.model_copy(
-                    deep=True, update={"inputs": target.inputs, "outputs": target.outputs}
-                )
-                done = await _run_sync(execution_context, partial(handler, context, step))
-                if not isinstance(done, bool):
-                    raise CLIError(f"repeat.after_each '{handoff}' must return a boolean")
-                return done
-
             success = await run_repeated(
                 target,
                 variables=variables,
-                after_each=after_each if handoff else None,
                 run_dir=run_dir,
                 run_id=run_id,
                 step_hash=fingerprint_step(target),
                 outputs_valid=lambda result: (
                     not _declared_output_errors(target.outputs, variables, run_dir)
-                    and decision_matches(decision_path(target, variables), result)
-                    and preserved_match(target, variables, result)
+                    and outputs_match(target, variables, result)
                 ),
                 execute=execute,
                 progress=out.progress,
@@ -6661,15 +6719,23 @@ async def _orchestrate(
                 events.step_skip(step_id, "previously completed")
                 out.progress(f"  Step '{step_id}': already completed — skipping")
                 continue
+            if execution_context.finish_pass_only and (target.mode != "code" or not target.needs):
+                raise CLIError(
+                    f"Step '{step_id}': repeat deadline elapsed before a validated result"
+                )
             # A replacement loop invalidates even consumers outside --only. Keep
             # interrupted loops intact and preserve explicit --only --force isolation.
             cascade_plan = (collection_plan or plan) if target.repeat and not step_force else plan
-            if step_force or (
-                target.repeat is not None
-                and resumable_repeat(
-                    paths_mod.step_task_state_dir(run_dir, step_id), run_id, step_id
+            if (
+                step_force
+                or target.pass_key is not None
+                or (
+                    target.repeat is not None
+                    and resumable_repeat(
+                        paths_mod.step_task_state_dir(run_dir, step_id), run_id, step_id
+                    )
+                    is None
                 )
-                is None
             ):
                 invalidated = _invalidate_downstream(
                     run_dir,

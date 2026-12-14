@@ -65,7 +65,7 @@ def _resolve_repeat(step: ProcessStep, params: dict[str, str]) -> RepeatPolicy |
         raise ValueError(f"step '{step.id}': unknown repeat.condition variable {name!r}")
     if params[name] == expected:
         return policy
-    # Keep the same handoff and output checks on the single-pass path.
+    # Keep the same child steps and output checks on the single-pass path.
     return policy.model_copy(update={"max_iterations": 1, "max_duration_s": None, "deadline": None})
 
 

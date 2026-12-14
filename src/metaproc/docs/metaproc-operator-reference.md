@@ -585,8 +585,10 @@ A standalone `run-step` cannot advance a loop.
 The step’s `.state/tasks/<step>/repeat.yaml` records its original start time, successful
 iteration count, last counted attempt ID and, at completion, the stop reason.
 An absolute deadline is saved on first entry.
-An interrupted `after_each` handoff can resume from the same validated attempt.
-Check the handler error and resume the same run to retry the handoff.
+For a repeated composite, inspect the child steps under `<run>/<step>/` and resume the
+parent run. Metaproc reuses successful work within the interrupted pass.
+Select the entire composite when using `--only`. A decision’s optional `latest_start`
+stops admission after the recorded time, including after an outage.
 Files selected by `preserve_outputs` are copied into the configured run-relative
 directories before the next pass.
 An interruption after a result was committed but before the checkpoint was saved counts
@@ -603,7 +605,8 @@ With `--only`, those consumers wait until the next run that selects them.
 An explicit `--only <step> --force` still runs in isolation.
 A failed iteration resumes at the same number while time remains.
 Time spent paused counts against the duration.
-If the deadline has passed and the latest attempt failed, the loop fails.
+After expiry a composite can still finish dependent code steps for an admitted pass.
+If recovery requires a new root step or agent call, the loop fails.
 A result from an earlier attempt could refer to files the failed attempt changed.
 Inspect the attempt history before deciding how to recover.
 A forced rerun or a changed loop definition starts a fresh loop.
