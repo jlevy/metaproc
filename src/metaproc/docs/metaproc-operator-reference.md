@@ -584,6 +584,12 @@ A standalone `run-step` cannot advance a loop.
 
 The step’s `.state/tasks/<step>/repeat.yaml` records its original start time, successful
 iteration count, last counted attempt ID and, at completion, the stop reason.
+An absolute deadline is saved on first entry.
+An interrupted `after_each` handoff can resume from the same validated attempt.
+Check the handler error and resume the same run to retry the handoff.
+A forced rerun starts a new loop.
+Files selected by `preserve_outputs` are copied into the configured run-relative
+directories before the next pass.
 An interruption after a result was committed but before the checkpoint was saved counts
 that result once on resume if its outputs still validate and the recorded stop signal
 matches the current file.

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from pathlib import PurePath
 from typing import ClassVar, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -645,6 +646,14 @@ class ForEach(BaseModel):
 # ── ProcessStep (unified) ───────────────────────────────────────
 
 
+class RepeatDeadline(BaseModel):
+    """An absolute time in a JSON file produced before the first iteration."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(min_length=1)
+    extract: str = Field(min_length=1)
+
+
 class RepeatPolicy(BaseModel):
     """Sequential successful passes over one scalar step. Either limit can end the loop."""
 
@@ -653,11 +662,22 @@ class RepeatPolicy(BaseModel):
     max_iterations: int | None = Field(default=None, gt=0)
     max_duration_s: int | None = Field(default=None, gt=0)
     until: str | None = Field(default=None, min_length=1)
+    deadline: str | RepeatDeadline | None = None
+    after_each: str | None = Field(default=None, min_length=1)
+    preserve_outputs: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def bounded(self) -> RepeatPolicy:
-        if self.max_iterations is None and self.max_duration_s is None:
-            raise ValueError("repeat requires max_iterations or max_duration_s")
+        if self.deadline == "" or not (self.max_iterations or self.max_duration_s or self.deadline):
+            raise ValueError("repeat requires max_iterations, max_duration_s or deadline")
+        folders = list((self.preserve_outputs or {}).values())
+        if any(
+            not PurePath(d).parts or PurePath(d).anchor or ".." in PurePath(d).parts
+            for d in folders
+        ):
+            raise ValueError("repeat.preserve_outputs requires run-relative directories")
+        if len(set(map(PurePath, folders))) != len(folders):
+            raise ValueError("repeat.preserve_outputs requires distinct directories")
         return self
 
 
@@ -745,6 +765,18 @@ class ProcessStep(BaseModel):
         if self.repeat is not None:
             if self.mode not in {"agent", "code"} or self.for_each is not None:
                 raise ValueError(f"step '{self.id}': repeat requires a scalar agent or code step")
+            for name in self.repeat.preserve_outputs or {}:
+                port = self.outputs.get(name)
+                if (
+                    not port
+                    or not port.path
+                    or port.kind != "file"
+                    or port.optional
+                    or port.condition
+                ):
+                    raise ValueError(
+                        f"step '{self.id}': repeat.preserve_outputs requires a required, unconditional file output: {name}"
+                    )
             if self.repeat.until is not None:
                 signal = self.outputs.get(self.repeat.until)
                 if (

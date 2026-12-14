@@ -326,3 +326,138 @@ def test_compressed_decision_can_end_loop(tmp_path: Path) -> None:
     (tmp_path / "compress").touch()
     job.launch("--only", "refine")
     assert job.calls == "12"
+
+
+_HANDOFF = """\
+def handoff(context, step):
+    base = Path(context["RUNS_DIR"])
+    iteration = int(context["step.iteration"])
+    receipt = base / f"handoff-{iteration}"
+    if receipt.exists():
+        assert receipt.read_text() == context["step.attempt_id"]
+    receipt.write_text(context["step.attempt_id"])
+    assert context["step.deadline"] == "2026-01-01T00:05:00+00:00"
+    if (base / "interrupt").exists():
+        raise RuntimeError("handoff interrupted")
+    return iteration == 2
+"""
+
+
+def handoff_job(root: Path, monkeypatch: pytest.MonkeyPatch) -> Workflow:
+    monkeypatch.setattr(repeat, "_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    job = Workflow(
+        root,
+        '{deadline: {path: "{{run.dir}}/window.json", extract: end}, '
+        'preserve_outputs: {decision: drafts}, after_each: "handlers.py:handoff"}',
+    )
+    job.run.mkdir()
+    (job.run / "window.json").write_text('{"end":"2026-01-01T00:05:00Z"}')
+    (root / "handlers.py").write_text(_HANDLERS + _HANDOFF)
+    return job
+
+
+def test_handoff_retries_without_repeating_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = handoff_job(tmp_path, monkeypatch)
+    marker = tmp_path / "interrupt"
+    marker.touch()
+    job.launch(failure=True)
+    assert job.calls == "1"
+    job.launch("--only", "publish", failure=True)
+    marker.unlink()
+    job.launch()
+    job.launch()
+    assert job.calls == "12P"
+    first = (tmp_path / "handoff-1").read_text()
+    assert read_yaml_file(job.run / "drafts" / f"{first}.json")["value"] == 1
+    assert read_yaml_file(job.run / "final.json")["value"] == 2
+    assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "after_each"
+
+
+def test_deadline_survives_interrupted_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = handoff_job(tmp_path, monkeypatch)
+    interrupt_checkpoint(job, monkeypatch, 1)
+    assert job.calls == "1"
+    (job.run / "window.json").write_text('{"end":"2030-01-01T00:00:00Z"}')
+    monkeypatch.setattr(repeat, "_now", lambda: datetime(2026, 1, 1, 0, 5, tzinfo=UTC))
+    job.launch()
+    assert job.calls == "1P"
+    assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "deadline"
+
+
+def test_preservation_requires_fresh_output(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 2, preserve_outputs: {decision: drafts}}")
+    (tmp_path / "no-write").touch()
+    job.run.mkdir()
+    (job.run / "decision.json").write_text("{}")
+    job.launch(failure=True)
+    assert job.calls == "1"
+    assert not (job.run / "drafts").exists()
+    assert not (job.run / "final.json").exists()
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"deadline": ""},
+        {"max_iterations": 2, "preserve_outputs": {"missing": "drafts"}},
+        {"max_iterations": 2, "preserve_outputs": {"decision": "../outside"}},
+        {"max_iterations": 2, "preserve_outputs": {"decision": "/absolute"}},
+    ],
+)
+def test_invalid_handoff_policy(policy: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="repeat"):
+        ProcessStep.model_validate(
+            {
+                "id": "x",
+                "mode": "code",
+                "command": "true",
+                "repeat": policy,
+                "outputs": {"decision": {"path": "x.json", "kind": "file"}},
+            }
+        )
+
+
+def test_closed_or_naive_deadline_never_launches(tmp_path: Path) -> None:
+    for value in ("2000-01-01T00:00:00Z", "2099-01-01T00:00:00"):
+        job = Workflow(tmp_path, f'{{deadline: "{value}"}}')
+        job.launch(failure=True)
+        assert not (tmp_path / "calls").exists()
+
+
+def test_changed_output_blocks_publication(tmp_path: Path) -> None:
+    job = Workflow(tmp_path, "{max_iterations: 1, preserve_outputs: {decision: drafts}}")
+    job.launch("--only", "refine")
+    (job.run / "decision.json").write_text('{"value": "replacement"}')
+    job.launch("--only", "publish", failure=True)
+    assert job.calls == "1"
+    job.launch()
+    assert job.calls == "11P"
+
+
+def test_archive_collision_does_not_overwrite_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = handoff_job(tmp_path, monkeypatch)
+    interrupt_checkpoint(job, monkeypatch, 1)
+    (job.run / "drafts").mkdir()
+    archive = job.run / "drafts" / ((tmp_path / "handoff-1").read_text() + ".json")
+    archive.write_text("conflict")
+    job.launch(failure=True)
+    assert archive.read_text() == "conflict"
+    assert job.calls == "1"
+
+
+def test_invalid_handler_result_cannot_release_dependents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = handoff_job(tmp_path, monkeypatch)
+    (tmp_path / "handlers.py").write_text(
+        _HANDLERS + _HANDOFF.replace("return iteration == 2", "return 'false'")
+    )
+    job.launch(failure=True)
+    assert job.calls == "1"
+    assert not (job.run / "final.json").exists()

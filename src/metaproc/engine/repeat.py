@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +14,7 @@ from ruamel.yaml import YAMLError
 from metaproc.engine.placeholders import resolve_templates
 from metaproc.engine.validation import resolve_output_fpath
 from metaproc.errors import CLIError
-from metaproc.io import ArtifactPath, resolve_existing_artifact
+from metaproc.io import ArtifactPath, copyfile_atomic, resolve_existing_artifact
 from metaproc.io.state_io import (
     compute_item_dir,
     read_repeat_at,
@@ -21,6 +23,7 @@ from metaproc.io.state_io import (
     validate_result_attempt_identity_at,
     write_repeat_at,
 )
+from metaproc.models.authored import RepeatDeadline
 from metaproc.models.plan import ResolvedStep
 from metaproc.models.runtime import RepeatRecord, ResultRecord, StatusRecord
 from metaproc.paths import step_task_state_dir
@@ -30,16 +33,40 @@ class _Decision(BaseModel):
     done: StrictBool
 
 
-def decision_path(target: ResolvedStep, variables: dict[str, str]) -> Path | None:
+def _output_path(target: ResolvedStep, variables: dict[str, str], name: str) -> Path:
     """Use the same logical path and base directory as ordinary output validation."""
-    if target.repeat is None or target.repeat.until is None:
-        return None
-    template = target.outputs[target.repeat.until].path
+    template = target.outputs[name].path
     assert template is not None  # Checked by ProcessStep.
     return resolve_output_fpath(
         resolve_templates(template, variables),
         compute_item_dir(target.outputs, variables) or Path.cwd(),
     )
+
+
+def decision_path(target: ResolvedStep, variables: dict[str, str]) -> Path | None:
+    if target.repeat is None or target.repeat.until is None:
+        return None
+    return _output_path(target, variables, target.repeat.until)
+
+
+def _deadline(source: str | RepeatDeadline | None, variables: dict[str, str]) -> datetime | None:
+    if source is None:
+        return None
+    try:
+        if isinstance(source, str):
+            value = resolve_templates(source, variables)
+        else:
+            path = Path(resolve_templates(source.path, variables))
+            with ArtifactPath(resolve_existing_artifact(path)).open_binary() as stream:
+                value = json.load(stream)[source.extract]
+        instant = datetime.fromisoformat(value)
+        if instant.tzinfo is None:
+            raise ValueError("missing UTC offset")
+        return instant.astimezone(UTC)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise CLIError(
+            f"repeat.deadline requires an ISO timestamp with a UTC offset: {exc}"
+        ) from exc
 
 
 type DecisionStamp = tuple[int, int, int, int, int]
@@ -56,6 +83,64 @@ def decision_stamp(path: Path | None) -> DecisionStamp | None:
     except OSError as exc:
         raise CLIError(f"Cannot inspect repeat.until output {path}: {exc}") from exc
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def preservation_stamps(
+    target: ResolvedStep, variables: dict[str, str]
+) -> dict[str, tuple[Path, DecisionStamp | None]]:
+    """Check each retry independently, including retries internal to an adapter."""
+    if not target.repeat or not target.repeat.preserve_outputs:
+        return {}
+    paths = {key: _output_path(target, variables, key) for key in target.repeat.preserve_outputs}
+    return {key: (path, decision_stamp(path)) for key, path in paths.items()}
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def preserved_digests(
+    before: dict[str, tuple[Path, DecisionStamp | None]],
+) -> dict[str, str] | None:
+    digests = {}
+    for name, (path, stamp) in before.items():
+        if decision_stamp(path) == stamp:
+            raise CLIError(f"Attempt did not update preserved output {name}: {path}")
+        digests[name] = _digest(resolve_existing_artifact(path))
+    return digests or None
+
+
+def preserved_match(target: ResolvedStep, variables: dict[str, str], result: ResultRecord) -> bool:
+    """A replacement file cannot stand in for the result of a prior attempt."""
+    if not target.repeat or not target.repeat.preserve_outputs:
+        return True
+    try:
+        return all(
+            _digest(resolve_existing_artifact(_output_path(target, variables, name)))
+            == (result.repeat_digests or {}).get(name)
+            for name in target.repeat.preserve_outputs
+        )
+    except OSError:
+        return False
+
+
+def _preserve(
+    target: ResolvedStep, variables: dict[str, str], run_dir: Path, result: ResultRecord
+) -> None:
+    """Publish one atomic copy per attempt, leaving the live output usable on interruption."""
+    assert target.repeat and result.attempt_id
+    for name, directory in (target.repeat.preserve_outputs or {}).items():
+        source = resolve_existing_artifact(_output_path(target, variables, name))
+        folder = run_dir / directory
+        dest = folder / f"{result.attempt_id}{source.suffix}"
+        if not folder.resolve().is_relative_to(run_dir.resolve()) or dest.is_symlink():
+            raise CLIError(f"Invalid repeat archive path: {dest}")
+        expected = (result.repeat_digests or {})[name]
+        if not dest.exists():
+            copyfile_atomic(source, dest, make_parents=True)
+        if _digest(dest) != expected:
+            raise CLIError(f"Archived output differs from validated attempt: {dest}")
 
 
 def _read_decision(path: Path) -> bool:
@@ -99,7 +184,12 @@ def _checkpoint(state_dir: Path) -> RepeatRecord | None:
 
 
 def repeat_finished(
-    state_dir: Path, status: StatusRecord | None, *, decision: Path | None = None
+    state_dir: Path,
+    status: StatusRecord | None,
+    *,
+    decision: Path | None = None,
+    target: ResolvedStep | None = None,
+    variables: dict[str, str] | None = None,
 ) -> bool:
     """An intermediate successful attempt cannot satisfy a downstream dependency."""
     if status is None or status.state != "completed" or not status.attempt_id:
@@ -121,6 +211,7 @@ def repeat_finished(
         and status.step_id == record.step_id == result.step_id
         and status.run_id == record.run_id == result.run_id
         and decision_matches(decision, result)
+        and (target is None or preserved_match(target, variables or {}, result))
     )
 
 
@@ -149,6 +240,8 @@ async def run_repeated(
     run_dir: Path,
     run_id: str,
     step_hash: str,
+    variables: dict[str, str],
+    after_each: Callable[[dict[str, str]], Awaitable[bool]] | None,
     outputs_valid: Callable[[ResultRecord], bool],
     execute: Callable[[int], Awaitable[bool]],
     progress: Callable[[str], None],
@@ -163,7 +256,11 @@ async def run_repeated(
     if record is None or record.step_hash != step_hash or record.stop_reason:
         # Forced or invalidated steps and completed steps with missing outputs start afresh.
         record = RepeatRecord(
-            run_id=run_id, step_id=target.step_id, step_hash=step_hash, started_at=_now()
+            run_id=run_id,
+            step_id=target.step_id,
+            step_hash=step_hash,
+            started_at=_now(),
+            deadline=_deadline(policy.deadline, variables),
         )
         write_repeat_at(state_dir, record)
         result = None
@@ -173,7 +270,7 @@ async def run_repeated(
         result = _success(state_dir, record)
         if result is not None:
             validate_result_attempt_identity_at(state_dir, result)
-            if not outputs_valid(result):
+            if not outputs_valid(result) or not preserved_match(target, variables, result):
                 result = None
 
     while True:
@@ -185,17 +282,33 @@ async def run_repeated(
             elif policy.max_iterations is not None and record.completed >= policy.max_iterations:
                 record.stop_reason = "max_iterations"
 
-        elapsed = (_now() - record.started_at).total_seconds()
-        if (
-            not record.stop_reason
-            and policy.max_duration_s is not None
-            and elapsed >= policy.max_duration_s
+        # The handler is replayable by attempt ID. A restart before the next launch
+        # must refresh its decision, without charging for another successful pass.
+        if result and after_each:
+            assert result.attempt_id
+            bindings = {
+                **variables,
+                "step.iteration": str(record.completed),
+                "step.attempt_id": result.attempt_id,
+            }
+            if record.deadline:
+                bindings["step.deadline"] = record.deadline.isoformat()
+            if await after_each(bindings) and not record.stop_reason:
+                record.stop_reason = "after_each"
+            if not preserved_match(target, variables, result):
+                raise CLIError("repeat.after_each changed a preserved output")
+
+        now = _now()
+        elapsed = (now - record.started_at).total_seconds()
+        expired = record.deadline is not None and now >= record.deadline
+        if not record.stop_reason and (
+            expired or (policy.max_duration_s is not None and elapsed >= policy.max_duration_s)
         ):
             if not result:
                 raise CLIError(
                     f"Step '{target.step_id}': repeat deadline elapsed without a current successful result"
                 )
-            record.stop_reason = "max_duration_s"
+            record.stop_reason = "deadline" if expired else "max_duration_s"
 
         if result:
             write_repeat_at(state_dir, record)
@@ -204,6 +317,9 @@ async def run_repeated(
                 f"  Step '{target.step_id}': stopped after {record.completed} iterations ({record.stop_reason})"
             )
             return True
+
+        if result and policy.preserve_outputs:
+            _preserve(target, variables, run_dir, result)
 
         iteration = record.completed + 1
         progress(f"  Step '{target.step_id}': iteration {iteration}")

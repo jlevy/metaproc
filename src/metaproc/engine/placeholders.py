@@ -258,6 +258,11 @@ def validate_spec_placeholders(
     for name, decl in spec.outputs.items():
         _check(decl.path, f"process output '{name}'")
     for step in spec.steps:
+        if step.repeat and (deadline := step.repeat.deadline):
+            _check(
+                deadline if isinstance(deadline, str) else deadline.path,
+                f"step '{step.id}' repeat deadline",
+            )
         _check(
             step.prompt_prefix, f"step '{step.id}' prompt_prefix", repeated=step.repeat is not None
         )

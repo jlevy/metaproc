@@ -9,9 +9,8 @@ sub-process ``uses:`` references) and, for each step with ``mode: code`` and a
 - the signature accepts at least two required positional parameters (the
   ``context`` and ``step`` adapter contract).
 
-Steps that use ``command:`` (shell) instead of ``handler:`` are not validated
-here — only true code handlers are in scope. ``mode: agent``/``manual``/
-``composite`` steps are skipped (composite descents happen via the spec walk).
+The walk also checks ``repeat.after_each`` handlers on code and agent steps.
+It does not execute or validate shell commands.
 
 Exit code 0 if every handler resolves; non-zero with per-failure lines on
 stderr otherwise. Distinct from ``metaproc check-headers``, which validates
@@ -67,11 +66,15 @@ def check_handlers(
         process_vars = expand_process_vars(spec, {})
 
         for step in spec.steps:
-            if step.mode == "code" and step.handler:
+            handlers = [
+                step.handler if step.mode == "code" else None,
+                step.repeat.after_each if step.repeat else None,
+            ]
+            for handler in filter(None, handlers):
                 checked += 1
                 try:
-                    resolve_code_handler(step.handler, process_root)
-                    out.data(f"  ok    handler  {label}:{step.id}: {step.handler}")
+                    resolve_code_handler(handler, process_root)
+                    out.data(f"  ok    handler  {label}:{step.id}: {handler}")
                 except (
                     ValueError,
                     TypeError,
@@ -80,7 +83,7 @@ def check_handlers(
                     FileNotFoundError,
                 ) as e:
                     first_line = str(e).splitlines()[0]
-                    out.data(f"  FAIL  handler  {label}:{step.id}: {step.handler}: {first_line}")
+                    out.data(f"  FAIL  handler  {label}:{step.id}: {handler}: {first_line}")
                     errors.append(f"{path}:{step.id}: {first_line}")
 
             # Descend into composite sub-processes so nested handlers are

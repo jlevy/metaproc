@@ -838,7 +838,8 @@ steps:
       draft: {ref: refine.decision}
 ```
 
-At least one positive integer bound is required.
+Supply a positive integer `max_iterations` or `max_duration_s`, an absolute `deadline`,
+or a combination of these bounds.
 The first bound reached ends the loop.
 The optional `until` names a required, unconditional JSON file output.
 Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
@@ -856,8 +857,49 @@ Use `{{step.iteration}}` in the prompt or step environment and
 `context["step.iteration"]` in a Python handler.
 The value is a decimal string starting at one.
 Keep the declared output paths stable.
-A workflow that needs previous versions can save a separate copy for each iteration.
-The loop records attempt history and progress, without copying the workspace.
+
+### Handing off an iteration
+
+Use `after_each` when a trusted code handler needs to refresh the next pass’s inputs or
+decide whether to stop.
+For example, a reviewer can update a shared index before the next draft.
+The step below reads its deadline from a file written by `prepare`.
+
+```yaml
+- id: draft
+  mode: agent
+  needs: [prepare]
+  prompt_prefix: "Write the next draft to {{run.dir}}/draft.json."
+  repeat:
+    deadline: {path: "{{run.dir}}/window.json", extract: end}
+    after_each: "handlers.py:review"
+    preserve_outputs: {draft: previous}
+  outputs:
+    draft: {path: "{{run.dir}}/draft.json", kind: file, format: json}
+```
+
+An absolute `deadline` accepts an ISO timestamp with an offset, a template resolving to
+one, or a JSON file path and a top-level field as above.
+Metaproc saves the resolved deadline at loop entry.
+It checks the deadline before the first pass and after each handoff, including on
+resume. If time expires without a valid current result, dependent steps remain blocked.
+
+The handler takes `(context, step)` like a code step.
+It runs after a validated result, including the final one.
+Return `True` to stop or `False` to allow another pass if the bounds permit.
+Read `context["step.iteration"]`, `context["step.attempt_id"]` and, for an absolute
+deadline, `context["step.deadline"]` (UTC). Key updates by attempt ID. If interrupted
+before the next attempt starts, the handler may run again for the same result.
+A failed handler blocks progress until a successful resume.
+
+`preserve_outputs` maps required file outputs to distinct run-relative directories.
+Before another pass, Metaproc copies each file to its directory under the successful
+attempt ID with the file extension.
+The working file stays available.
+Each attempt must rewrite it.
+The handler must leave it intact.
+Metaproc checks the recorded SHA-256 on recovery and refuses a conflicting archive.
+Only selected files are copied.
 
 `max_duration_s` starts when the step first enters the loop.
 It controls admission of the next iteration.

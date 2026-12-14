@@ -179,6 +179,8 @@ from metaproc.engine.repeat import (
     decision_matches,
     decision_path,
     decision_stamp,
+    preservation_stamps,
+    preserved_digests,
     repeat_decision,
     repeat_finished,
     run_repeated,
@@ -2476,6 +2478,8 @@ def _is_step_completed(
             paths_mod.step_task_state_dir(run_dir, step_id),
             record,
             decision=decision_path(step, variables or {}),
+            target=step,
+            variables=variables,
         )
     ):
         return False
@@ -2781,6 +2785,7 @@ async def _execute_code_step(
     artifact_dir = compute_item_dir(effective_outputs, variables)
     decision = decision_path(target, variables)
     before_decision = decision_stamp(decision)
+    before_outputs = preservation_stamps(target, variables)
 
     state_dir.mkdir(parents=True, exist_ok=True)
     item_record = {"step": step_id}
@@ -2966,6 +2971,7 @@ async def _execute_code_step(
 
     output_paths = resolve_record_output_paths(effective_outputs, variables)
     done = repeat_decision(decision, before_decision)
+    digests = preserved_digests(before_outputs)
     completed = mark_completed_at(state_dir, running_record=running_record)
     write_result_at(
         state_dir,
@@ -2977,6 +2983,7 @@ async def _execute_code_step(
             validated=True,
             outputs=output_paths,
             repeat_done=done,
+            repeat_digests=digests,
             published_at=_now_iso(),
             step_hash=step_hash,
             item_inputs=item_inputs,
@@ -3779,6 +3786,7 @@ async def _execute_agent_step(
                 raise CLIError(error)
         while True:
             before_decision = decision_stamp(decision)
+            before_outputs = preservation_stamps(target, step_vars)
             # Reset per attempt: an anomaly accepted on an attempt that went on to fail
             # describes that attempt, not the retry that replaced it.
             accepted_anomalies: list[str] = []
@@ -4332,6 +4340,7 @@ async def _execute_agent_step(
 
     output_paths = resolve_record_output_paths(effective_outputs, step_vars)
     done = repeat_decision(decision, before_decision)
+    digests = preserved_digests(before_outputs)
     completed = mark_completed_at(
         state_dir, running_record=running_record, anomalies=accepted_anomalies
     )
@@ -4345,6 +4354,7 @@ async def _execute_agent_step(
             validated=True,
             outputs=output_paths,
             repeat_done=done,
+            repeat_digests=digests,
             published_at=_now_iso(),
             step_hash=step_hash,
         ),
@@ -6411,8 +6421,33 @@ async def _orchestrate(
         if target.repeat is None:
             success = await execute()
         else:
+            handoff = target.repeat.after_each
+            handler = (
+                cast(
+                    Callable[[StepContext, ProcessStep], object],
+                    resolve_code_handler(handoff, process_dir),
+                )
+                if handoff
+                else None
+            )
+
+            async def after_each(bindings: dict[str, str]) -> bool:
+                assert handler is not None
+                context = StepContext(
+                    bindings, cancel_requested=execution_context.cancellation_event.is_set
+                )
+                step = step_def.model_copy(
+                    deep=True, update={"inputs": target.inputs, "outputs": target.outputs}
+                )
+                done = await _run_sync(execution_context, partial(handler, context, step))
+                if not isinstance(done, bool):
+                    raise CLIError(f"repeat.after_each '{handoff}' must return a boolean")
+                return done
+
             success = await run_repeated(
                 target,
+                variables=variables,
+                after_each=after_each if handoff else None,
                 run_dir=run_dir,
                 run_id=run_id,
                 step_hash=fingerprint_step(target),
