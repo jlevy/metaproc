@@ -605,6 +605,31 @@ def test_int_or_none_non_finite_and_strict_scope_slot_liveness() -> None:
         is None
     )
 
+    # Remote or malformed owner_pid must fail closed (None), never dead (False).
+    for bad_owner in (None, "not-a-pid", float("nan"), True):
+        remote_malformed: dict[str, object] = {
+            "owner_host": "other-host.example",
+            "owner_boot_id": "other-boot",
+            "owner_pidns": None,
+            "owner_pid": bad_owner,
+            "owner_create_time": None,
+        }
+        assert (
+            ha._slot_process_liveness(
+                remote_malformed,
+                pid_key="owner_pid",
+                create_time_key="owner_create_time",
+            )
+            is None
+        )
+
+    # Unbounded acquire_timeout_s=None keeps at least default timeout + quarantine retention.
+    unbounded_gate = HostAdmissionGate(root_dir=None, limit=1, acquire_timeout_s=None)
+    assert (
+        unbounded_gate._quarantine_retention_s()
+        >= DEFAULT_HOST_ADMISSION_TIMEOUT_S + SLOT_QUARANTINE_RETENTION_S
+    )
+
 
 def test_stalled_creator_create_only_init_never_admits_two_holders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -473,10 +473,7 @@ def _slot_process_liveness(
     lenient local probing for backward compatibility.
     """
     raw_pid = payload.get(pid_key)
-    if raw_pid is None:
-        return False
-    pid: object = raw_pid if isinstance(raw_pid, bool) else _int_or_none(raw_pid)
-    if pid is None:
+    if raw_pid is None and pid_key == "child_pid":
         return False
 
     has_scope = "owner_host" in payload
@@ -487,6 +484,11 @@ def _slot_process_liveness(
     raw_pidns = payload.get("owner_pidns")
     owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
 
+    pid: object = (
+        None
+        if raw_pid is None
+        else (raw_pid if isinstance(raw_pid, bool) else _int_or_none(raw_pid))
+    )
     return probe_process_liveness(
         pid=pid,
         host=owner_host,
@@ -526,7 +528,12 @@ class HostAdmissionGate:
         self._last_contention_prune_mono: float | None = None
 
     def _quarantine_retention_s(self) -> float:
-        timeout_s = max(0.0, self.acquire_timeout_s or 0.0)
+        timeout_s = max(
+            0.0,
+            self.acquire_timeout_s
+            if self.acquire_timeout_s is not None
+            else DEFAULT_HOST_ADMISSION_TIMEOUT_S,
+        )
         return max(SLOT_QUARANTINE_RETENTION_S, timeout_s + SLOT_QUARANTINE_RETENTION_S)
 
     async def acquire(

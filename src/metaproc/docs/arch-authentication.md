@@ -6,7 +6,7 @@ status: Draft — partial currency notice below
 ---
 # Architecture: Authentication and Credentials
 
-**Date:** 2026-04-21 (last updated 2026-11-21) **Status:** Draft — partial currency
+**Date:** 2026-04-21 (last updated 2026-12-14) **Status:** Draft — partial currency
 notice below
 
 ## Currency notice (2026-04-28)
@@ -1445,8 +1445,8 @@ is eliminated.
   via `METAPROC_AUTH_POOL_LOCK_DIR` for cross-host coordination on a shared filestore
   mount.
 - `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` overrides the wait timeout (default 300s).
-- Stale-after auto-reclaim (10 min) keeps a crashed dispatch from permanently blocking
-  the label.
+- Fail-closed scoped dead-owner liveness reclamation clears locks left by crashed local
+  dispatches without evicting live long-running dispatches by age.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).
