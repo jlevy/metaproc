@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from metaproc.cli import app
 from metaproc.engine import repeat
 from metaproc.engine.dep_state import compute_step_state, infer_dep_states
 from metaproc.engine.run_status import scan_step_progress
+from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file
 from metaproc.io.state_io import read_attempt_history_at, write_repeat_at
 from metaproc.models.authored import ProcessStep
@@ -99,7 +101,7 @@ class Workflow:
             ],
         )
         assert (result.exit_code != 0) == failure, (result.output, result.exception)
-        return result.output or str(result.exception)
+        return f"{result.output}\n{result.exception}" if result.exception else result.output
 
     @property
     def calls(self) -> str:
@@ -404,6 +406,77 @@ def test_composite_resumes_failed_review_without_repeating_draft(tmp_path: Path)
     assert read_yaml_file(job.run / "drafts" / f"{drafts[0].attempt_id}.json")["value"] == 1
     assert read_yaml_file(job.run / "final.json")["value"] == 2
     assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "until"
+
+
+@pytest.mark.parametrize("damage", ["missing", "replaced", "decision", "receipt"])
+def test_counted_pass_requires_recoverable_evidence_before_advancing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    job = composite_job(tmp_path)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    (tmp_path / "cutoff").write_text((start + timedelta(minutes=2)).isoformat())
+    monkeypatch.setattr(repeat, "_now", lambda: start)
+
+    def interrupt(*args: object, **kwargs: object) -> None:
+        raise OSError("interrupted before archive copy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repeat, "copyfile_atomic", interrupt)
+        assert "interrupted before archive copy" in job.launch(failure=True)
+    assert read_yaml_file(job.task / "repeat.yaml")["completed"] == 1
+    path = {
+        "decision": job.run / "refine/stop.json",
+        "receipt": job.task / "result.yaml",
+    }.get(damage, job.run / "decision.json")
+    original = path.read_bytes()
+    if damage in {"missing", "receipt"}:
+        path.unlink()
+    else:
+        path.write_text('{"done":false,"value":99}')
+    if damage == "decision":
+        monkeypatch.setattr(repeat, "_now", lambda: start + timedelta(minutes=3))
+    assert "Cannot recover counted iteration" in job.launch(failure=True)
+    assert job.calls == "1"
+    assert not (job.run / "final.json").exists()
+    path.write_bytes(original)
+    job.launch()
+    if damage == "decision":
+        assert job.calls == "1P"
+        assert read_yaml_file(job.task / "repeat.yaml")["stop_reason"] == "latest_start"
+    else:
+        assert job.calls == "12P"
+        (archived,) = (job.run / "drafts").glob("*.json")
+        assert read_yaml_file(archived)["value"] == 1
+
+
+def test_child_prompt_edit_replaces_completed_loop_and_consumer(tmp_path: Path) -> None:
+    job = composite_job(tmp_path)
+    prompt = tmp_path / "draft.md"
+    prompt.write_text("original")
+    (tmp_path / "pass.process.md").write_text(
+        _PASS.replace(
+            "  steps:", "  deps:\n    brief: {path: ./draft.md, as: path}\n  steps:"
+        ).replace(
+            "      handler: handlers.py:refine",
+            "      handler: handlers.py:refine\n      prompt_paths: [deps.brief]",
+        )
+    )
+    job.launch()
+    job.launch()
+    assert job.calls == "12P"
+    prompt.write_text("revised")
+    job.launch("--only", "publish", failure=True)
+    job.launch()
+    job.launch()
+    assert job.calls == "12P12P"
+
+
+@pytest.mark.parametrize("cutoff", [90, "90", "2026-01-01T00:00:00"])
+def test_latest_start_requires_iso_time_with_offset(tmp_path: Path, cutoff: int | str) -> None:
+    path = tmp_path / "signal.json"
+    path.write_text(json.dumps({"done": False, "latest_start": cutoff}))
+    with pytest.raises(CLIError, match="latest_start"):
+        repeat.repeat_decision(path, None)
 
 
 @pytest.mark.parametrize("expire", ["deadline", "latest_start"])

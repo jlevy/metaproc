@@ -987,14 +987,15 @@ def test_a_composite_child_scope_holds_the_inputs_it_binds(tmp_path: Path) -> No
     assert _state_files(scope) == child_state
 
 
+@pytest.mark.parametrize("repeated", [False, True])
 def test_a_child_binding_holds_under_a_parent_value_the_parent_only_records(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    repeated: bool,
 ) -> None:
     """A parent that records a value still cannot move it inside a child that binds it.
 
-    A scalar composite is re-entered on every resume so its child DAG can be walked, so
-    the child scope compares its bindings on every resume that reaches the step. The
+    A completed loop must check the same bindings as an ordinary composite. The
     root records the parent's change, as the parent's own policy says; the composite
     step then fails with the child's refusal before the scope is touched, and the run
     does not continue under the new value.
@@ -1013,6 +1014,12 @@ def test_a_child_binding_holds_under_a_parent_value_the_parent_only_records(
             as_of: {param: AS_OF, as: string}
             """,
     )
+    if repeated:
+        parent.write_text(
+            parent.read_text().replace(
+                "      mode: composite", "      mode: composite\n      repeat: {max_iterations: 2}"
+            )
+        )
     runs_dir = tmp_path / "runs"
     run_id = "composite-recorded"
     run_dir = runs_dir / run_id

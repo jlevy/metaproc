@@ -65,6 +65,7 @@ from metaproc.commands.helpers import (
     parse_step_variant_args,
     parse_var_args,
     recorded_step_variants,
+    refuse_changed_input_bindings,
     require_runtime_runs_dir,
     resolve_gcp_worker_runs_dir,
     resolve_process_path,
@@ -252,6 +253,7 @@ from metaproc.io.state_io import (
     mark_failed_synthetic_at,
     mark_running_at,
     read_manual_ack_at,
+    read_repeat_at,
     read_result_at,
     read_run_plan,
     read_status_at,
@@ -497,8 +499,20 @@ class RunPoolOwner:
             await self.pool.shutdown()
 
 
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _PlanningProfiles:
+    """Child planning also runs before an executor exists, to check omitted ancestors."""
+
+    profile_files: tuple[Path, ...]
+    recorded_profiles: Mapping[str, ExecutionProfile] = dataclasses.field(
+        default_factory=dict[str, ExecutionProfile]
+    )
+    namespace_default_models: Mapping[str, str] | None = None
+    profile_model_overrides: Mapping[str, str] = dataclasses.field(default_factory=dict[str, str])
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
-class RunExecutionContext:
+class RunExecutionContext(_PlanningProfiles):
     """Run-owned policy and execution references shared by every scope.
 
     `cancellation_event` reflects cooperative asyncio cancellation, including the first
@@ -512,7 +526,6 @@ class RunExecutionContext:
     num_workers: int
     machine_type: str
     spot: bool
-    profile_files: tuple[Path, ...]
     skip_steps: frozenset[str]
     force: bool
     only_scope_step: tuple[str, ...] | None
@@ -529,14 +542,6 @@ class RunExecutionContext:
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
     finish_pass_only: bool = False
-    # What a resume's run-config.yaml records for planning composite children and
-    # deriving step namespaces: the removed profiles the run used, and the adapter
-    # defaults its derived namespaces compare against (`_ResumePlanRecord`).
-    recorded_profiles: Mapping[str, ExecutionProfile] = dataclasses.field(
-        default_factory=dict[str, ExecutionProfile]
-    )
-    namespace_default_models: Mapping[str, str] | None = None
-    profile_model_overrides: Mapping[str, str] = dataclasses.field(default_factory=dict[str, str])
 
     @classmethod
     def create(
@@ -2438,6 +2443,7 @@ def _is_step_completed(
     is_fan_out: bool = False,
     step: ResolvedStep | None = None,
     expected_run_id: str | None = None,
+    child_current: Callable[[ResolvedStep, int], bool] | None = None,
 ) -> bool:
     """Check if a step has completed.
 
@@ -2552,6 +2558,9 @@ def _is_step_completed(
                     current,
                 )
                 return False
+    if step and step.repeat and step.mode == "composite":
+        checkpoint = read_repeat_at(paths_mod.step_task_state_dir(run_dir, step_id))
+        return bool(checkpoint and child_current and child_current(step, checkpoint.completed))
     return True
 
 
@@ -2716,6 +2725,7 @@ def _verify_ancestors(
     variables: dict[str, str],
     *,
     expected_run_id: str | None = None,
+    child_current: Callable[[ResolvedStep, int], bool] | None = None,
 ) -> list[str]:
     """Verify omitted ancestors of active steps have completed.
 
@@ -2748,6 +2758,7 @@ def _verify_ancestors(
                     is_fan_out=dep_is_fan_out,
                     step=dep_target,
                     expected_run_id=expected_run_id,
+                    child_current=child_current,
                 ):
                     # Check override before recording the error
                     if overrides_doc is not None and is_step_overridden(
@@ -4410,6 +4421,42 @@ async def _execute_agent_step(
     return True
 
 
+def _repeat_child_current(
+    target: ResolvedStep,
+    iteration: int,
+    *,
+    spec: ProcessSpec,
+    variables: dict[str, str],
+    run_dir: Path,
+    run_id: str,
+    scope_path: tuple[str, ...],
+    profiles: _PlanningProfiles,
+    scope_execution_profile: str | None,
+) -> bool:
+    """Compare the same pass with its saved plan without replacing any child evidence."""
+    child = _prepare_composite_scope(
+        step_def=next(s for s in spec.steps if s.id == target.step_id),
+        target=target,
+        variables={**variables, "step.iteration": str(iteration)},
+        run_dir=run_dir,
+        run_id=run_id,
+        scope_path=scope_path,
+        execution_context=profiles,
+        scope_execution_profile=scope_execution_profile,
+        announce=False,
+        out=None,
+        check_only=True,
+    )
+    prior = read_run_plan(child.identity.run_dir)
+    return (
+        prior is not None
+        and prior.run_id == child.identity.record_id
+        and tuple(prior.scope_path) == child.identity.scope_path
+        and {step.step_id: step.fingerprint for step in prior.steps}
+        == {step.step_id: fingerprint_step(step) for step in child.plan.steps}
+    )
+
+
 def _prepare_composite_scope(
     *,
     step_def: ProcessStep,
@@ -4418,11 +4465,12 @@ def _prepare_composite_scope(
     run_dir: Path,
     run_id: str,
     scope_path: tuple[str, ...],
-    execution_context: RunExecutionContext,
+    execution_context: _PlanningProfiles,
     scope_execution_profile: str | None,
     mapped_item_key: str | None = None,
     announce: bool,
     out: Any,
+    check_only: bool = False,
 ) -> _PreparedCompositeScope:
     """Resolve one child scope through the same identity and planning path."""
     step_id = step_def.id
@@ -4497,6 +4545,21 @@ def _prepare_composite_scope(
     if profile_pinned and child_plan.artifact_namespace:
         child_vars.setdefault("ARTIFACT_NAMESPACE", child_plan.artifact_namespace)
         child_vars.setdefault("VARIANT", child_plan.artifact_namespace)
+    prepared = _PreparedCompositeScope(
+        spec=child_spec,
+        process_path=child_spec_path,
+        process_dir=child_process_dir,
+        plan=child_plan,
+        variables=child_vars,
+        identity=child_identity,
+        execution_profile=child_execution_profile,
+    )
+    if check_only:
+        refuse_changed_input_bindings(
+            child_identity.run_dir, child_spec, child_vars, launch=f"Step '{step_id}'"
+        )
+        return prepared
+
     # The scope's bound inputs are checked before its first write, the plan below. A
     # scope that has published a plan has been entered before; one that has not is
     # entered for the first time and binds its inputs now.
@@ -4519,15 +4582,7 @@ def _prepare_composite_scope(
         variables=child_vars,
     )
 
-    return _PreparedCompositeScope(
-        spec=child_spec,
-        process_path=child_spec_path,
-        process_dir=child_process_dir,
-        plan=child_plan,
-        variables=child_vars,
-        identity=child_identity,
-        execution_profile=child_execution_profile,
-    )
+    return prepared
 
 
 async def _execute_composite_step(
@@ -6331,9 +6386,25 @@ async def _orchestrate(
         if selection is not None
         else {step.step_id for step in plan.steps}
     )
+    child_current = partial(
+        _repeat_child_current,
+        spec=spec,
+        variables=variables,
+        run_dir=run_dir,
+        run_id=run_id,
+        scope_path=scope_path,
+        profiles=execution_context,
+        scope_execution_profile=scope_execution_profile,
+    )
     if selection is not None or batch_paths:
         errors = _verify_ancestors(
-            run_dir, plan, selected_ids, spec, variables, expected_run_id=run_id
+            run_dir,
+            plan,
+            selected_ids,
+            spec,
+            variables,
+            expected_run_id=run_id,
+            child_current=child_current,
         )
         if errors:
             raise CLIError(
@@ -6512,9 +6583,10 @@ async def _orchestrate(
                 run_dir=run_dir,
                 run_id=run_id,
                 step_hash=fingerprint_step(target),
-                outputs_valid=lambda result: (
+                outputs_valid=lambda result, iteration: (
                     not _declared_output_errors(target.outputs, variables, run_dir)
                     and outputs_match(target, variables, result)
+                    and (target.mode != "composite" or child_current(target, iteration))
                 ),
                 execute=execute,
                 progress=out.progress,
@@ -6701,6 +6773,7 @@ async def _orchestrate(
                     is_fan_out=target.fan_out is not None,
                     step=target,
                     expected_run_id=run_id,
+                    child_current=child_current,
                 )
             ):
                 completed_entry: dict[str, Any] = {
@@ -7813,6 +7886,21 @@ def run_process_command(
             spec,
             variables,
             expected_run_id=run_id,
+            child_current=partial(
+                _repeat_child_current,
+                spec=spec,
+                variables=variables,
+                run_dir=run_dir,
+                run_id=run_id,
+                scope_path=(),
+                profiles=_PlanningProfiles(
+                    profile_files=tuple(profile_files),
+                    recorded_profiles=resume_record.recorded_profiles,
+                    namespace_default_models=resume_record.namespace_default_models,
+                    profile_model_overrides=profile_model_overrides,
+                ),
+                scope_execution_profile=variant or None,
+            ),
         )
         if errors:
             raise CLIError(

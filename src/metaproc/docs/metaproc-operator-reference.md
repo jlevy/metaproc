@@ -587,10 +587,20 @@ iteration count, last counted attempt ID and, at completion, the stop reason.
 An absolute deadline is saved on first entry.
 For a repeated composite, inspect the child steps under `<run>/<step>/` and resume the
 parent run. Metaproc reuses successful work within the interrupted pass.
+Before reusing a completed composite, Metaproc checks the child’s bound inputs and
+compares its current plan with the one recorded for that pass.
+An input bound with `on_change: new_run` still requires a new run if its value changes.
+Editing a referenced child prompt reruns the loop and its downstream steps.
 Select the entire composite when using `--only`. A decision’s optional `latest_start`
 stops admission after the recorded time, including after an outage.
+Supply an ISO timestamp with a UTC offset.
+Numeric durations are invalid.
 Files selected by `preserve_outputs` are copied into the configured run-relative
 directories before the next pass.
+If a run stops between counting a pass and starting the next one, resume verifies that
+pass before it can advance.
+If the result or its protected files are missing or changed, restore the validated files
+and resume. The original cutoff still applies.
 An interruption after a result was committed but before the checkpoint was saved counts
 that result once on resume if its outputs still validate and the recorded stop signal
 matches the current file.
@@ -634,8 +644,8 @@ When the outcome digest differs, the orchestrator:
    `Step '<step>': collected input '<input>' from '<mapped step>' changed since the step last ran — invalidated: <steps>`.
 
 The comparison is by content, never modification time.
-Every composite and mapped step is re-entered on resume, and re-entering a consumer
-rewrites its documents, so an unchanged resume reuses everything.
+Ordinary composites and mapped steps are re-entered on resume, and re-entering a
+consumer rewrites its documents, so an unchanged resume reuses everything.
 A fan-in document keeps each item’s full error, including the attempt log path it names
 (`(traceback: <path>.log)` or `; log: <path>.log`), so a consumer reading a failure can
 open its evidence. An item that fails again rewrites the document with its new attempt’s

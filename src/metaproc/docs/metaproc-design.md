@@ -898,6 +898,9 @@ Each pass uses the same child workspace, logs and attempt history.
 A new pass changes the child fingerprints.
 If review fails, resuming that pass can reuse the validated draft and retry just the
 review. Dependents of the composite wait for the final pass.
+To reuse a completed pass, Metaproc resolves the child again with that pass’s iteration
+number and checks its input bindings and recorded step fingerprints, including prompt
+contents. This check leaves the child’s saved plan and attempts untouched.
 Select the whole loop with `--only refine`.
 
 An absolute `deadline` accepts an ISO timestamp with an offset, a template resolving to
@@ -921,6 +924,8 @@ attempt ID with the file extension.
 The working file stays available.
 Each attempt must rewrite it.
 Metaproc checks the recorded SHA-256 on recovery and refuses a conflicting archive.
+If the last counted pass still owns the workspace, a missing or invalid result blocks
+the next pass until the validated files are restored.
 Only selected files are copied.
 
 `max_duration_s` starts when the step first enters the loop.

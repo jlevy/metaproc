@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pydantic import AwareDatetime, BaseModel, StrictBool
+from pydantic import BaseModel, StrictBool, field_validator
 from ruamel.yaml import YAMLError
 
 from metaproc.engine.placeholders import resolve_templates
@@ -29,9 +29,24 @@ from metaproc.models.runtime import RepeatRecord, ResultRecord, StatusRecord
 from metaproc.paths import step_task_state_dir
 
 
+def _iso_instant(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("expected an ISO timestamp with a UTC offset")
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo is None:
+        raise ValueError("missing UTC offset")
+    return instant.astimezone(UTC)
+
+
 class _Decision(BaseModel):
     done: StrictBool
-    latest_start: AwareDatetime | None = None
+    latest_start: datetime | None = None
+
+    @field_validator("latest_start", mode="before")
+    @classmethod
+    def _parse_cutoff(cls, value: object) -> datetime | None:
+        # Datetime coercion would accept a duration such as 90 as Unix time.
+        return None if value is None else _iso_instant(value)
 
 
 def _output_path(target: ResolvedStep, variables: dict[str, str], name: str) -> Path:
@@ -59,10 +74,7 @@ def _deadline(source: str | RepeatDeadline | None, variables: dict[str, str]) ->
             path = Path(resolve_templates(source.path, variables))
             with ArtifactPath(resolve_existing_artifact(path)).open_binary() as stream:
                 value = json.load(stream)[source.extract]
-        instant = datetime.fromisoformat(value)
-        if instant.tzinfo is None:
-            raise ValueError("missing UTC offset")
-        return instant.astimezone(UTC)
+        return _iso_instant(value)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise CLIError(
             f"repeat.deadline requires an ISO timestamp with a UTC offset: {exc}"
@@ -340,7 +352,7 @@ async def run_repeated(
     run_id: str,
     step_hash: str,
     variables: dict[str, str],
-    outputs_valid: Callable[[ResultRecord], bool],
+    outputs_valid: Callable[[ResultRecord, int], bool],
     execute: Callable[[int, bool], Awaitable[bool]],
     progress: Callable[[str], None],
 ) -> bool:
@@ -364,11 +376,21 @@ async def run_repeated(
     else:
         # A crash can separate the result commit from the repeat checkpoint. Reconcile
         # that result exactly once before deciding whether another launch is needed.
-        result = _success(state_dir, record, read_status_at(state_dir))
+        status = read_status_at(state_dir)
+        result = _success(state_dir, record, status)
+        counted = status is not None and status.attempt_id == record.last_attempt_id
         if result is not None:
             validate_result_attempt_identity_at(state_dir, result)
-            if not outputs_valid(result):
+            iteration = record.completed if counted else record.completed + 1
+            if not outputs_valid(result, iteration):
                 result = None
+        # The checkpoint can precede the archive copy. Until a later attempt
+        # starts, we still owe that pass both preservation and its cutoff check.
+        if record.completed and result is None and (status is None or counted):
+            raise CLIError(
+                f"Cannot recover counted iteration {record.completed} of step '{target.step_id}'. "
+                "Restore its validated result and outputs before resuming."
+            )
 
     while True:
         if result and result.attempt_id != record.last_attempt_id:
