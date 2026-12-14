@@ -1237,10 +1237,14 @@ def test_displaced_release_unexpected_dir_validation_touch_symlink_and_stale_fd_
     assert ml._touch_dir_nofollow(sym_dir) is False
 
     # B8: Displaced DirLock.release() on a different-inode dir lacking owner.json returns False.
+    # Allocate the replacement directory while h1 still holds its inode so ext4/tmpfs cannot reuse it.
     lock_path = tmp_path / "displaced.lock"
     h1 = acquire_dir_lock(lock_path, timeout=0.5)
+    replacement = tmp_path / "replacement_dir"
+    replacement.mkdir()
+    assert os.lstat(replacement).st_ino != h1.ino
     assert h1.release() is True
-    lock_path.mkdir()
+    replacement.rename(lock_path)
     assert h1.release() is False
     with pytest.raises(OSError, match=OWNER_FILE_NAME):
         release_dir_lock(lock_path)
