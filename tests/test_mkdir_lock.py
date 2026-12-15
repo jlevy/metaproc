@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import json
 import os
 import platform
@@ -1261,3 +1262,264 @@ def test_displaced_release_unexpected_dir_validation_touch_symlink_and_stale_fd_
 
     monkeypatch.setattr(ml, "_read_owner_file_fd", detach_and_error)
     assert ml._inspect_lock_path(lock_path).kind == "absent"
+
+
+def test_quarantine_refreshes_mtime_before_rename_so_pruner_cannot_delete_tombstone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dead lock mtime is refreshed BEFORE os.rename so .stale-<token> is never born expired."""
+    lock_path = tmp_path / "aged.lock"
+    _write_owner_record(lock_path, _dead_owner_record("aged-dead-tok"))
+    old = time.time() - 10_000
+    os.utime(lock_path, (old, old))
+
+    tombstone = tmp_path / ".aged.lock.stale-aged-dead-tok"
+    real_rename = os.rename
+    pruned_mid_quarantine = False
+
+    def prune_immediately_after_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal pruned_mid_quarantine
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == tombstone:
+            # Right after rename — before any post-rename touch — tombstone must already be fresh.
+            assert (time.time() - os.lstat(tombstone).st_mtime) < 5.0
+            ml._prune_expired_sidecars(lock_path, QUARANTINE_RETENTION_S, now_s=time.time())
+            assert tombstone.is_dir(), "concurrent pruner deleted freshly quarantined tombstone"
+            pruned_mid_quarantine = True
+
+    monkeypatch.setattr("os.rename", prune_immediately_after_rename)
+    lease = acquire_dir_lock(lock_path, timeout=0.5)
+    monkeypatch.setattr("os.rename", real_rename)
+    try:
+        assert pruned_mid_quarantine is True
+        assert tombstone.is_dir()
+    finally:
+        assert lease.release() is True
+
+
+def test_windows_nondir_file_exists_permission_error_and_ntfs_junctions_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows FileExistsError/PermissionError on non-dirs and NTFS junctions fail fast as NotADirectoryError."""
+    regular = tmp_path / "file.lock"
+    regular.write_text("not a dir", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ml, "_PINNED_DIR_HANDLES", False)
+
+    def rename_file_exists(
+        _src: os.PathLike[str] | str,
+        _dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        raise FileExistsError("simulated WinError 183 on regular file")
+
+    monkeypatch.setattr("os.rename", rename_file_exists)
+    t0 = time.monotonic()
+    with pytest.raises(NotADirectoryError, match="not a directory"):
+        acquire_dir_lock(regular, timeout=5.0, poll_interval=0.05)
+    assert (time.monotonic() - t0) < 1.0
+    assert not any(p.name.startswith(".file.lock.stage-") for p in tmp_path.iterdir())
+
+    def rename_perm_error(
+        _src: os.PathLike[str] | str,
+        _dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        raise PermissionError("simulated WinError 5 on regular file")
+
+    monkeypatch.setattr("os.rename", rename_perm_error)
+    t0 = time.monotonic()
+    with pytest.raises(NotADirectoryError, match="not a directory"):
+        acquire_dir_lock(regular, timeout=5.0, poll_interval=0.05)
+    assert (time.monotonic() - t0) < 1.0
+
+    # Mocked Windows NTFS directory junction (S_ISDIR=True, S_ISLNK=False, st_reparse_tag/attributes set).
+    junction_dir = tmp_path / "junction.lock"
+    junction_dir.mkdir()
+    keep_file = junction_dir / OWNER_FILE_NAME
+    keep_file.write_text('{"token":"keep"}', encoding="utf-8")
+
+    class _JunctionStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = base.st_mode
+            self.st_dev = base.st_dev
+            self.st_ino = base.st_ino
+            self.st_size = base.st_size
+            self.st_mtime = base.st_mtime
+            self.st_reparse_tag = 0xA0000003
+            self.st_file_attributes = 0x410
+
+    real_lstat = os.lstat
+
+    def lstat_with_junction(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+        st = real_lstat(path, dir_fd=dir_fd)
+        if dir_fd is None and Path(path) == junction_dir:
+            return _JunctionStat(st)
+        return st
+
+    junc_st: Any = _JunctionStat(real_lstat(junction_dir))
+    assert ml._is_symlink_or_reparse_point(junc_st) is True
+    monkeypatch.setattr("os.lstat", lstat_with_junction)
+    monkeypatch.setattr("os.rename", rename_file_exists)
+
+    insp = ml._inspect_lock_path(junction_dir)
+    assert insp.kind == "unexpected"
+    assert insp.not_a_dir is True
+    assert ml._touch_dir_nofollow(junction_dir) is False
+    with pytest.raises(NotADirectoryError, match="reparse point"):
+        acquire_dir_lock(junction_dir, timeout=5.0, poll_interval=0.05)
+    with pytest.raises(NotADirectoryError):
+        ml._remove_flat_dir(junction_dir)
+    assert keep_file.is_file()
+
+    # Pruning skips expired sidecars whose stat reports FILE_ATTRIBUTE_REPARSE_POINT.
+    junc_sidecar = tmp_path / ".junc.lock.stale-oldjunc"
+    junc_sidecar.mkdir()
+    (junc_sidecar / OWNER_FILE_NAME).write_text("{}", encoding="utf-8")
+    old = time.time() - 10_000
+    os.utime(junc_sidecar, (old, old))
+
+    class _FakeDirEntry:
+        def __init__(self, real_entry: os.DirEntry[str]) -> None:
+            self._real = real_entry
+            self.name = real_entry.name
+            self.path = real_entry.path
+
+        def is_symlink(self) -> bool:
+            return False
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._real.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> Any:
+            st = self._real.stat(follow_symlinks=follow_symlinks)
+            return _JunctionStat(st) if self.name == junc_sidecar.name else st
+
+    real_scandir = os.scandir
+
+    class _ScandirCtx:
+        def __init__(self, path: os.PathLike[str] | str) -> None:
+            self._ctx = real_scandir(path)
+
+        def __enter__(self) -> list[_FakeDirEntry]:
+            return [_FakeDirEntry(e) for e in self._ctx.__enter__()]
+
+        def __exit__(self, *_args: object) -> None:
+            self._ctx.close()
+
+    monkeypatch.setattr("os.scandir", lambda p: _ScandirCtx(p))
+    ml._prune_expired_sidecars(tmp_path / "junc.lock", QUARANTINE_RETENTION_S, now_s=time.time())
+    assert (junc_sidecar / OWNER_FILE_NAME).is_file()
+
+
+def test_huge_json_numbers_double_close_and_windows_inspect_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard 5000-digit ints / 10**400 floats, single os.close on EIO, and Windows inspect safety."""
+    # 1. Huge JSON numbers fail closed without crashing (ValueError / OverflowError).
+    huge_digits = b'{"token":"tok1","pid":' + (b"9" * 5000) + b"}"
+    assert ml._parse_owner_record(huge_digits) is None
+
+    live_huge_ct: dict[str, object] = {
+        "version": 2,
+        "token": "huge-ct",
+        "host": platform.node(),
+        "boot_id": ml._local_boot_id(),
+        "pidns": ml._local_pidns(),
+        "pid": os.getpid(),
+        "create_time": 10**400,
+    }
+    assert ml._probe_owner_liveness(live_huge_ct) is True
+
+    # 2. _prepare_stage_dir never double-closes fd if os.close() raises NFS flush EIO.
+    lock_path = tmp_path / "close_eio.lock"
+    real_open = os.open
+    real_close = os.close
+    staged_fds: list[int] = []
+    active_staged_fds: set[int] = set()
+    staged_close_count = 0
+
+    def spy_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        # If the OS recycled a previously closed fd number for a brand-new open (e.g.,
+        # _remove_flat_dir opening stage_dir), stop treating it as the old owner.json fd.
+        active_staged_fds.discard(fd)
+        if Path(path).name == OWNER_FILE_NAME and ".stage-" in str(path):
+            staged_fds.append(fd)
+            active_staged_fds.add(fd)
+        return fd
+
+    def fail_staged_close(fd: int) -> None:
+        nonlocal staged_close_count
+        if fd in active_staged_fds:
+            staged_close_count += 1
+            real_close(fd)
+            raise OSError(errno.EIO, "simulated NFS flush EIO on close")
+        real_close(fd)
+
+    monkeypatch.setattr("os.open", spy_open)
+    monkeypatch.setattr("os.close", fail_staged_close)
+    with pytest.raises(OSError, match="simulated NFS flush EIO on close"):
+        acquire_dir_lock(lock_path, timeout=0.5)
+    monkeypatch.setattr("os.open", real_open)
+    monkeypatch.setattr("os.close", real_close)
+    assert len(staged_fds) == 1
+    assert staged_close_count == 1
+    assert not any(p.name.startswith(".close_eio.lock.stage-") for p in tmp_path.iterdir())
+
+    # 3. Windows _inspect_lock_path: transient OSError after concurrent release -> "absent",
+    #    and hard byte cap catches growth past _MAX_OWNER_BYTES even if lstat().st_size was stale.
+    monkeypatch.setattr(ml, "_PINNED_DIR_HANDLES", False)
+    win_lock = tmp_path / "win_insp.lock"
+    h1 = acquire_dir_lock(win_lock, timeout=0.5)
+    real_path_open = Path.open
+
+    def open_during_concurrent_release(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == win_lock / OWNER_FILE_NAME:
+            monkeypatch.setattr(Path, "open", real_path_open)
+            assert h1.release() is True
+            raise PermissionError("simulated WinError 32 on concurrently released owner.json")
+        return real_path_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_during_concurrent_release)
+    assert ml._inspect_lock_path(win_lock).kind == "absent"
+
+    # Oversized owner.json with stale small lstat().st_size is still caught by bounded read.
+    win_lock.mkdir()
+    big_file = win_lock / OWNER_FILE_NAME
+    big_file.write_bytes(b'{"token":"big","pad":"' + (b"x" * (ml._MAX_OWNER_BYTES + 128)) + b'"}')
+    real_lstat = os.lstat
+
+    class _StaleSizeStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = base.st_mode
+            self.st_dev = base.st_dev
+            self.st_ino = base.st_ino
+            self.st_mtime = base.st_mtime
+            self.st_size = 64  # stale smaller size before concurrent growth
+
+    def stale_lstat(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+        st = real_lstat(path, dir_fd=dir_fd)
+        return _StaleSizeStat(st) if (dir_fd is None and Path(path) == big_file) else st
+
+    monkeypatch.setattr("os.lstat", stale_lstat)
+    big_insp = ml._inspect_lock_path(win_lock)
+    assert big_insp.kind == "unexpected"
+    assert "exceeds max size" in big_insp.detail

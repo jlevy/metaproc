@@ -42,6 +42,7 @@ from metaproc.io._lock_fs import (
     WIN_PERMISSION_RETRY_POLL_S,
     WIN_PERMISSION_RETRY_S,
     dir_handle_matches_live_path,
+    is_symlink_or_reparse_point,
     open_dir_nofollow,
     probe_fs_now,
     prune_expired_flat_dirs,
@@ -166,7 +167,7 @@ class _SlotInspection:
 def _parse_json_mapping(raw: bytes) -> dict[str, object] | None:
     try:
         decoded = cast(object, json.loads(raw.decode("utf-8")))
-    except UnicodeDecodeError, json.JSONDecodeError:
+    except UnicodeDecodeError, ValueError:
         return None
     if not isinstance(decoded, dict):
         return None
@@ -200,8 +201,10 @@ def _touch_dir_nofollow(path: Path) -> None:
                 os.utime(fd, None)
             finally:
                 os.close(fd)
-        elif not path.is_symlink():
-            os.utime(path, None)
+        else:
+            st = os.lstat(path)
+            if not is_symlink_or_reparse_point(st) and stat.S_ISDIR(st.st_mode):
+                os.utime(path, None)
 
 
 def _read_lease_from_fd(dir_fd: int) -> _LeaseReadResult:
@@ -275,18 +278,32 @@ def _inspect_slot_dir(slot_dir: Path) -> _SlotInspection:
         return _SlotInspection(kind="absent")
     except OSError as exc:
         return _SlotInspection(kind="unexpected", detail=str(exc))
-    if stat.S_ISLNK(st.st_mode):
-        return _SlotInspection(kind="unexpected", detail="slot path is a symlink")
+    if is_symlink_or_reparse_point(st):
+        return _SlotInspection(kind="unexpected", detail="slot path is a symlink or reparse point")
     if not stat.S_ISDIR(st.st_mode):
         return _SlotInspection(kind="unexpected", detail="slot path is not a directory")
+
+    def _still_matches() -> bool:
+        try:
+            live = os.lstat(slot_dir)
+        except OSError:
+            return False
+        return (
+            not is_symlink_or_reparse_point(live)
+            and stat.S_ISDIR(live.st_mode)
+            and (st.st_ino == 0 or (live.st_dev, live.st_ino) == (st.st_dev, st.st_ino))
+        )
+
     lease_path = slot_dir / _LEASE_FILE_NAME
     try:
         lst = os.lstat(lease_path)
         if (
-            stat.S_ISLNK(lst.st_mode)
+            is_symlink_or_reparse_point(lst)
             or not stat.S_ISREG(lst.st_mode)
             or lst.st_size > _MAX_LEASE_FILE_BYTES
         ):
+            if not _still_matches():
+                return _SlotInspection(kind="absent")
             return _SlotInspection(
                 "unexpected",
                 st.st_dev,
@@ -294,14 +311,10 @@ def _inspect_slot_dir(slot_dir: Path) -> _SlotInspection:
                 st.st_mtime,
                 detail=f"invalid {_LEASE_FILE_NAME}",
             )
-        payload = _parse_json_mapping(lease_path.read_bytes())
-        live = os.lstat(slot_dir)
+        with lease_path.open("rb") as f:
+            raw = f.read(_MAX_LEASE_FILE_BYTES + 1)
     except FileNotFoundError:
-        try:
-            live = os.lstat(slot_dir)
-        except FileNotFoundError:
-            return _SlotInspection(kind="absent")
-        if st.st_ino != 0 and (live.st_dev, live.st_ino) != (st.st_dev, st.st_ino):
+        if not _still_matches():
             return _SlotInspection(kind="absent")
         return _SlotInspection(
             "unexpected",
@@ -311,11 +324,20 @@ def _inspect_slot_dir(slot_dir: Path) -> _SlotInspection:
             detail=f"slot directory is missing {_LEASE_FILE_NAME}",
         )
     except OSError as exc:
+        if not _still_matches():
+            return _SlotInspection(kind="absent")
         return _SlotInspection("unexpected", st.st_dev, st.st_ino, st.st_mtime, detail=str(exc))
-    if not stat.S_ISDIR(live.st_mode) or (
-        st.st_ino != 0 and (live.st_dev, live.st_ino) != (st.st_dev, st.st_ino)
-    ):
+    if not _still_matches():
         return _SlotInspection(kind="absent")
+    if len(raw) > _MAX_LEASE_FILE_BYTES:
+        return _SlotInspection(
+            "unexpected",
+            st.st_dev,
+            st.st_ino,
+            st.st_mtime,
+            detail=f"{_LEASE_FILE_NAME} exceeds max size",
+        )
+    payload = _parse_json_mapping(raw)
     if payload is None:
         return _SlotInspection(
             "unexpected", st.st_dev, st.st_ino, st.st_mtime, detail=f"invalid {_LEASE_FILE_NAME}"
@@ -375,6 +397,18 @@ def _quarantine_slot_dir(
         ):
             return False
         try:
+            os.lstat(tombstone)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        else:
+            return False
+        # Refresh mtime BEFORE rename so an old dead slot never arrives at
+        # .stale-<token> with an already-expired mtime that a concurrent pruner
+        # could delete immediately.
+        _touch_dir_nofollow(slot_dir)
+        try:
             os.rename(slot_dir, tombstone)
         except FileNotFoundError:
             return True
@@ -385,8 +419,13 @@ def _quarantine_slot_dir(
             time.sleep(min(WIN_PERMISSION_RETRY_POLL_S, remaining))
             continue
         except FileExistsError:
+            with contextlib.suppress(OSError):
+                os.utime(slot_dir, (cur_insp.mtime, cur_insp.mtime))
             return False
         except OSError as exc:
+            if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
+                with contextlib.suppress(OSError):
+                    os.utime(slot_dir, (cur_insp.mtime, cur_insp.mtime))
             log.debug("Could not quarantine slot %s -> %s: %s", slot_dir, tombstone, exc)
             return False
         _touch_dir_nofollow(tombstone)
@@ -886,7 +925,11 @@ def list_host_admission_slots(
 
     snapshots: list[HostAdmissionSlotSnapshot] = []
     for slot_dir in sorted(namespace_dir.glob("slot-*")):
-        if slot_dir.is_symlink() or not slot_dir.is_dir():
+        try:
+            st = os.lstat(slot_dir)
+        except OSError:
+            continue
+        if is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
             continue
         inspection = _inspect_slot_dir(slot_dir)
         if inspection.kind != "valid" or inspection.payload is None:

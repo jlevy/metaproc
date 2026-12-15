@@ -151,16 +151,13 @@ def parse_pid(value: object) -> int | None:
 
 
 def parse_float(value: object) -> float | None:
-    """Parse a finite float value, rejecting booleans, NaN, and infinities."""
+    """Parse a finite float value, rejecting booleans, NaN, infinities, and overflow."""
     if value is None or isinstance(value, bool):
         return None
-    parsed: float
-    if isinstance(value, int | float):
-        parsed = float(value)
-    elif isinstance(value, str):
+    if isinstance(value, int | float | str):
         try:
             parsed = float(value)
-        except ValueError:
+        except ValueError, OverflowError:
             return None
     else:
         return None

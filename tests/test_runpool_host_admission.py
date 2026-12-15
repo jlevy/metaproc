@@ -11,11 +11,21 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from metaproc.io._lock_fs import probe_fs_now, remove_flat_lock_dir
-from metaproc.io.process_liveness import ProcessIdentity, current_process_identity
+from metaproc.io._lock_fs import (
+    is_symlink_or_reparse_point,
+    probe_fs_now,
+    prune_expired_flat_dirs,
+    remove_flat_lock_dir,
+)
+from metaproc.io.process_liveness import (
+    ProcessIdentity,
+    current_process_identity,
+    parse_float,
+)
 from metaproc.runpool import host_admission as ha
 from metaproc.runpool.host_admission import (
     DEFAULT_HOST_ADMISSION_TIMEOUT_S,
@@ -903,3 +913,149 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
 
     monkeypatch.setattr(ha, "_read_lease_from_fd", detach_and_err)
     assert ha._inspect_slot_dir(l_err.slot_dir).kind == "absent"
+
+
+def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify pre-rename tombstone touch, NTFS reparse rejection, huge JSON guard, and Win inspect."""
+    slots_root = tmp_path / "slots"
+    namespace_dir = slots_root / "local-agents"
+    slot_dir = namespace_dir / "slot-0"
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "lease.json").write_text(
+        json.dumps(_dead_slot_payload(token="aged-dead-slot")), encoding="utf-8"
+    )
+    old = time.time() - 10_000
+    os.utime(slot_dir, (old, old))
+
+    # 1. Pre-rename mtime refresh prevents concurrent pruner from deleting new .stale-<token>.
+    tombstone = namespace_dir / ".slot-0.stale-aged-dead-slot"
+    real_rename = os.rename
+    checked_mid_rename = False
+
+    def prune_right_after_slot_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal checked_mid_rename
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == tombstone:
+            assert (time.time() - os.lstat(tombstone).st_mtime) < 5.0
+            prune_expired_flat_dirs(
+                namespace_dir,
+                (".slot-",),
+                "lease.json",
+                SLOT_QUARANTINE_RETENTION_S,
+                now_s=time.time(),
+            )
+            assert tombstone.is_dir(), (
+                "concurrent pruner deleted freshly quarantined slot tombstone"
+            )
+            checked_mid_rename = True
+
+    monkeypatch.setattr("os.rename", prune_right_after_slot_rename)
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    lease = asyncio.run(gate.acquire(label="fresh-tomb", pool_id="pft"))
+    monkeypatch.setattr("os.rename", real_rename)
+    try:
+        assert checked_mid_rename is True
+        assert tombstone.is_dir()
+    finally:
+        gate.release(lease)
+
+    # 2. Huge JSON numbers fail closed without raising OverflowError or ValueError.
+    assert parse_float(10**400) is None
+    assert ha._parse_json_mapping(b'{"token":"x","owner_pid":' + (b"9" * 5000) + b"}") is None
+    huge_payload: dict[str, object] = {
+        "owner_host": platform.node(),
+        "owner_boot_id": current_process_identity().boot_id,
+        "owner_pidns": current_process_identity().pidns,
+        "owner_pid": os.getpid(),
+        "owner_create_time": 10**400,
+    }
+    assert (
+        ha._slot_process_liveness(
+            huge_payload, pid_key="owner_pid", create_time_key="owner_create_time"
+        )
+        is True
+    )
+
+    # 3. Windows NTFS junction / reparse points are refused by inspect, remove, and prune.
+    junc_dir = namespace_dir / "slot-junc"
+    junc_dir.mkdir()
+    (junc_dir / "lease.json").write_text('{"token":"keep"}', encoding="utf-8")
+
+    class _JunctionStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = base.st_mode
+            self.st_dev = base.st_dev
+            self.st_ino = base.st_ino
+            self.st_size = base.st_size
+            self.st_mtime = base.st_mtime
+            self.st_reparse_tag = 0xA0000003
+            self.st_file_attributes = 0x410
+
+    real_lstat = os.lstat
+    junc_st: Any = _JunctionStat(real_lstat(junc_dir))
+    assert is_symlink_or_reparse_point(junc_st) is True
+
+    monkeypatch.setattr(ha, "_PINNED_DIR_HANDLES", False)
+    monkeypatch.setattr("metaproc.io._lock_fs.PINNED_DIR_HANDLES", False)
+
+    def lstat_junc(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+        st = real_lstat(path, dir_fd=dir_fd)
+        return _JunctionStat(st) if (dir_fd is None and Path(path) == junc_dir) else st
+
+    monkeypatch.setattr("os.lstat", lstat_junc)
+    junc_insp = ha._inspect_slot_dir(junc_dir)
+    assert junc_insp.kind == "unexpected"
+    assert "reparse point" in junc_insp.detail
+    with pytest.raises(NotADirectoryError):
+        remove_flat_lock_dir(junc_dir, "lease.json")
+    assert (junc_dir / "lease.json").is_file()
+    monkeypatch.setattr("os.lstat", real_lstat)
+
+    # 4. Windows _inspect_slot_dir returns "absent" on transient OSError after concurrent release
+    #    and enforces hard byte cap even when lstat().st_size is stale.
+    l_win = asyncio.run(gate.acquire(label="win-insp", pool_id="pwi"))
+    real_path_open = Path.open
+
+    def open_after_release(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == l_win.lease_file:
+            monkeypatch.setattr(Path, "open", real_path_open)
+            gate.release(l_win)
+            raise PermissionError("simulated WinError 32 after concurrent release")
+        return real_path_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_after_release)
+    assert ha._inspect_slot_dir(l_win.slot_dir).kind == "absent"
+
+    big_slot = namespace_dir / "slot-big"
+    big_slot.mkdir()
+    big_lease = big_slot / "lease.json"
+    big_lease.write_bytes(
+        b'{"token":"big","pad":"' + (b"x" * (ha._MAX_LEASE_FILE_BYTES + 128)) + b'"}'
+    )
+
+    class _StaleSizeStat:
+        def __init__(self, base: os.stat_result) -> None:
+            self.st_mode = base.st_mode
+            self.st_dev = base.st_dev
+            self.st_ino = base.st_ino
+            self.st_mtime = base.st_mtime
+            self.st_size = 64
+
+    def lstat_big(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
+        st = real_lstat(path, dir_fd=dir_fd)
+        return _StaleSizeStat(st) if (dir_fd is None and Path(path) == big_lease) else st
+
+    monkeypatch.setattr("os.lstat", lstat_big)
+    big_insp = ha._inspect_slot_dir(big_slot)
+    assert big_insp.kind == "unexpected"
+    assert "exceeds max size" in big_insp.detail

@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 
 WIN_PERMISSION_RETRY_S = 1.0
 WIN_PERMISSION_RETRY_POLL_S = 0.01
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 _RELEASE_LOCKS_GUARD = threading.Lock()
 _RELEASE_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
@@ -38,6 +39,15 @@ PINNED_DIR_HANDLES = bool(
 )
 
 
+def is_symlink_or_reparse_point(st: os.stat_result) -> bool:
+    """Return True if *st* describes a symlink or a Windows NTFS reparse point/junction."""
+    return (
+        stat.S_ISLNK(st.st_mode)
+        or bool(getattr(st, "st_reparse_tag", 0))
+        or bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    )
+
+
 def open_dir_nofollow(path: Path) -> int:
     """Open *path* as a directory descriptor without following symlinks."""
     return os.open(path, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -51,7 +61,11 @@ def dir_handle_matches_live_path(path: Path, dir_fd: int, fst: os.stat_result) -
         live = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISDIR(live.st_mode) and (live.st_dev, live.st_ino) == (fst.st_dev, fst.st_ino)
+    return (
+        not is_symlink_or_reparse_point(live)
+        and stat.S_ISDIR(live.st_mode)
+        and (live.st_dev, live.st_ino) == (fst.st_dev, fst.st_ino)
+    )
 
 
 def retry_windows_permission_error[T](
@@ -156,7 +170,7 @@ def remove_flat_lock_dir(
             st = os.lstat(detached)
         except FileNotFoundError:
             return
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        if is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
             raise NotADirectoryError(f"refusing to remove non-directory: {detached}")
         if extra_file_prefixes:
             with os.scandir(detached) as entries:
@@ -171,7 +185,7 @@ def remove_flat_lock_dir(
             file_path = detached / name
             with contextlib.suppress(FileNotFoundError):
                 fst = os.lstat(file_path)
-                if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                if is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
                     raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
                 retry_windows_permission_error(functools.partial(os.unlink, file_path))
     with contextlib.suppress(FileNotFoundError):
@@ -206,10 +220,13 @@ def prune_expired_flat_dirs(
                     or not entry.is_dir(follow_symlinks=False)
                 ):
                     continue
-                if resolved_now is None:
-                    resolved_now = probe_fs_now(parent)
                 with contextlib.suppress(OSError):
-                    if (resolved_now - entry.stat(follow_symlinks=False).st_mtime) > retention_s:
+                    entry_st = entry.stat(follow_symlinks=False)
+                    if is_symlink_or_reparse_point(entry_st) or not stat.S_ISDIR(entry_st.st_mode):
+                        continue
+                    if resolved_now is None:
+                        resolved_now = probe_fs_now(parent)
+                    if (resolved_now - entry_st.st_mtime) > retention_s:
                         remove_flat_lock_dir(
                             Path(entry.path),
                             filename,
