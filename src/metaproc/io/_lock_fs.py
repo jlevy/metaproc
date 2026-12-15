@@ -14,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import Literal
 
 log = logging.getLogger(__name__)
 
@@ -27,11 +28,13 @@ _RELEASE_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 # CPython registers `os.rename` (not `os.replace`) in `os.supports_dir_fd`.
 PINNED_DIR_HANDLES = bool(
     O_DIRECTORY
     and O_NOFOLLOW
+    and os.listdir in os.supports_fd
     and os.open in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
     and os.unlink in os.supports_dir_fd
@@ -51,6 +54,11 @@ def is_symlink_or_reparse_point(st: os.stat_result) -> bool:
 def open_dir_nofollow(path: Path) -> int:
     """Open *path* as a directory descriptor without following symlinks."""
     return os.open(path, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+
+
+def open_parent_dir(path: Path) -> int:
+    """Open parent directory *path* as a directory descriptor (parent may traverse symlinks)."""
+    return os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 
 
 def dir_handle_matches_live_path(path: Path, dir_fd: int, fst: os.stat_result) -> bool:
@@ -124,18 +132,138 @@ def serialize_in_process_release(path: Path) -> Generator[None]:
                 _RELEASE_LOCKS[key] = (cur_guard, count - 1)
 
 
+def write_bytes_create_only(
+    path: Path | str,
+    encoded: bytes,
+    *,
+    dir_fd: int | None = None,
+) -> None:
+    """Create a new regular file via ``O_CREAT | O_EXCL | O_NOFOLLOW`` with single-close ``fd``."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_CLOEXEC
+    fd = -1
+    try:
+        fd = (
+            os.open(path, flags, 0o644)
+            if dir_fd is None
+            else os.open(str(path), flags, 0o644, dir_fd=dir_fd)
+        )
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write while creating lock metadata file")
+            written += n
+        fd_to_close = fd
+        fd = -1
+        os.close(fd_to_close)
+    except BaseException:
+        if fd >= 0:
+            fd_to_close = fd
+            fd = -1
+            with contextlib.suppress(OSError):
+                os.close(fd_to_close)
+        raise
+
+
+def atomic_publish_regular_file(
+    tmp_path: Path,
+    target_path: Path,
+    encoded: bytes,
+    *,
+    deadline: float | None = None,
+) -> None:
+    """Stage *encoded* into *tmp_path* via ``O_EXCL`` and atomically rename to *target_path*."""
+    try:
+        write_bytes_create_only(tmp_path, encoded)
+        retry_windows_permission_error(
+            functools.partial(os.rename, tmp_path, target_path), deadline=deadline
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def read_regular_file_nofollow(
+    name: Path | str,
+    *,
+    max_bytes: int,
+    dir_fd: int | None = None,
+) -> tuple[Literal["ok", "missing", "error"], bytes | None, str]:
+    """Read a non-symlink regular file without blocking on FIFOs or exceeding *max_bytes*."""
+    if dir_fd is not None or PINNED_DIR_HANDLES:
+        try:
+            flags = os.O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+            fd = (
+                os.open(name, flags) if dir_fd is None else os.open(str(name), flags, dir_fd=dir_fd)
+            )
+        except FileNotFoundError:
+            return "missing", None, f"missing file {name}"
+        except OSError as exc:
+            if exc.errno == errno.ESTALE:
+                return "missing", None, f"stale file handle for {name}"
+            return "error", None, f"cannot open {name}: {exc}"
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return "error", None, f"invalid regular file {name}"
+            raw = bytearray()
+            while len(raw) <= max_bytes and (chunk := os.read(fd, 65_536)):
+                raw.extend(chunk)
+            if len(raw) > max_bytes:
+                return "error", None, f"{name} exceeds max size"
+        except OSError as exc:
+            tag: Literal["missing", "error"] = "missing" if exc.errno == errno.ESTALE else "error"
+            return tag, None, f"cannot read {name}: {exc}"
+        finally:
+            os.close(fd)
+        return "ok", bytes(raw), ""
+
+    file_path = Path(name)  # pragma: no cover -- Windows fallback
+    try:
+        st = os.lstat(file_path)
+    except FileNotFoundError:
+        return "missing", None, f"missing file {file_path}"
+    except OSError as exc:
+        return "error", None, f"cannot stat {file_path}: {exc}"
+    if is_symlink_or_reparse_point(st) or not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return "error", None, f"invalid regular file {file_path}"
+    try:
+        with file_path.open("rb") as f:
+            fst = os.fstat(f.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                return "error", None, f"invalid regular file {file_path}"
+            raw_bytes = f.read(max_bytes + 1)
+    except FileNotFoundError:
+        return "missing", None, f"missing file {file_path}"
+    except OSError as exc:
+        return "error", None, f"cannot read {file_path}: {exc}"
+    if len(raw_bytes) > max_bytes:
+        return "error", None, f"{file_path} exceeds max size"
+    return "ok", raw_bytes, ""
+
+
 def remove_flat_lock_dir(
     detached: Path,
     filename: str,
     *,
     extra_file_prefixes: tuple[str, ...] = (),
+    is_allowed_extra_file: Callable[[str], bool] | None = None,
 ) -> None:
     """Remove a flat lock/slot directory without following symlinks or recursing.
 
-    Unlinks only verified regular (non-symlink) files matching *filename* or
-    *extra_file_prefixes*. Any unexpected file or subdirectory is left intact
-    so ``os.rmdir`` fails closed with ``ENOTEMPTY``.
+    Lists all entries first and refuses to unlink ANY file if any unexpected
+    entry or non-regular file is present, leaving the directory completely intact.
     """
+
+    def _is_allowed_entry(name: str) -> bool:
+        if name == filename:
+            return True
+        if is_allowed_extra_file is not None:
+            return is_allowed_extra_file(name)
+        return bool(extra_file_prefixes and name.startswith(extra_file_prefixes))
+
     if PINNED_DIR_HANDLES:
         try:
             dir_fd = open_dir_nofollow(detached)
@@ -146,20 +274,22 @@ def remove_flat_lock_dir(
                 raise NotADirectoryError(f"refusing to remove symlink: {detached}") from exc
             raise
         try:
-            if extra_file_prefixes and os.listdir in os.supports_fd:
-                names = [
-                    name
-                    for name in os.listdir(dir_fd)
-                    if name == filename or name.startswith(extra_file_prefixes)
-                ]
-            else:
-                names = [filename]
-            for name in names:
+            entries = os.listdir(dir_fd)
+            for name in entries:
+                if not _is_allowed_entry(name):
+                    raise OSError(
+                        errno.ENOTEMPTY,
+                        f"refusing to remove directory with unexpected entry {name!r}: {detached}",
+                    )
+            for name in entries:
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
+            for name in entries:
                 with contextlib.suppress(FileNotFoundError):
-                    if not stat.S_ISREG(
-                        os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-                    ):
-                        raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
                     retry_windows_permission_error(
                         functools.partial(os.unlink, name, dir_fd=dir_fd)
                     )
@@ -172,65 +302,25 @@ def remove_flat_lock_dir(
             return
         if is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
             raise NotADirectoryError(f"refusing to remove non-directory: {detached}")
-        if extra_file_prefixes:
-            with os.scandir(detached) as entries:
-                names = [
-                    entry.name
-                    for entry in entries
-                    if entry.name == filename or entry.name.startswith(extra_file_prefixes)
-                ]
-        else:
-            names = [filename]
-        for name in names:
+        with os.scandir(detached) as it:
+            entries = [entry.name for entry in it]
+        for name in entries:
+            if not _is_allowed_entry(name):
+                raise OSError(
+                    errno.ENOTEMPTY,
+                    f"refusing to remove directory with unexpected entry {name!r}: {detached}",
+                )
+        for name in entries:
+            file_path = detached / name
+            try:
+                fst = os.lstat(file_path)
+            except FileNotFoundError:
+                continue
+            if is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
+        for name in entries:
             file_path = detached / name
             with contextlib.suppress(FileNotFoundError):
-                fst = os.lstat(file_path)
-                if is_symlink_or_reparse_point(fst) or not stat.S_ISREG(fst.st_mode):
-                    raise OSError(f"refusing to remove non-regular {name!r} in {detached}")
                 retry_windows_permission_error(functools.partial(os.unlink, file_path))
     with contextlib.suppress(FileNotFoundError):
         retry_windows_permission_error(functools.partial(os.rmdir, detached))
-
-
-def prune_expired_flat_dirs(
-    parent: Path,
-    prefixes: tuple[str, ...],
-    filename: str,
-    retention_s: float,
-    *,
-    now_s: float | None = None,
-    exclude_names: frozenset[str] = frozenset(),
-    extra_file_prefixes: tuple[str, ...] = (),
-    match_name: Callable[[str], bool] | None = None,
-) -> None:
-    """Best-effort prune expired non-symlink flat sidecar directories in *parent*.
-
-    When *now_s* is ``None``, :func:`probe_fs_now` is called lazily only if at
-    least one candidate sidecar directory is found.
-    """
-    resolved_now = now_s
-    try:
-        with os.scandir(parent) as entries:
-            for entry in entries:
-                if (
-                    entry.name in exclude_names
-                    or not entry.name.startswith(prefixes)
-                    or (match_name is not None and not match_name(entry.name))
-                    or entry.is_symlink()
-                    or not entry.is_dir(follow_symlinks=False)
-                ):
-                    continue
-                with contextlib.suppress(OSError):
-                    entry_st = entry.stat(follow_symlinks=False)
-                    if is_symlink_or_reparse_point(entry_st) or not stat.S_ISDIR(entry_st.st_mode):
-                        continue
-                    if resolved_now is None:
-                        resolved_now = probe_fs_now(parent)
-                    if (resolved_now - entry_st.st_mtime) > retention_s:
-                        remove_flat_lock_dir(
-                            Path(entry.path),
-                            filename,
-                            extra_file_prefixes=extra_file_prefixes,
-                        )
-    except OSError:
-        log.debug("Could not scan %s for expired lock sidecars", parent, exc_info=True)

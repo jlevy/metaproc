@@ -8,7 +8,6 @@ boot session, and Linux PID namespace.
 
 from __future__ import annotations
 
-import ctypes
 import functools
 import math
 import os
@@ -45,6 +44,8 @@ def local_host() -> str:
 def _detect_macos_boot_id() -> str | None:
     """Read ``kern.bootsessionuuid`` via ``sysctlbyname`` without spawning a subprocess."""
     try:
+        import ctypes  # noqa: PLC0415 -- keep module importable when _ctypes is absent
+
         libc = ctypes.CDLL(None)
         sysctlbyname = libc.sysctlbyname
         sysctlbyname.argtypes = [
@@ -261,7 +262,7 @@ def probe_process_liveness(
     if pidns is not None:
         if current_pidns is None or pidns != current_pidns:
             return None
-    elif require_pidns and current_pidns is not None:
+    elif require_pidns and (sys.platform.startswith("linux") or current_pidns is not None):
         return None
 
     if isinstance(pid, bool):
