@@ -9,7 +9,7 @@ status: Approved
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-10-21) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-19) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -450,10 +450,20 @@ capacity or a hinted ceiling hold none.
 The run-owned pool resolves one limit for every lane it serves, and refuses a profile
 whose resolved limit differs.
 
-No daemon is required; leases may remain after process death until a later acquisition
-reclaims them.
-Process-tree inspection is supporting evidence only; the slot directory is
-the coordination primitive.
+No daemon is required; a later acquisition reclaims a slot once its owner and its
+recorded child are proven dead.
+A process is proven dead when it is gone, or its PID now names a different process, on
+this host, boot, and PID namespace, or when its slot was recorded during an earlier boot
+of this machine (same host name and machine id, a different boot-session id), so slots
+held when the host went down are reclaimed after a reboot.
+Process identity is the start time in clock ticks since boot on Linux and the kernel’s
+stored start time on macOS, so a wall-clock step never makes a live holder look dead.
+A slot whose owner cannot be proven dead (another host, another PID namespace of the
+current boot, or a record the gate cannot read) is never reclaimed automatically.
+`metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator
+reference (Clearing Stuck Host Slots) describes how to remove it.
+Process-tree inspection is supporting evidence only; the slot directory is the
+coordination primitive.
 
 Execution profiles can set `resources.host_max_concurrency` to bound their slot range.
 Raising it should be based on observed RSS, memory level, swap growth, and wall-clock
@@ -482,7 +492,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable helper is `metaproc.io.mkdir_lock`. `host_admission.py` owns the RunPool
 slot lease format because it needs lease-content-aware stale checks using PID and
-process create-time evidence.
+process start-time evidence.
 
 ## Visibility Contract
 

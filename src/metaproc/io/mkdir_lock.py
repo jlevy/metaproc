@@ -30,8 +30,9 @@ Contrast with the alternatives:
 
 1. **Pre-build owner metadata**: before contending, create a private sibling
    directory ``.<name>.owner-<token>/`` containing ``record.json`` (written via
-   exclusive ``"x"`` create) with ``host``, ``boot_id``, ``pidns``, ``pid``,
-   ``create_time``, ``token``, and ``acquired_at``. Disk-full or permission
+   exclusive ``"x"`` create) with ``host``, ``machine_id``, ``boot_id``,
+   ``pidns``, ``pid``, ``create_time``, ``start_ticks``, ``token``, and
+   ``acquired_at``. Disk-full or permission
    errors fail cleanly before touching ``lock_path``.
 2. **Elect via ``mkdir(2)`` & pinned ``.owner`` install**: call
    ``os.mkdir(lock_path)`` (never rename onto ``lock_path``), pin the new
@@ -57,8 +58,8 @@ Contrast with the alternatives:
    used by reclaimers and retains that tombstone for the retention window so a
    delayed waiter can never evict an innocent successor.
 5. **Single-reclaimer deterministic quarantine**: when a lock is provably dead
-   on the local scope (strictly matching ``host``, ``boot_id``, and ``pidns``)
-   or explicitly opted into ``stale_after`` / ``is_stale`` reclaim (measured
+   on the local scope (strictly matching ``host``, ``boot_id``, and ``pidns``,
+   or recorded during an earlier boot of this machine) or explicitly opted into ``stale_after`` / ``is_stale`` reclaim (measured
    via filesystem server timestamps immune to cross-host wall-clock skew),
    contenders elect a single reclaimer via ``os.mkdir(.<name>.stale-<id>)``,
    mark it non-empty with ``.quarantined``, re-verify ``(st_dev, st_ino)``, and
@@ -243,6 +244,8 @@ def _prepare_owner_dir(lock_path: Path, token: str) -> tuple[Path, float, float]
         "pidns": ident.pidns,
         "pid": ident.pid,
         "create_time": ident.create_time,
+        "machine_id": ident.machine_id,
+        "start_ticks": ident.start_ticks,
         "acquired_at": datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     os.mkdir(prepared)
@@ -612,12 +615,17 @@ def _lock_should_be_reclaimed(
         raw_host = inspection.owner.get("host")
         raw_boot_id = inspection.owner.get("boot_id")
         raw_pidns = inspection.owner.get("pidns")
+        raw_machine_id = inspection.owner.get("machine_id")
         alive = probe_process_liveness(
             pid=inspection.owner.get("pid"),
             host=raw_host if isinstance(raw_host, str) else None,
+            machine_id=(
+                raw_machine_id if isinstance(raw_machine_id, str) and raw_machine_id else None
+            ),
             boot_id=raw_boot_id if isinstance(raw_boot_id, str) and raw_boot_id else None,
             pidns=raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None,
             create_time=parse_float(inspection.owner.get("create_time")),
+            start_ticks=inspection.owner.get("start_ticks"),
             require_host=True,
             require_boot_id=True,
             require_pidns=True,

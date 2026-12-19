@@ -418,6 +418,7 @@ class RunPoolOwner:
     sizing_profile: str | None = None
     provisional_code_policy: bool = False
     sizing_resources: RunPoolResources | None = None
+    status_writes_suppressed: bool = False
     lane_profiles: set[str] = dataclasses.field(default_factory=set)
 
     def get_pool(
@@ -490,6 +491,8 @@ class RunPoolOwner:
         )
         if self.pool is None:
             self.pool = RunPool(config, backend=get_backend(self.backend_name))
+            if self.status_writes_suppressed:
+                self.pool.suppress_status_writes()
         else:
             self.pool.configure_first_process_profile(config)
         self.provisional_code_policy = code_only
@@ -497,6 +500,12 @@ class RunPoolOwner:
         self.sizing_resources = resources
         self.lane_profiles = set() if code_only else {execution_profile}
         return self.pool
+
+    def suppress_status_writes(self) -> None:
+        """Mute the pool's status files, including a pool created after this call."""
+        self.status_writes_suppressed = True
+        if self.pool is not None:
+            self.pool.suppress_status_writes()
 
     async def close(self, *, immediate: bool = False, write_status: bool = True) -> None:
         """Drain every submission before the parent run releases its lease."""
@@ -526,6 +535,13 @@ class RunExecutionContext(_PlanningProfiles):
     `cancellation_event` reflects cooperative asyncio cancellation, including the first
     SIGINT translated by ``asyncio.Runner``. SIGTERM retains the hard process-tree reaper
     for externally terminated orchestrators.
+
+    `lease_lost_event` is set, before the orchestration task is cancelled, when another
+    orchestrator has taken the run's lease. From then on this orchestrator writes no
+    more run-level status (`process-status.yaml`, `runpool-status.yaml`,
+    `scale-state.yaml`), which the successor now owns. Steps still finalize their own
+    running attempts, because a successor cannot start a new attempt while the old one
+    is live and reconciles finalized attempts on resume.
     """
 
     backend_name: str
@@ -546,6 +562,7 @@ class RunExecutionContext(_PlanningProfiles):
     preflight_quota_guard: str
     leaf_semaphore: asyncio.Semaphore | None
     cancellation_event: asyncio.Event
+    lease_lost_event: asyncio.Event
     sync_executor: ThreadPoolExecutor
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
@@ -603,6 +620,7 @@ class RunExecutionContext(_PlanningProfiles):
             preflight_quota_guard=preflight_quota_guard,
             leaf_semaphore=leaf_semaphore,
             cancellation_event=asyncio.Event(),
+            lease_lost_event=asyncio.Event(),
             sync_executor=ThreadPoolExecutor(
                 max_workers=_sync_executor_worker_count(max_concurrency),
                 thread_name_prefix="metaproc-run",
@@ -640,6 +658,16 @@ class RunExecutionContext(_PlanningProfiles):
     def close(self) -> None:
         """Drain started synchronous work before the run releases its lease."""
         self.sync_executor.shutdown(wait=True, cancel_futures=True)
+
+    def mark_lease_lost(self) -> None:
+        """Record that another orchestrator owns the run and mute run-level status writes.
+
+        Call this before cancelling the orchestration task: the cancellation unwind
+        runs `finally` blocks that would otherwise rewrite the successor's status files.
+        """
+        self.lease_lost_event.set()
+        if self.run_pool_owner is not None:
+            self.run_pool_owner.suppress_status_writes()
 
     async def aclose(self, *, lease_lost: bool = False) -> None:
         """Drain the adaptive pool, then the run-owned synchronous executor."""
@@ -6876,6 +6904,9 @@ async def _orchestrate(
                 ]
             )
         except asyncio.CancelledError:
+            if execution_context.lease_lost_event.is_set():
+                # The successor orchestrator owns process-status.yaml now.
+                raise
             for step_id in runnable:
                 if step_states[step_id].get("state") == "running":
                     step_states[step_id] = {
@@ -8055,6 +8086,9 @@ def run_process_command(
                     )
 
                     def _cancel_on_loop() -> None:
+                        # Mute run-level status first: cancelling unwinds `finally` blocks
+                        # that would otherwise rewrite the successor's status files.
+                        execution_context.mark_lease_lost()
                         execution_context.cancellation_event.set()
                         orch_task.cancel()
 
@@ -8174,7 +8208,18 @@ def run_process_command(
                         log.exception("operations summary interrupted for %s", run_dir)
     finally:
         heartbeat.stop()
-        release_lease(run_dir)
+        try:
+            release_lease(run_dir)
+        except (OSError, CLIError) as release_exc:
+            # The run's outcome is already decided. A lease left behind by this exited
+            # owner is reclaimed by the next acquirer, so a release error must neither
+            # fail a completed run nor replace the run's own error.
+            log.warning(
+                "Could not release the orchestrator lease for %s: %s",
+                run_dir,
+                release_exc,
+                exc_info=True,
+            )
 
     if heartbeat.lost_event.is_set():
         raise OrchestratorLeaseLostError(

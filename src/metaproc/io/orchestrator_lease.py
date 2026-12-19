@@ -2,8 +2,8 @@
 
 Prevents two orchestrators from operating on the same run simultaneously.
 The lease file at ``{run_dir}/.state/orchestrator-lease.yaml`` records the
-current owner (scoped by host, boot session, Linux PID namespace, PID, and
-process creation time), and a heartbeat thread updates ``last_heartbeat_at``
+current owner (scoped by host, machine id, boot session, Linux PID namespace,
+PID, and process start time), and a heartbeat thread updates ``last_heartbeat_at``
 and ``heartbeat_seq`` periodically.
 
 A second orchestrator refuses to start if a live lease exists. A stale
@@ -95,6 +95,10 @@ def _parse_pid(value: object) -> int | None:
     return parse_pid(value)
 
 
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _lease_lock_path(run_dir: Path) -> Path:
     return _lease_path(run_dir).with_suffix(".lock")
 
@@ -130,27 +134,22 @@ def _probe_lease_owner(lease: Mapping[str, object]) -> bool | None:
     """Probe scoped owner liveness; returns True (alive), False (dead), or None (unknown).
 
     Schema v2 leases require strict host, ``boot_id``, and Linux ``pidns``
-    scope matching so missing or mismatched scope metadata fails closed. Legacy
+    scope matching so missing or mismatched scope metadata fails closed, except
+    that a lease from an earlier boot of this machine is proven dead. Legacy
     v1 leases without ``lease_schema`` retain lenient single-host PID probing
-    for backward compatibility.
+    for backward compatibility. An ``owner_pid`` that is not a positive integer
+    is unknown, never dead.
     """
-    raw_host = lease.get("owner_host")
-    owner_host = raw_host if isinstance(raw_host, str) and raw_host else None
-    raw_pid = lease.get("owner_pid")
-    owner_pid: object = raw_pid if isinstance(raw_pid, bool) else _parse_pid(raw_pid)
-    raw_boot_id = lease.get("owner_boot_id")
-    owner_boot_id = raw_boot_id if isinstance(raw_boot_id, str) and raw_boot_id else None
-    raw_pidns = lease.get("owner_pidns")
-    owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
-    owner_create_time = parse_float(lease.get("owner_create_time"))
     strict_scope = _is_v2_lease(lease)
 
     return probe_process_liveness(
-        pid=owner_pid,
-        host=owner_host,
-        boot_id=owner_boot_id,
-        pidns=owner_pidns,
-        create_time=owner_create_time,
+        pid=_parse_pid(lease.get("owner_pid")),
+        host=_text_or_none(lease.get("owner_host")),
+        machine_id=_text_or_none(lease.get("owner_machine_id")),
+        boot_id=_text_or_none(lease.get("owner_boot_id")),
+        pidns=_text_or_none(lease.get("owner_pidns")),
+        create_time=parse_float(lease.get("owner_create_time")),
+        start_ticks=lease.get("owner_start_ticks"),
         require_host=True,
         require_boot_id=strict_scope,
         require_pidns=strict_scope,
@@ -203,7 +202,8 @@ def is_orchestrator_alive(run_dir: Path) -> bool:
 
     Reads ``run_dir/.state/orchestrator-lease.yaml``. For leases matching local
     scope (host, boot session, and Linux PID namespace), probes process liveness
-    directly (with process creation time to detect recycled PIDs). For remote or
+    directly (with the recorded process start identity to detect recycled PIDs).
+    A lease from an earlier boot of this machine is dead. For remote or
     unknown-scope leases, checks ``last_heartbeat_at`` against
     :data:`STALE_THRESHOLD_S`.
 
@@ -409,6 +409,8 @@ def acquire_lease(
             "owner_pidns": ident.pidns,
             "owner_pid": ident.pid,
             "owner_create_time": ident.create_time,
+            "owner_machine_id": ident.machine_id,
+            "owner_start_ticks": ident.start_ticks,
             "owner_token": owner_token,
             "started_at": now,
             "last_heartbeat_at": now,

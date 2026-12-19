@@ -53,8 +53,10 @@ from metaproc.io._lock_fs import (
 from metaproc.io.process_liveness import (
     current_process_identity,
     parse_float,
+    parse_pid,
     probe_process_liveness,
     process_create_time,
+    process_start_ticks,
 )
 
 log = logging.getLogger(__name__)
@@ -112,16 +114,32 @@ class HostAdmissionSlotSnapshot:
     limit: int | None
     owner_pid: int | None
     child_pid: int | None
-    owner_alive: bool
-    child_alive: bool
+    owner_alive: bool | None
+    child_alive: bool | None
     age_s: float
     acquired_at: object
     updated_at: object
+    unreadable_detail: str | None = None
 
     @property
     def status(self) -> str:
-        """Return ``alive`` when an owner or child process still holds the slot."""
-        return "alive" if self.owner_alive or self.child_alive else "stale"
+        """Return the slot's state as the admission gate sees it.
+
+        - ``alive``: the owner or the recorded child is running.
+        - ``unknown``: neither is proven alive, but at least one cannot be proven
+          dead (another host, another PID namespace of this boot, or a malformed
+          PID). The gate never reclaims such a slot.
+        - ``unreadable``: the slot's record cannot be read safely. The gate never
+          reclaims such a slot either.
+        - ``stale``: both are proven dead; the next acquisition reclaims the slot.
+        """
+        if self.unreadable_detail is not None:
+            return "unreadable"
+        if self.owner_alive is True or self.child_alive is True:
+            return "alive"
+        if self.owner_alive is None or self.child_alive is None:
+            return "unknown"
+        return "stale"
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-safe representation for CLI output."""
@@ -137,6 +155,7 @@ class HostAdmissionSlotSnapshot:
             "owner_alive": self.owner_alive,
             "child_alive": self.child_alive,
             "status": self.status,
+            "unreadable_detail": self.unreadable_detail,
             "age_s": self.age_s,
             "acquired_at": self.acquired_at,
             "updated_at": self.updated_at,
@@ -459,6 +478,10 @@ def _quarantine_slot_dir(slot_dir: Path, inspection: _SlotInspection) -> bool:
     )
 
 
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _slot_process_liveness(
     payload: Mapping[str, object],
     *,
@@ -469,32 +492,27 @@ def _slot_process_liveness(
 
     Current slot leases (which carry ``owner_host``) require strict host,
     ``boot_id``, and ``pidns`` scope matching so missing scope metadata fails
-    closed. Legacy pre-scoping v1 payloads without ``owner_host`` retain
-    lenient local probing for backward compatibility.
+    closed, except that a lease from an earlier boot of this machine is proven
+    dead. Legacy pre-scoping v1 payloads without ``owner_host`` retain lenient
+    local probing for backward compatibility.
+
+    A PID that is not a positive integer is unknown (``None``), never dead, in
+    every scope. A missing ``child_pid`` means no child has been recorded yet.
     """
     raw_pid = payload.get(pid_key)
     if raw_pid is None and pid_key == "child_pid":
         return False
 
     has_scope = "owner_host" in payload
-    raw_host = payload.get("owner_host")
-    owner_host = raw_host if isinstance(raw_host, str) and raw_host else None
-    raw_boot_id = payload.get("owner_boot_id")
-    owner_boot_id = raw_boot_id if isinstance(raw_boot_id, str) and raw_boot_id else None
-    raw_pidns = payload.get("owner_pidns")
-    owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
-
-    pid: object = (
-        None
-        if raw_pid is None
-        else (raw_pid if isinstance(raw_pid, bool) else _int_or_none(raw_pid))
-    )
+    start_ticks_key = f"{pid_key.removesuffix('_pid')}_start_ticks"
     return probe_process_liveness(
-        pid=pid,
-        host=owner_host,
-        boot_id=owner_boot_id,
-        pidns=owner_pidns,
+        pid=parse_pid(raw_pid) if isinstance(raw_pid, int) else None,
+        host=_text_or_none(payload.get("owner_host")),
+        machine_id=_text_or_none(payload.get("owner_machine_id")),
+        boot_id=_text_or_none(payload.get("owner_boot_id")),
+        pidns=_text_or_none(payload.get("owner_pidns")),
         create_time=parse_float(payload.get(create_time_key)),
+        start_ticks=payload.get(start_ticks_key),
         require_host=has_scope,
         require_boot_id=has_scope,
         require_pidns=has_scope,
@@ -557,6 +575,9 @@ class HostAdmissionGate:
         probe_mono = time.monotonic()
         deadline = None if self.acquire_timeout_s is None else probe_mono + self.acquire_timeout_s
         reported_wait = False
+        # Each slot that cannot be reclaimed safely is logged once per acquisition,
+        # not on every poll.
+        refusals_logged: set[Path] = set()
         while True:
             fs_now = probe_fs_time + (time.monotonic() - probe_mono)
             for slot_id in range(self.limit):
@@ -567,6 +588,7 @@ class HostAdmissionGate:
                     metadata=metadata or {},
                     fs_now=fs_now,
                     deadline=deadline,
+                    refusals_logged=refusals_logged,
                 )
                 if lease is not None:
                     return lease
@@ -688,6 +710,7 @@ class HostAdmissionGate:
                     return
                 current["child_pid"] = child_pid
                 current["child_create_time"] = _process_create_time(child_pid)
+                current["child_start_ticks"] = process_start_ticks(child_pid)
                 current["external_id"] = external_id
                 current["backend"] = backend
                 current["updated_at"] = _now()
@@ -712,6 +735,7 @@ class HostAdmissionGate:
         current = dict(inspection.payload)
         current["child_pid"] = child_pid
         current["child_create_time"] = _process_create_time(child_pid)
+        current["child_start_ticks"] = process_start_ticks(child_pid)
         current["external_id"] = external_id
         current["backend"] = backend
         current["updated_at"] = _now()
@@ -727,13 +751,16 @@ class HostAdmissionGate:
         metadata: dict[str, object],
         fs_now: float | None = None,
         deadline: float | None = None,
+        refusals_logged: set[Path] | None = None,
     ) -> HostAdmissionLease | None:
         slot_dir = self.namespace_dir / f"slot-{slot_id}"
         try:
             retry_on_win_permission(lambda: os.mkdir(slot_dir), deadline=deadline)
         except FileExistsError:
             current_fs_now = probe_fs_now(self.namespace_dir) if fs_now is None else fs_now
-            if not self._reclaim_if_stale(slot_dir, fs_now=current_fs_now):
+            if not self._reclaim_if_stale(
+                slot_dir, fs_now=current_fs_now, refusals_logged=refusals_logged
+            ):
                 return None
             try:
                 retry_on_win_permission(lambda: os.mkdir(slot_dir), deadline=deadline)
@@ -819,12 +846,15 @@ class HostAdmissionGate:
                 "label": label,
                 "pool_id": pool_id,
                 "owner_host": ident.host,
+                "owner_machine_id": ident.machine_id,
                 "owner_boot_id": ident.boot_id,
                 "owner_pidns": ident.pidns,
                 "owner_pid": ident.pid,
                 "owner_create_time": ident.create_time,
+                "owner_start_ticks": ident.start_ticks,
                 "child_pid": None,
                 "child_create_time": None,
+                "child_start_ticks": None,
                 "external_id": None,
                 "backend": None,
                 "acquired_at": _now(),
@@ -908,16 +938,26 @@ class HostAdmissionGate:
             return _quarantine_slot_dir(slot_dir, inspection)
         return False
 
-    def _reclaim_if_stale(self, slot_dir: Path, *, fs_now: float | None = None) -> bool:
+    def _reclaim_if_stale(
+        self,
+        slot_dir: Path,
+        *,
+        fs_now: float | None = None,
+        refusals_logged: set[Path] | None = None,
+    ) -> bool:
         inspection = _inspect_slot_dir(slot_dir)
         if inspection.kind == "absent":
             return True
         if inspection.kind != "valid":
-            log.warning(
-                "Refusing to reclaim host admission slot %s (%s)",
-                slot_dir,
-                inspection.detail,
-            )
+            if refusals_logged is None or slot_dir not in refusals_logged:
+                log.warning(
+                    "Refusing to reclaim host admission slot %s (%s); "
+                    "`metaproc pool host-slots` lists it as unreadable",
+                    slot_dir,
+                    inspection.detail,
+                )
+                if refusals_logged is not None:
+                    refusals_logged.add(slot_dir)
             return False
 
         current_fs_now = probe_fs_now(self.namespace_dir) if fs_now is None else fs_now
@@ -966,7 +1006,10 @@ def list_host_admission_slots(
 
     This is intentionally read-only. Stale lease reclamation remains in the
     admission gate, so inspection cannot change launch behavior. Hidden
-    ``.slot-*`` quarantine tombstones and symlinks are ignored.
+    ``.slot-*`` quarantine tombstones are ignored. A ``slot-*`` entry the gate
+    cannot read safely (a symlink, a non-directory, an unexpected entry, or an
+    unreadable lease) is listed with status ``unreadable``, because it blocks
+    its slot until an operator removes it.
     """
     root = root_dir or default_host_admission_root()
     safe_namespace = _safe_segment(namespace)
@@ -976,13 +1019,31 @@ def list_host_admission_slots(
 
     snapshots: list[HostAdmissionSlotSnapshot] = []
     for slot_dir in sorted(namespace_dir.glob("slot-*")):
-        if slot_dir.is_symlink() or not slot_dir.is_dir():
-            continue
         inspection = _inspect_slot_dir(slot_dir)
+        if inspection.kind == "absent":
+            continue
+        age_s = max(0.0, time.time() - inspection.mtime) if inspection.mtime else 0.0
         if inspection.kind != "valid":
+            snapshots.append(
+                HostAdmissionSlotSnapshot(
+                    namespace=safe_namespace,
+                    slot_id=_slot_id_from_dir(slot_dir),
+                    slot_dir=slot_dir,
+                    label="",
+                    pool_id="",
+                    limit=None,
+                    owner_pid=None,
+                    child_pid=None,
+                    owner_alive=None,
+                    child_alive=None,
+                    age_s=age_s,
+                    acquired_at=None,
+                    updated_at=None,
+                    unreadable_detail=inspection.detail or inspection.kind,
+                )
+            )
             continue
         payload = inspection.payload
-        age_s = max(0.0, time.time() - inspection.mtime)
         if payload is None:
             slot_id = _slot_id_from_dir(slot_dir)
             snapshots.append(
@@ -1023,8 +1084,8 @@ def list_host_admission_slots(
                 limit=_int_or_none(payload.get("limit")),
                 owner_pid=owner_pid,
                 child_pid=child_pid,
-                owner_alive=owner_liveness is not False,
-                child_alive=child_liveness is not False,
+                owner_alive=owner_liveness,
+                child_alive=child_liveness,
                 age_s=age_s,
                 acquired_at=payload.get("acquired_at"),
                 updated_at=payload.get("updated_at"),
@@ -1060,7 +1121,7 @@ def _int_or_none(value: object) -> int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value) if math.isfinite(value) else None
+        return int(value) if math.isfinite(value) and value.is_integer() else None
     if not isinstance(value, str):
         return None
     try:
