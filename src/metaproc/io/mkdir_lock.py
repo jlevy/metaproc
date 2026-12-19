@@ -20,7 +20,8 @@ Fail-closed reclaim policy:
     With ``reclaim_dead=True`` (default), only holders strictly proven dead on
     the local ``(host, machine_id, boot_id, pidns, timens, pid,
     start_ticks/create_time)`` scope, or recorded by this machine (host name and a
-    known machine id) and PID namespace during an earlier boot, are quarantined in
+    known machine id) in the host's own PID namespace during an earlier boot (on
+    Linux, never from a container or a WSL2 distribution), are quarantined in
     one syscall via ``os.rename(lock_path, .<name>.stale-<token>)`` while protected
     by a ``.<name>.guard-<24hex>`` hazard-pointer guard. ``machine_id`` is the
     first 32 hex digits of HMAC-SHA256 keyed by the platform machine identifier,
@@ -99,6 +100,10 @@ _ANY_GUARD_RE = re.compile(r"^\..+\.guard-[0-9a-f]{24}$")
 _CREATE_TIME_TOLERANCE_S = 1.0
 _BOOT_FALLBACK_TOLERANCE_S = 5
 _BOOT_PREFIX = "boot:"
+# The kernel's initial PID namespace (PROC_PID_INIT_INO), the host's own. Containers
+# started from one image share a machine id and can show one namespace inode number, so
+# only records written and read here can prove an earlier boot on Linux.
+_LINUX_INITIAL_PIDNS = "pid:[4026531836]"
 _GENERIC_HOST_NAMES = frozenset(
     {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6"}
 )
@@ -345,17 +350,22 @@ def _local_machine_id() -> str | None:
 
 
 def _is_earlier_boot_of_this_machine(
-    host: str, machine_id: str | None, recorded: str, current: str
+    host: str, machine_id: str | None, pidns: object, recorded: str, current: str
 ) -> bool:
     """Return whether a record with this machine's name, machine id, and PID namespace is
     from an earlier boot of this machine, so its owner cannot still be running.
 
-    The machine id must be known: a host name alone does not identify a machine. Both
-    boot ids must be exact kernel boot ids, not ``boot:<seconds>`` fallbacks, which a
-    clock step can change without a reboot. Generic host names (``localhost`` and its
-    variants) never qualify: unrelated machines share them.
+    The machine id must be known: a host name alone does not identify a machine. On
+    Linux the PID namespace must be the initial one: containers started from one image
+    share a machine id, and a container recreated after a reboot can show the same
+    namespace inode number. Both boot ids must be exact kernel boot ids, not
+    ``boot:<seconds>`` fallbacks, which a clock step can change without a reboot.
+    Generic host names (``localhost`` and its variants) never qualify: unrelated
+    machines share them.
     """
     if machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
+        return False
+    if sys.platform.startswith("linux") and pidns != _LINUX_INITIAL_PIDNS:
         return False
     if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
         return False
@@ -607,9 +617,9 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
 
     ``False`` only when strictly proven dead: within the current ``(host, machine_id,
     boot_id, pidns, timens)`` scope by PID and start identity, or because the record
-    names this machine (a known machine id) and PID namespace in an earlier boot. Any
-    missing, remote, or mismatched scope, or a ``/proc`` from another PID namespace, is
-    unknown (``None``).
+    names this machine (a known machine id) and, on Linux, the initial PID namespace in
+    an earlier boot. Any missing, remote, or mismatched scope, or a ``/proc`` from
+    another PID namespace, is unknown (``None``).
     """
     raw_host = owner.get("host")
     if not isinstance(raw_host, str) or not raw_host or raw_host != platform.node():
@@ -626,7 +636,9 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
         return None
     if not _boot_ids_match(rec_boot, cur_boot):
         # Every process of an earlier boot of this machine has exited.
-        earlier = _is_earlier_boot_of_this_machine(raw_host, machine_id, rec_boot, cur_boot)
+        earlier = _is_earlier_boot_of_this_machine(
+            raw_host, machine_id, owner.get("pidns"), rec_boot, cur_boot
+        )
         return False if earlier else None
     if _text_or_none(owner.get("timens")) != _local_timens():
         # ``start_ticks`` is shown relative to the reader's time namespace.

@@ -398,6 +398,8 @@ _CURRENT_BOOT_ID = "22222222-3333-4444-8555-666666666666"
 
 
 _MACHINE_ID = "0123456789abcdef0123456789abcdef"
+_INITIAL_PIDNS = "pid:[4026531836]"
+_CONTAINER_PIDNS = "pid:[4026532312]"
 
 
 def test_lock_held_when_the_host_went_down_is_reclaimed_after_a_reboot(
@@ -406,6 +408,9 @@ def test_lock_held_when_the_host_went_down_is_reclaimed_after_a_reboot(
     monkeypatch.setattr("platform.node", lambda: "build-host")
     monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
     monkeypatch.setattr(ml, "_local_machine_id", lambda: _MACHINE_ID)
+    if sys.platform.startswith("linux"):
+        # An earlier boot is proven only in the host's own PID namespace.
+        monkeypatch.setattr(ml, "_local_pidns", lambda **_kw: _INITIAL_PIDNS)
     lock_path = tmp_path / "rebooted.lock"
     record = _dead_owner_record("held-at-reboot")
     record["boot_id"] = _EARLIER_BOOT_ID
@@ -413,6 +418,32 @@ def test_lock_held_when_the_host_went_down_is_reclaimed_after_a_reboot(
 
     lease = acquire_dir_lock(lock_path, timeout=0.0)
     assert lease.release() is True
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_container_lock_from_an_earlier_boot_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strif review M1: a container's lock never proves an earlier boot.
+
+    Containers started from one image share a machine id, and a container recreated
+    after a reboot can show the same PID namespace inode, so a live container's lock
+    looked like a leftover of an earlier boot. It is unknown: kept for the operator.
+    """
+    monkeypatch.setattr("platform.node", lambda: "build-host")
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: _MACHINE_ID)
+    monkeypatch.setattr(ml, "_local_pidns", lambda **_kw: _CONTAINER_PIDNS)
+    lock_path = tmp_path / "container.lock"
+    record = _dead_owner_record("container-at-reboot")
+    assert record["pidns"] == _CONTAINER_PIDNS
+    record["boot_id"] = _EARLIER_BOOT_ID
+    _write_owner_record(lock_path, record)
+
+    assert ml._probe_owner_liveness(record) is None
+    with pytest.raises(LockTimeoutError):
+        acquire_dir_lock(lock_path, timeout=0.0)
+    assert release_dir_lock(lock_path) is True
 
 
 @pytest.mark.parametrize(

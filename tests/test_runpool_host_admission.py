@@ -2087,6 +2087,7 @@ def test_live_guard_survives_a_boot_time_step(
 def test_guard_from_an_earlier_boot_is_removed(tmp_path: Path) -> None:
     """Review D5: a guard written in an earlier boot of this machine is proven dead."""
     _uuid_boot_id_required()
+    _host_pid_namespace_required()
     namespace_dir, slot_dir = _guard_namespace(tmp_path)
     guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-old-boot")
     guard = json.loads(guard_path.read_text(encoding="utf-8"))
