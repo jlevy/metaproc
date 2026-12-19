@@ -49,8 +49,22 @@ Each exception is still audited: an entry below records the release it was revie
 against and what changed, and a version bump requires a fresh review, not an edited
 version number.
 
-Seven exact first-party releases are exempt from the ordinary cool-off for this release:
+Eight exact first-party releases are exempt from the ordinary cool-off for this release:
 
+- `strif==4.0.0rc1`, adopted with the owner’s explicit first-party cool-off exemption
+  for all of its first-party packages on 2026-12-19. Reviewed against `3.1.0`: same MIT
+  license, `jlevy/strif` source repository and Python `>=3.11,<4.0` floor, and still no
+  runtime dependencies.
+  It adds `strif.dir_lock`, the `mkdir_lock/v1.0` directory mutex that replaces
+  Metaproc’s own lock module.
+  Its 3.2 changes give `new_timestamped_uid()` a six-digit fraction, which Metaproc’s ID
+  readers accept beside the earlier ten-digit one, and change the `file_mtime_hash` key,
+  which Metaproc uses only in memory.
+  Softschema, metabrowser, kpress and prettyfmt accept it without a version cap.
+  Until the release candidate is on PyPI, uv builds it from the reviewed commit
+  `4c49134fa4c8c9c06b35545555cc46a202f2b300` through `[tool.uv.sources]` in
+  `pyproject.toml`, which the cool-off does not cover; the package-scoped `uv.toml`
+  entry replaces that pin with the PyPI upload;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
   on 2026-10-25. Reviewed against `0.8.0`: same MIT license, `jlevy/softschema` source
   repository, Python `>=3.11,<4.0` floor, and five direct dependencies.

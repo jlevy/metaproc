@@ -515,8 +515,9 @@ filesystems such as NFS, Filestore, and SMB:
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `metaproc.io.mkdir_lock` (an exclusive single-file directory
-mutex holding `owner.json` with fail-closed dead-owner quarantine).
+The reusable mutex is strif’s `mkdir_lock` (`mkdir_lock/v1.0`: a directory holding
+`lock_info.json`, with fail-closed dead-owner reclaim; see the
+[strif reference](https://github.com/jlevy/strif/blob/4c49134fa4c8c9c06b35545555cc46a202f2b300/docs/mkdir-lock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.
