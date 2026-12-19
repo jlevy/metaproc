@@ -1,0 +1,7 @@
+owner_type: local
+owner_host: example-host
+owner_pid: 6010
+owner_token: 3df889cfb7728f4d60cd59abe0a1c7f7
+started_at: '2026-12-19T22:37:54'
+last_heartbeat_at: '2026-12-19T22:37:54'
+command_summary: run-process example.process.md

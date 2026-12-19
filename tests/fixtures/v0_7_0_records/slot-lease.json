@@ -1,0 +1,18 @@
+{
+  "acquired_at": "2026-12-19T22:37:54Z",
+  "backend": "local",
+  "child_create_time": 1797719873.85,
+  "child_pid": 6010,
+  "external_id": null,
+  "label": "example-leaf",
+  "limit": 2,
+  "metadata": {},
+  "namespace": "local-agents",
+  "owner_create_time": 1797719873.85,
+  "owner_pid": 6010,
+  "pool_id": "pool-example",
+  "schema": "metaproc.runpool.host-admission/v1",
+  "slot_id": 0,
+  "token": "5d5c38d830e24781a53bb7bb85a0e598",
+  "updated_at": "2026-12-19T22:37:54Z"
+}

@@ -171,8 +171,9 @@ class HostAdmissionSlotSnapshot:
 
         - ``alive``: the owner or the recorded child is running.
         - ``unknown``: neither is proven alive, but at least one cannot be proven
-          dead (another host, another PID namespace of this boot, or a malformed
-          PID). The gate never reclaims such a slot.
+          dead (another host or machine, another PID or time namespace, an earlier
+          boot that cannot be proven, a foreign ``/proc``, or a malformed PID). The
+          gate never reclaims such a slot.
         - ``unreadable``: the slot's record cannot be read safely. The gate never
           reclaims such a slot either.
         - ``stale``: both are proven dead; the next acquisition reclaims the slot.
@@ -725,12 +726,14 @@ def _read_slot_reclaim_guard_file(
 
 
 def _probe_slot_reclaim_guard_liveness(guard: Mapping[str, object]) -> bool | None:
+    """Judge a guard's writer by the scoped liveness rule, like a slot's owner."""
     return probe_process_liveness(
         pid=guard.get("pid"),
         host=_text_or_none(guard.get("host")),
         machine_id=_text_or_none(guard.get("machine_id")),
         boot_id=_text_or_none(guard.get("boot_id")),
         pidns=_text_or_none(guard.get("pidns")),
+        timens=_text_or_none(guard.get("timens")),
         create_time=parse_float(guard.get("create_time")),
         start_ticks=guard.get("start_ticks"),
         require_host=True,
@@ -955,6 +958,7 @@ def _publish_slot_reclaim_guard(
             "machine_id": ident.machine_id,
             "boot_id": ident.boot_id,
             "pidns": ident.pidns,
+            "timens": ident.timens,
             "pid": ident.pid,
             "create_time": ident.create_time,
             "start_ticks": ident.start_ticks,
@@ -1478,13 +1482,22 @@ def _earlier_stage_at_slot(
 def _slot_process_liveness(
     payload: Mapping[str, object], *, pid_key: str, create_time_key: str
 ) -> bool | None:
-    """Probe a slot's recorded owner or child process with host/boot/pidns scoping.
+    """Probe a slot's recorded owner or child process with the scoped liveness rule.
 
-    Current slot leases (which carry ``owner_host``) require strict host,
-    ``boot_id``, and ``pidns`` scope matching so missing scope metadata fails
-    closed, except that a lease from an earlier boot of this machine is proven
-    dead. Legacy pre-scoping v1 payloads without ``owner_host`` retain lenient
-    local probing for backward compatibility.
+    Current slot leases (which carry ``owner_host``) require the strict scope of
+    :func:`~metaproc.io.process_liveness.owner_scope` (host, machine id, boot id,
+    Linux PID and time namespaces) so missing scope metadata fails closed, except
+    that a lease from an earlier boot of this machine is proven dead. The child is
+    judged in its owner's scope, since the owner spawns it in its own namespaces.
+    Legacy pre-scoping v1 payloads without ``owner_host`` (metaproc v0.7.0) retain
+    lenient local probing for backward compatibility.
+
+    Unlike the orchestrator lease, a slot has no heartbeat, so the earlier-boot
+    verdict cannot be cross-checked against fresh evidence of life: the record is
+    written only at acquisition and when a child is recorded, so a slot held for hours
+    by a live owner is as old as one left by a dead boot. Slots therefore rely on the
+    rule's assumption that machines sharing a slot directory do not share both a host
+    name and a machine id.
 
     A PID that is not a positive integer is unknown (``None``), never dead, in
     every scope. A missing ``child_pid`` means no child has been recorded yet.
@@ -1500,6 +1513,7 @@ def _slot_process_liveness(
         machine_id=_text_or_none(payload.get("owner_machine_id")),
         boot_id=_text_or_none(payload.get("owner_boot_id")),
         pidns=_text_or_none(payload.get("owner_pidns")),
+        timens=_text_or_none(payload.get("owner_timens")),
         create_time=parse_float(payload.get(create_time_key)),
         start_ticks=payload.get(start_ticks_key),
         require_host=has_scope,
@@ -1926,6 +1940,7 @@ class HostAdmissionGate:
                 "owner_pid": ident.pid,
                 "owner_create_time": ident.create_time,
                 "owner_start_ticks": ident.start_ticks,
+                "owner_timens": ident.timens,
                 "child_pid": None,
                 "child_create_time": None,
                 "child_start_ticks": None,

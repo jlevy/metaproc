@@ -52,7 +52,12 @@ from metaproc.io.mkdir_lock import (
     acquire_mkdir_lock,
     release_mkdir_lock,
 )
-from metaproc.io.process_liveness import local_boot_id, local_pidns
+from metaproc.io.process_liveness import (
+    local_boot_id,
+    local_machine_id,
+    local_pidns,
+    local_timens,
+)
 
 
 @dataclass
@@ -478,7 +483,9 @@ class TestVehicleBLockHardening:
                     "token": "dead-vb-owner",
                     "host": platform.node(),
                     "boot_id": local_boot_id(),
+                    "machine_id": local_machine_id(),
                     "pidns": local_pidns(),
+                    "timens": local_timens(),
                     "pid": 2147483647,
                     "create_time": 1.0,
                 }

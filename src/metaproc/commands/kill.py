@@ -20,11 +20,8 @@ from metaproc.io.orchestrator_lease import (
     clear_orchestrator_lease,
 )
 from metaproc.io.process_liveness import (
-    boot_ids_match,
     is_local_pid_alive,
-    local_boot_id,
-    local_host,
-    local_pidns,
+    owner_scope,
     parse_float,
     parse_pid,
     parse_start_ticks,
@@ -95,29 +92,31 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     owner_host = str(raw.get("owner_host") or "")
     owner_pid = _parse_pid(raw.get("owner_pid"))
     owner_token = str(raw.get("owner_token") or "")
-    raw_boot_id = raw.get("owner_boot_id")
-    owner_boot_id = raw_boot_id if isinstance(raw_boot_id, str) and raw_boot_id else None
-    raw_pidns = raw.get("owner_pidns")
-    owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
     owner_create_time = parse_float(raw.get("owner_create_time"))
-    owner_start_ticks = parse_start_ticks(raw.get("owner_start_ticks"))
     raw_schema = raw.get("lease_schema")
     is_v2 = (
         isinstance(raw_schema, int)
         and not isinstance(raw_schema, bool)
         and raw_schema >= LEASE_SCHEMA_VERSION
     )
-    current_boot = local_boot_id()
-    current_pidns = local_pidns()
-    boot_mismatch = (is_v2 and current_boot is not None and owner_boot_id is None) or (
-        owner_boot_id is not None and not boot_ids_match(owner_boot_id, current_boot)
+    raw_timens = _text_or_none(raw.get("owner_timens"))
+    scope = owner_scope(
+        host=owner_host or None,
+        machine_id=_text_or_none(raw.get("owner_machine_id")),
+        boot_id=_text_or_none(raw.get("owner_boot_id")),
+        pidns=_text_or_none(raw.get("owner_pidns")),
+        timens=raw_timens,
+        require_host=True,
+        require_boot_id=is_v2,
+        require_pidns=is_v2,
     )
-    pidns_mismatch = (is_v2 and current_pidns is not None and owner_pidns is None) or (
-        owner_pidns is not None and owner_pidns != current_pidns
+    # Start ticks are comparable only within the time namespace `owner_scope` compared.
+    owner_start_ticks = (
+        parse_start_ticks(raw.get("owner_start_ticks")) if is_v2 or raw_timens is not None else None
     )
 
     effective_sig = "SIGKILL" if force else sig
-    if not owner_host or owner_host != local_host() or boot_mismatch or pidns_mismatch:
+    if scope != "local":
         return {
             "scope": "orchestrator",
             "status": "remote_orchestrator",
@@ -127,7 +126,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
             "lease_cleared": False,
             "message": (
                 "No local runpool exists, and the orchestrator lease belongs to a different "
-                "host, boot session, or PID namespace."
+                "host, machine, boot session, PID namespace, or time namespace."
             ),
         }
     if owner_pid is None:
@@ -141,29 +140,46 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
             "message": "No local runpool exists, and the orchestrator lease has no PID.",
         }
 
-    # Refuse to signal a recycled PID whose recorded start identity no longer matches.
-    # `start_ticks` does not move when the wall clock is stepped; `create_time` is only
-    # the fallback for leases without it.
-    if owner_create_time is not None or owner_start_ticks is not None:
-        if (
-            process_identity_matches(
-                owner_pid, create_time=owner_create_time, start_ticks=owner_start_ticks
-            )
-            is False
-        ):
-            lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
-            return {
-                "scope": "orchestrator",
-                "status": "already_exited",
-                "owner_host": owner_host,
-                "owner_pid": owner_pid,
-                "signal_sent": effective_sig,
-                "lease_cleared": lease_cleared,
-                "message": (
-                    "Orchestrator PID was recycled by a newer process; skipped signaling and "
-                    "cleared the stale lease."
-                ),
-            }
+    # Signal only a process whose recorded start identity is verified. `start_ticks` does
+    # not move when the wall clock is stepped; `create_time` is only the fallback for
+    # leases without it. A recycled PID is skipped and its stale lease cleared. A recorded
+    # start that cannot be verified (the live start cannot be read, or the recorded start
+    # is later than the live process's) is left alone unless `--force` is given. A lease
+    # written by v0.7.0 records no start at all and is signaled by PID, as v0.7.0 did.
+    identity = process_identity_matches(
+        owner_pid,
+        create_time=owner_create_time,
+        start_ticks=owner_start_ticks,
+        require_evidence=owner_create_time is not None or owner_start_ticks is not None,
+    )
+    if identity is False:
+        lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
+        return {
+            "scope": "orchestrator",
+            "status": "already_exited",
+            "owner_host": owner_host,
+            "owner_pid": owner_pid,
+            "signal_sent": effective_sig,
+            "lease_cleared": lease_cleared,
+            "message": (
+                "Orchestrator PID was recycled by a newer process; skipped signaling and "
+                "cleared the stale lease."
+            ),
+        }
+    if identity is None and not force:
+        return {
+            "scope": "orchestrator",
+            "status": "unverified_owner",
+            "owner_host": owner_host,
+            "owner_pid": owner_pid,
+            "signal_sent": effective_sig,
+            "lease_cleared": False,
+            "message": (
+                f"The orchestrator lease's recorded process start cannot be verified against "
+                f"PID {owner_pid}, so nothing was signaled and the lease was left in place. "
+                "Check the process, then rerun with --force to send SIGKILL anyway."
+            ),
+        }
 
     os_sig = signal_mod.SIGKILL if force else _parse_signal(effective_sig)
     status = _send_signal(owner_pid, os_sig)
@@ -188,6 +204,10 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
 
 def _parse_pid(value: Any) -> int | None:
     return parse_pid(value)
+
+
+def _text_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _parse_signal(value: str) -> signal_mod.Signals:
@@ -245,7 +265,12 @@ def kill(
         False, "--drain", help="Don't kill running processes, just prevent new launches"
     ),
     force: bool = typer.Option(
-        False, "--force", help="SIGKILL immediately, skip graceful SIGTERM phase"
+        False,
+        "--force",
+        help=(
+            "SIGKILL immediately, skip graceful SIGTERM phase; also signal a local "
+            "orchestrator whose recorded process start cannot be verified"
+        ),
     ),
     format: str | None = typer.Option(  # noqa: UP007
         None, "--format", help="Output format: text or json"
@@ -275,6 +300,7 @@ def kill(
                 "remote_orchestrator",
                 "missing_owner_pid",
                 "still_running",
+                "unverified_owner",
             }:
                 raise SystemExit(1) from None
             return

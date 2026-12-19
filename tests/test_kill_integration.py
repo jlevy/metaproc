@@ -15,8 +15,14 @@ from strif import atomic_output_file
 from typer.testing import CliRunner
 
 from metaproc.cli import app
+from metaproc.io import process_liveness as pl
 from metaproc.io import to_yaml_string
-from metaproc.io.process_liveness import local_boot_id, local_pidns
+from metaproc.io.process_liveness import (
+    local_boot_id,
+    local_machine_id,
+    local_pidns,
+    local_timens,
+)
 from metaproc.osutils.memory_pressure import PressureLevel
 from metaproc.paths import (
     ORCHESTRATOR_LEASE_FILE,
@@ -130,8 +136,10 @@ def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) ->
         "lease_schema": 2,
         "owner_type": "local",
         "owner_host": platform.node(),
+        "owner_machine_id": local_machine_id(),
         "owner_boot_id": "different-boot-session",
         "owner_pidns": local_pidns(),
+        "owner_timens": local_timens(),
         "owner_pid": os.getpid(),
         "owner_create_time": psutil.Process(os.getpid()).create_time(),
         "owner_token": "tok-boot",
@@ -266,11 +274,15 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
     mock_kill.assert_not_called()
 
     # 3. boot:<int> fallback tolerates +-1s jitter across Windows processes (signals local PID).
+    # Simulates a platform without machine ids, PID namespaces, or time namespaces.
     v2_jitter = dict(v2_missing_boot, owner_boot_id="boot:1700000001")
     with atomic_output_file(lease_path) as tmp:
         Path(tmp).write_text(to_yaml_string(v2_jitter), encoding="utf-8")
-    monkeypatch.setattr("metaproc.commands.kill.local_boot_id", lambda: "boot:1700000000")
-    monkeypatch.setattr("metaproc.commands.kill.local_pidns", lambda: None)
+    monkeypatch.setattr(pl, "_is_linux", lambda: False)
+    monkeypatch.setattr(pl, "local_boot_id", lambda: "boot:1700000000")
+    monkeypatch.setattr(pl, "local_machine_id", lambda: None)
+    monkeypatch.setattr(pl, "local_pidns", lambda: None)
+    monkeypatch.setattr(pl, "local_timens", lambda: None)
     with patch("metaproc.commands.kill.os.kill") as mock_kill:
         with patch("metaproc.commands.kill.is_local_pid_alive", return_value=False):
             out2 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
@@ -281,7 +293,7 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
     empty_host = dict(v2_jitter, owner_host="")
     with atomic_output_file(lease_path) as tmp:
         Path(tmp).write_text(to_yaml_string(empty_host), encoding="utf-8")
-    monkeypatch.setattr("metaproc.commands.kill.local_host", lambda: "")
+    monkeypatch.setattr(pl, "local_host", lambda: "")
     with patch("metaproc.commands.kill.os.kill") as mock_kill:
         out3 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
     assert out3 is not None and out3["status"] == "remote_orchestrator"

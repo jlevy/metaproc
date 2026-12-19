@@ -31,7 +31,9 @@ from metaproc.io.process_liveness import (
     ProcessIdentity,
     current_process_identity,
     local_boot_id,
+    local_machine_id,
     parse_float,
+    process_create_time,
 )
 from metaproc.runpool import host_admission as ha
 from metaproc.runpool.host_admission import (
@@ -1035,8 +1037,10 @@ def test_huge_json_numbers_fail_closed_without_raising() -> None:
     assert ha._parse_json_mapping(b'{"token":"x","owner_pid":' + (b"9" * 5000) + b"}") is None
     huge_payload: dict[str, object] = {
         "owner_host": platform.node(),
+        "owner_machine_id": current_process_identity().machine_id,
         "owner_boot_id": current_process_identity().boot_id,
         "owner_pidns": current_process_identity().pidns,
+        "owner_timens": current_process_identity().timens,
         "owner_pid": os.getpid(),
         "owner_create_time": 10**400,
     }
@@ -1401,8 +1405,10 @@ def test_slot_reclaim_guard_protects_paused_reclaimer_from_shorter_retention_pru
                 "slot_name": "slot-0",
                 "target_token": dead_tok,
                 "host": ident.host,
+                "machine_id": ident.machine_id,
                 "boot_id": ident.boot_id,
                 "pidns": ident.pidns,
+                "timens": ident.timens,
                 "pid": 2147483647,
                 "create_time": 1.0,
             }
@@ -1900,6 +1906,8 @@ def _uuid_boot_id_required() -> None:
         pytest.skip("needs a boot-session UUID (Linux or macOS)")
     if platform.node().lower().startswith("localhost"):
         pytest.skip("a generic host name never proves an earlier boot")
+    if local_machine_id() is None:
+        pytest.skip("an unknown machine id never proves an earlier boot")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="simulates Linux btime")
@@ -1987,6 +1995,75 @@ def test_slot_from_another_pid_namespace_of_this_boot_is_listed_unknown(tmp_path
         gate.release(lease)
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_slot_with_another_boot_id_from_another_pid_namespace_is_not_reclaimed(
+    tmp_path: Path,
+) -> None:
+    """Review E1, path B: a container shown a private boot id is not an earlier boot."""
+    _uuid_boot_id_required()
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.1
+    )
+    lease = asyncio.run(gate.acquire(label="container", pool_id="old"))
+    payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+    payload["owner_boot_id"] = _EARLIER_BOOT
+    payload["owner_pidns"] = "pid:[4026500000]"
+    lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+    day_ago = time.time() - 86_400
+    os.utime(lease.slot_dir, (day_ago, day_ago))
+    try:
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="blocked", pool_id="new"))
+        [snapshot] = list_host_admission_slots(root_dir=slots_root)
+        assert snapshot.status == "unknown"
+    finally:
+        gate.release(lease)
+
+
+_V070_SLOT = Path(__file__).parent / "fixtures" / "v0_7_0_records" / "slot-lease.json"
+
+
+@pytest.mark.parametrize("holder", ["live", "exited"])
+def test_v070_slot_fixture_is_reclaimed_only_when_its_holder_is_gone(
+    tmp_path: Path, holder: str
+) -> None:
+    """Review E9: a slot record captured from v0.7.0 (no scope fields) is probed by PID."""
+    payload = json.loads(_V070_SLOT.read_text(encoding="utf-8"))
+    assert "owner_host" not in payload
+    if holder == "live":
+        pid = os.getpid()
+        create_time = process_create_time(pid)
+    else:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        pid, create_time = proc.pid, 1.0
+    payload.update(
+        owner_pid=pid, owner_create_time=create_time, child_pid=pid, child_create_time=create_time
+    )
+    slots_root = tmp_path / "slots"
+    slot_dir = slots_root / payload["namespace"] / "slot-0"
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "lease.json").write_text(json.dumps(payload), encoding="utf-8")
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
+    )
+    [snapshot] = list_host_admission_slots(root_dir=slots_root)
+    if holder == "live":
+        assert snapshot.status == "alive"
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="contender", pool_id="new"))
+        assert json.loads((slot_dir / "lease.json").read_text(encoding="utf-8")) == payload
+    else:
+        assert snapshot.status == "stale"
+        lease = asyncio.run(gate.acquire(label="contender", pool_id="new"))
+        try:
+            assert lease.slot_id == 0
+            assert lease.token != payload["token"]
+        finally:
+            gate.release(lease)
+
+
 @pytest.mark.parametrize(
     "bad_pid", [None, "not-a-pid", float("nan"), 3.5, True, False, 0, -7, "0", "12"]
 )
@@ -1998,6 +2075,7 @@ def test_malformed_owner_pid_is_unknown_in_local_scope(bad_pid: object) -> None:
         "owner_machine_id": ident.machine_id,
         "owner_boot_id": ident.boot_id,
         "owner_pidns": ident.pidns,
+        "owner_timens": ident.timens,
         "owner_pid": bad_pid,
         "owner_create_time": None,
     }
