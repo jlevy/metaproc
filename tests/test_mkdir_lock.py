@@ -40,8 +40,8 @@ def _write_owner_record(lock_path: Path, payload: dict[str, object]) -> None:
     (lock_path / OWNER_FILE_NAME).write_text(json.dumps(payload), encoding="utf-8")
 
 
-def _dead_owner_record(token: str) -> dict[str, object]:
-    return {
+def _dead_owner_record(token: str, *, lock_name: str | None = None) -> dict[str, object]:
+    rec: dict[str, object] = {
         "version": 2,
         "token": token,
         "host": platform.node(),
@@ -50,6 +50,9 @@ def _dead_owner_record(token: str) -> dict[str, object]:
         "pid": 2147483647,
         "create_time": 1.0,
     }
+    if lock_name is not None:
+        rec["lock_name"] = lock_name
+    return rec
 
 
 def test_mkdir_lock_is_pure_stdlib_and_consumer_agnostic() -> None:
@@ -462,21 +465,23 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
 
 def test_quarantine_retention_and_scaled_flat_sidecar_pruning(tmp_path: Path) -> None:
     lock_path = tmp_path / "resource.lock"
-    _write_owner_record(lock_path, _dead_owner_record("deadtok1"))
+    dead_tok = "d0" * 12
+    _write_owner_record(lock_path, _dead_owner_record(dead_tok, lock_name="resource.lock"))
     old = time.time() - 3600
     os.utime(lock_path, (old, old))
 
-    expired_stale = tmp_path / ".resource.lock.stale-expiredtok"
-    _write_owner_record(expired_stale, _dead_owner_record("expiredtok"))
-    cleanup_hex = "a" * 24
-    expired_cleanup = tmp_path / f".resource.lock.cleanup-{cleanup_hex}"
-    cleanup_rec = _dead_owner_record("cleanedtok")
-    cleanup_rec["lock_name"] = "resource.lock"
+    expired_stale_hex = "e0" * 12
+    expired_stale = tmp_path / f".resource.lock.stale-{expired_stale_hex}"
+    _write_owner_record(
+        expired_stale, _dead_owner_record(expired_stale_hex, lock_name="resource.lock")
+    )
+    clean_hex = "a" * 24
+    expired_cleanup = tmp_path / f".resource.lock.clean-{clean_hex}"
+    cleanup_rec = _dead_owner_record("c0" * 12, lock_name="resource.lock")
     _write_owner_record(expired_cleanup, cleanup_rec)
     stage_hex = "b" * 24
     expired_stage = tmp_path / f".resource.lock.stage-{stage_hex}"
-    stage_rec = _dead_owner_record(stage_hex)
-    stage_rec["lock_name"] = "resource.lock"
+    stage_rec = _dead_owner_record(stage_hex, lock_name="resource.lock")
     _write_owner_record(expired_stage, stage_rec)
     expired_mtime = time.time() - (QUARANTINE_RETENTION_S + 60)
     for sidecar in (expired_stale, expired_cleanup, expired_stage):
@@ -485,12 +490,12 @@ def test_quarantine_retention_and_scaled_flat_sidecar_pruning(tmp_path: Path) ->
     external_target = tmp_path / "external_target"
     external_target.mkdir()
     (external_target / "keep.txt").write_text("safe", encoding="utf-8")
-    symlink_tombstone = tmp_path / ".resource.lock.stale-symlinked"
+    symlink_tombstone = tmp_path / f".resource.lock.stale-{'f' * 24}"
     symlink_tombstone.symlink_to(external_target, target_is_directory=True)
 
     lease = acquire_dir_lock(lock_path, timeout=0.0)
     try:
-        fresh_tombstone = tmp_path / ".resource.lock.stale-deadtok1"
+        fresh_tombstone = tmp_path / f".resource.lock.stale-{dead_tok}"
         assert fresh_tombstone.is_dir()
         assert (fresh_tombstone / OWNER_FILE_NAME).is_file()
         assert not expired_stale.exists()
@@ -501,11 +506,13 @@ def test_quarantine_retention_and_scaled_flat_sidecar_pruning(tmp_path: Path) ->
     finally:
         lease.release()
 
-    long_kept = tmp_path / ".resource.lock.stale-kept-long"
-    _write_owner_record(long_kept, _dead_owner_record("kept-long"))
+    kept_hex = "11" * 12
+    long_kept = tmp_path / f".resource.lock.stale-{kept_hex}"
+    _write_owner_record(long_kept, _dead_owner_record(kept_hex, lock_name="resource.lock"))
     os.utime(long_kept, (time.time() - 400, time.time() - 400))
-    long_expired = tmp_path / ".resource.lock.stale-expired-long"
-    _write_owner_record(long_expired, _dead_owner_record("expired-long"))
+    exp_long_hex = "22" * 12
+    long_expired = tmp_path / f".resource.lock.stale-{exp_long_hex}"
+    _write_owner_record(long_expired, _dead_owner_record(exp_long_hex, lock_name="resource.lock"))
     os.utime(long_expired, (time.time() - 950, time.time() - 950))
 
     with dir_lock(lock_path, timeout=600.0):
@@ -637,7 +644,7 @@ def test_windows_transient_permission_error_retries_acquire_release_and_cleanup(
 
     def flaky_rmdir(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> None:
         nonlocal rmdir_attempts
-        if ".cleanup-" in Path(path).name and rmdir_attempts < 2:
+        if ".clean-" in Path(path).name and rmdir_attempts < 2:
             rmdir_attempts += 1
             raise PermissionError("simulated WinError 32 on cleanup rmdir")
         real_rmdir(path, dir_fd=dir_fd)
@@ -755,12 +762,13 @@ def test_lease_release_raises_oserror_on_unreadable_lock_and_owner_file(
 def test_orphaned_stale_tombstone_recovers_after_retention_during_contention(
     tmp_path: Path,
 ) -> None:
-    """Expired non-empty .stale-<token> is pruned during contention; fresh one blocks."""
+    """Expired non-empty .stale-<24hex> is pruned during contention; fresh one blocks."""
     lock_path = tmp_path / "resource.lock"
-    _write_owner_record(lock_path, _dead_owner_record("orphantok1"))
+    orphan_tok = "a0" * 12
+    _write_owner_record(lock_path, _dead_owner_record(orphan_tok, lock_name="resource.lock"))
 
-    q_dir = tmp_path / ".resource.lock.stale-orphantok1"
-    _write_owner_record(q_dir, _dead_owner_record("orphantok1"))
+    q_dir = tmp_path / f".resource.lock.stale-{orphan_tok}"
+    _write_owner_record(q_dir, _dead_owner_record(orphan_tok, lock_name="resource.lock"))
     with pytest.raises(LockTimeoutError):
         acquire_dir_lock(lock_path, timeout=0.0)
     assert q_dir.is_dir()
@@ -1097,9 +1105,9 @@ def test_release_and_quarantine_monotonicity_under_windows_retry_tombstone_and_c
     h2_late: list[DirLock] = []
     stalled_once = False
 
-    def quarantine_after_inspect(path: Path) -> ml._LockInspection:
+    def quarantine_after_inspect(path: Path, *, raise_on_error: bool = False) -> ml._LockInspection:
         nonlocal stalled_once
-        insp = real_inspect(path)
+        insp = real_inspect(path, raise_on_error=raise_on_error)
         if path == lock_path and not stalled_once:
             stalled_once = True
             assert ml._quarantine_dead_lock(lock_path, insp) is True
@@ -1553,8 +1561,8 @@ def test_c1_pruning_preserves_unrelated_dirs_and_sibling_live_locks(tmp_path: Pa
     (stage_extra / "payload.txt").write_text("keep-extra", encoding="utf-8")
     os.utime(stage_extra, (old, old))
 
-    # 3. Empty .stale-* directory must be skipped intact; empty strict .stage-/.cleanup- may be rmdir'd.
-    empty_stale = tmp_path / ".data.lock.stale-emptyone"
+    # 3. Empty .stale-* directory must be skipped intact; empty strict .stage-/.clean- may be rmdir'd.
+    empty_stale = tmp_path / f".data.lock.stale-{'9' * 24}"
     empty_stale.mkdir()
     os.utime(empty_stale, (old, old))
 
@@ -1562,15 +1570,15 @@ def test_c1_pruning_preserves_unrelated_dirs_and_sibling_live_locks(tmp_path: Pa
     empty_stage.mkdir()
     os.utime(empty_stage, (old, old))
 
-    empty_cleanup = tmp_path / f".data.lock.cleanup-{'3' * 24}"
+    empty_cleanup = tmp_path / f".data.lock.clean-{'3' * 24}"
     empty_cleanup.mkdir()
     os.utime(empty_cleanup, (old, old))
 
     # 4. Independent sibling live locks whose names look like sidecars of data.lock.
     rel_orders = tmp_path / ".data.lock.rel-orders"
     stage_live = tmp_path / f".data.lock.stage-{'4' * 24}"
-    cleanup_live = tmp_path / f".data.lock.cleanup-{'5' * 24}"
-    stale_live = tmp_path / ".data.lock.stale-orders"
+    cleanup_live = tmp_path / f".data.lock.clean-{'5' * 24}"
+    stale_live = tmp_path / f".data.lock.stale-{'6' * 24}"
     sibling_leases = [
         acquire_dir_lock(p, timeout=0.5) for p in (rel_orders, stage_live, cleanup_live, stale_live)
     ]
@@ -1627,7 +1635,7 @@ def test_c2_pruning_detaches_stage_before_unlink_preventing_empty_dir_publicatio
                 p: os.PathLike[str] | str, *, dir_fd: int | None = None
             ) -> None:
                 nonlocal interrupted
-                if ".cleanup-" in Path(p).name and not interrupted:
+                if ".clean-" in Path(p).name and not interrupted:
                     interrupted = True
                     raise OSError(errno.EIO, "simulated crash between unlink and rmdir")
                 real_rmdir(p, dir_fd=dir_fd)
@@ -1636,9 +1644,9 @@ def test_c2_pruning_detaches_stage_before_unlink_preventing_empty_dir_publicatio
             ml._prune_expired_sidecars(lock_path, QUARANTINE_RETENTION_S, now_s=time.time())
             monkeypatch.setattr("os.rmdir", real_rmdir)
             assert interrupted is True
-            # Stage was atomically detached BEFORE unlink; the leftover empty dir is .cleanup-*.
+            # Stage was atomically detached BEFORE unlink; the leftover empty dir is .clean-*.
             assert not stage.exists()
-            cleanup_dirs = [p for p in tmp_path.iterdir() if ".data.lock.cleanup-" in p.name]
+            cleanup_dirs = [p for p in tmp_path.iterdir() if ".data.lock.clean-" in p.name]
             assert len(cleanup_dirs) == 1
             assert list(cleanup_dirs[0].iterdir()) == []
         return stage, st
@@ -1662,10 +1670,10 @@ def test_c2_pruning_detaches_stage_before_unlink_preventing_empty_dir_publicatio
 def test_c3_reclaim_guard_protects_mixed_timeout_paused_reclaimer_and_dead_malformed_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C3: Live .reclaiming-* guard protects .stale-* from shorter-timeout pruners; self-release is clean."""
+    """C3: Live .guard-* guard protects .stale-* from shorter-timeout pruners; self-release is clean."""
     lock_path = tmp_path / "data.lock"
-    dead_tok = "dead-c3-token-01"
-    _write_owner_record(lock_path, _dead_owner_record(dead_tok))
+    dead_tok = "c3" * 12
+    _write_owner_record(lock_path, _dead_owner_record(dead_tok, lock_name="data.lock"))
     tombstone = tmp_path / f".data.lock.stale-{dead_tok}"
 
     real_rename = os.rename
@@ -1715,11 +1723,11 @@ def test_c3_reclaim_guard_protects_mixed_timeout_paused_reclaimer_and_dead_malfo
     ta.start()
     assert a_paused_before_rename.wait(timeout=5.0)
 
-    # A has published a live .reclaiming-<24hex> hazard pointer.
-    guards = [p for p in tmp_path.iterdir() if p.name.startswith(".data.lock.reclaiming-")]
+    # A has published a live .guard-<24hex> hazard pointer.
+    guards = [p for p in tmp_path.iterdir() if p.name.startswith(".data.lock.guard-")]
     assert len(guards) == 1
 
-    # B reclaims the dead lock, acquires, and self-releases cleanly (zero .stale-<B> left behind).
+    # B reclaims the dead lock, acquires, and releases cleanly (zero .stale-<B> left behind).
     lease_b = acquire_dir_lock(lock_path, timeout=1.0, poll_interval=0.01)
     b_token = lease_b.token
     assert lease_b.release() is True
@@ -1733,7 +1741,7 @@ def test_c3_reclaim_guard_protects_mixed_timeout_paused_reclaimer_and_dead_malfo
     # C acquires with timeout=0 (runs _prune_expired_sidecars with retention_s=300).
     lease_c = acquire_dir_lock(lock_path, timeout=0.0)
     try:
-        # C MUST NOT have pruned tombstone because A's live .reclaiming-* guard protects dead_tok.
+        # C MUST NOT have pruned tombstone because A's live .guard-* protects dead_tok.
         assert tombstone.is_dir(), "C pruned tombstone despite A's active reclaim guard"
 
         # Resume A right before its os.rename(lock_path, tombstone).
@@ -1757,10 +1765,10 @@ def test_c3_reclaim_guard_protects_mixed_timeout_paused_reclaimer_and_dead_malfo
     assert len(a_result) == 1
     assert isinstance(a_result[0], DirLock)
     assert a_result[0].release() is True
-    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".data.lock.reclaiming-")]
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".data.lock.guard-")]
 
     # Dead local guard IS unlinked and allows expired tombstone pruning; malformed/symlink guards fail closed.
-    dead_guard = tmp_path / f".data.lock.reclaiming-{'a' * 24}"
+    dead_guard = tmp_path / f".data.lock.guard-{'a' * 24}"
     dead_guard.write_text(
         json.dumps(
             {
@@ -1777,7 +1785,7 @@ def test_c3_reclaim_guard_protects_mixed_timeout_paused_reclaimer_and_dead_malfo
         ),
         encoding="utf-8",
     )
-    bad_guard = tmp_path / f".data.lock.reclaiming-{'b' * 24}"
+    bad_guard = tmp_path / f".data.lock.guard-{'b' * 24}"
     bad_guard.write_text("{not valid json", encoding="utf-8")
 
     # Malformed guard fails closed: blocks pruning tombstone and stays intact.
@@ -1982,12 +1990,12 @@ def test_c8_mkdir_lock_imports_and_operates_without_ctypes(tmp_path: Path) -> No
 def test_c3_audit_pruner_guards_stale_prune_non_self_release_raises_and_win_utime_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pruner publishes .reclaiming-* & re-scans; non-self release raises OSError on unwritable parent; win utime retries."""
-    # 1. Pruner publishes its own .reclaiming-* guard before detaching .stale-<T> and re-scans.
+    """Pruner publishes .guard-* & re-scans; release raises OSError on unwritable parent; win utime retries."""
+    # 1. Pruner publishes its own .guard-* before detaching .stale-<T> and re-scans.
     lock_path = tmp_path / "guarded.lock"
-    stale_tok = "stale-prune-race"
+    stale_tok = "a1" * 12
     tombstone = tmp_path / f".guarded.lock.stale-{stale_tok}"
-    _write_owner_record(tombstone, _dead_owner_record(stale_tok))
+    _write_owner_record(tombstone, _dead_owner_record(stale_tok, lock_name="guarded.lock"))
     old = time.time() - (QUARANTINE_RETENTION_S + 120)
     os.utime(tombstone, (old, old))
 
@@ -2009,18 +2017,16 @@ def test_c3_audit_pruner_guards_stale_prune_non_self_release_raises_and_win_utim
     assert len(concurrent_guards) == 1
     assert tombstone.is_dir(), "pruner deleted .stale-<T> despite concurrent guard in re-scan"
     # Only the injected concurrent guard remains; pruner unlinked its own guard in finally.
-    remaining_guards = [
-        p for p in tmp_path.iterdir() if p.name.startswith(".guarded.lock.reclaiming-")
-    ]
+    remaining_guards = [p for p in tmp_path.iterdir() if p.name.startswith(".guarded.lock.guard-")]
     assert remaining_guards == concurrent_guards
     concurrent_guards[0].unlink()
     ml._prune_expired_sidecars(lock_path, QUARANTINE_RETENTION_S, now_s=time.time())
     assert not tombstone.exists()
-    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".guarded.lock.reclaiming-")]
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".guarded.lock.guard-")]
 
-    # 2. Cross-process (non-self) release_dir_lock propagates OSError on unwritable parent.
+    # 2. Release propagates OSError on unwritable parent during guard publication.
     remote_lock = tmp_path / "remote.lock"
-    remote_rec = _dead_owner_record("remote-tok")
+    remote_rec = _dead_owner_record("b2" * 12, lock_name="remote.lock")
     remote_rec["host"] = "other-host.example"
     _write_owner_record(remote_lock, remote_rec)
 
@@ -2049,3 +2055,818 @@ def test_c3_audit_pruner_guards_stale_prune_non_self_release_raises_and_win_utim
     monkeypatch.setattr("os.utime", flaky_utime)
     assert ml._touch_dir_nofollow(remote_lock) is True
     assert utime_attempts == 2
+
+
+def test_d1_delayed_owner_release_vs_concurrent_subprocess_release_preserves_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1: Unified guarded release protects successor when owner and subprocess release same handle."""
+    lock_path = tmp_path / "d1.lock"
+    h1 = acquire_dir_lock(lock_path, timeout=0.5)
+    assert h1.token is not None and h1.dev is not None and h1.ino is not None
+    tombstone = tmp_path / f".d1.lock.stale-{h1.token}"
+
+    real_rename = os.rename
+    owner_paused = threading.Event()
+    resume_owner = threading.Event()
+    owner_tid: list[int] = []
+    owner_result: list[bool] = []
+    paused_once = False
+
+    def pause_owner_before_rename(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal paused_once
+        if (
+            owner_tid
+            and threading.get_ident() == owner_tid[0]
+            and Path(src) == lock_path
+            and Path(dst) == tombstone
+            and not paused_once
+        ):
+            paused_once = True
+            owner_paused.set()
+            assert resume_owner.wait(timeout=10.0)
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.rename", pause_owner_before_rename)
+
+    def run_owner_release() -> None:
+        owner_tid.append(threading.get_ident())
+        owner_result.append(h1.release())
+
+    t_owner = threading.Thread(target=run_owner_release)
+    t_owner.start()
+    assert owner_paused.wait(timeout=5.0)
+
+    # Owner published its .guard-<24hex> BEFORE final verification.
+    guards = [p for p in tmp_path.iterdir() if p.name.startswith(".d1.lock.guard-")]
+    assert len(guards) == 1
+
+    # A separate subprocess releases the exact same (path, token, dev, ino) handle.
+    sub_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from metaproc.io.mkdir_lock import release_dir_lock\n"
+        "ok = release_dir_lock(\n"
+        "    Path(sys.argv[1]),\n"
+        "    token=sys.argv[2],\n"
+        "    expected_dev=int(sys.argv[3]),\n"
+        "    expected_ino=int(sys.argv[4]),\n"
+        ")\n"
+        "assert ok is True, f'expected True, got {ok!r}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_script, str(lock_path), h1.token, str(h1.dev), str(h1.ino)],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    # Subprocess saw owner's live guard and retained .stale-<h1.token>.
+    assert tombstone.is_dir()
+
+    # Successor h2 acquires lock_path cleanly.
+    h2 = acquire_dir_lock(lock_path, timeout=0.0)
+    try:
+        # Resume owner's delayed rename; .stale-<h1.token> blocks it atomically.
+        resume_owner.set()
+        t_owner.join(timeout=5.0)
+        monkeypatch.setattr("os.rename", real_rename)
+
+        assert owner_result == [False]
+        assert lock_path.is_dir()
+        rec = json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))
+        assert rec["token"] == h2.token
+        with pytest.raises(LockTimeoutError):
+            acquire_dir_lock(lock_path, timeout=0.0)
+        assert h2.release() is True
+    finally:
+        resume_owner.set()
+        t_owner.join(timeout=5.0)
+        monkeypatch.setattr("os.rename", real_rename)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".d1.lock.guard-")]
+
+
+def test_d2_mixed_case_guard_matches_by_target_token_across_spellings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2: Guard scans match ^\\..+\\.guard-[0-9a-f]{24}$ by target_token across all case spellings."""
+    # Part 1: Deterministic cross-platform check (works on both case-sensitive Linux & macOS).
+    lock_lo = tmp_path / "record.lock"
+    dead_tok = "d2" * 12
+    other_tok = "e2" * 12
+    tombstone = tmp_path / f".record.lock.stale-{dead_tok}"
+    _write_owner_record(tombstone, _dead_owner_record(dead_tok, lock_name="record.lock"))
+    aged = time.time() - 400.0
+    os.utime(tombstone, (aged, aged))
+
+    upper_guard = ml._publish_reclaim_guard(tmp_path / "RECORD.LOCK", dead_tok)
+    unrelated_guard = ml._publish_reclaim_guard(tmp_path / "other.lock", other_tok)
+    assert upper_guard.name.startswith(".RECORD.LOCK.guard-")
+    try:
+        blocked, block_all = ml._scan_reclaim_guards(tmp_path, "record.lock")
+        assert block_all is False
+        assert dead_tok in blocked
+        assert other_tok in blocked
+
+        # Lowercase pruner MUST honor uppercase .RECORD.LOCK.guard-* targeting dead_tok.
+        ml._prune_expired_sidecars(lock_lo, QUARANTINE_RETENTION_S, now_s=time.time())
+        assert tombstone.is_dir(), "pruner ignored mixed-case .RECORD.LOCK.guard-*"
+
+        # Releasing record.lock while an uppercase guard targets its live token retains tombstone.
+        live_lease = acquire_dir_lock(lock_lo, timeout=0.5)
+        assert live_lease.token is not None
+        live_upper_guard = ml._publish_reclaim_guard(tmp_path / "RECORD.LOCK", live_lease.token)
+        try:
+            assert live_lease.release() is True
+            assert (tmp_path / f".record.lock.stale-{live_lease.token}").is_dir()
+        finally:
+            live_upper_guard.unlink()
+            ml._remove_flat_dir(tmp_path / f".record.lock.stale-{live_lease.token}")
+
+        # Once upper_guard is gone, unrelated_guard (different target_token) does NOT block prune.
+        upper_guard.unlink()
+        ml._prune_expired_sidecars(lock_lo, QUARANTINE_RETENTION_S, now_s=time.time())
+        assert not tombstone.exists()
+    finally:
+        upper_guard.unlink(missing_ok=True)
+        unrelated_guard.unlink(missing_ok=True)
+
+    # Part 2: Full mixed-case delayed-waiter reproduction on case-insensitive volumes (macOS/Win).
+    probe_lo = tmp_path / "case_probe.tmp"
+    probe_lo.write_text("x", encoding="utf-8")
+    is_case_insensitive = (tmp_path / "CASE_PROBE.TMP").exists()
+    probe_lo.unlink()
+    if not is_case_insensitive:
+        return
+
+    ci_dir = tmp_path / "ci_case"
+    ci_dir.mkdir()
+    ci_lo = ci_dir / "record.lock"
+    ci_hi = ci_dir / "RECORD.LOCK"
+    race_tok = "f2" * 12
+    _write_owner_record(ci_lo, _dead_owner_record(race_tok, lock_name="record.lock"))
+    ci_tomb_hi = ci_dir / f".RECORD.LOCK.stale-{race_tok}"
+    ci_tomb_lo = ci_dir / f".record.lock.stale-{race_tok}"
+
+    real_rename = os.rename
+    a_paused = threading.Event()
+    resume_a = threading.Event()
+    a_done_rename = threading.Event()
+    a_tid: list[int] = []
+    a_res: list[DirLock | Exception] = []
+    paused_once = False
+
+    def pause_a_upper(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal paused_once
+        if (
+            a_tid
+            and threading.get_ident() == a_tid[0]
+            and Path(src) == ci_hi
+            and Path(dst) == ci_tomb_hi
+            and not paused_once
+        ):
+            paused_once = True
+            a_paused.set()
+            assert resume_a.wait(timeout=10.0)
+            try:
+                real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            finally:
+                a_done_rename.set()
+            return
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.rename", pause_a_upper)
+
+    def waiter_a() -> None:
+        a_tid.append(threading.get_ident())
+        try:
+            a_res.append(acquire_dir_lock(ci_hi, timeout=600.0, poll_interval=0.01))
+        except Exception as exc:  # noqa: BLE001 -- capture thread outcome
+            a_res.append(exc)
+
+    ta = threading.Thread(target=waiter_a)
+    ta.start()
+    assert a_paused.wait(timeout=5.0)
+
+    lease_b = acquire_dir_lock(ci_lo, timeout=1.0, poll_interval=0.01)
+    assert lease_b.release() is True
+    assert ci_tomb_lo.is_dir()
+    os.utime(ci_tomb_lo, (time.time() - 400.0, time.time() - 400.0))
+
+    lease_c = acquire_dir_lock(ci_lo, timeout=0.0)
+    try:
+        assert ci_tomb_lo.is_dir(), "C pruned tombstone despite A's uppercase .RECORD.LOCK.guard-*"
+        resume_a.set()
+        assert a_done_rename.wait(timeout=5.0)
+        time.sleep(0.05)
+        assert a_res == []
+        assert json.loads((ci_lo / OWNER_FILE_NAME).read_text(encoding="utf-8"))["token"] == (
+            lease_c.token
+        )
+        assert lease_c.release() is True
+    finally:
+        resume_a.set()
+        ta.join(timeout=5.0)
+        monkeypatch.setattr("os.rename", real_rename)
+    assert len(a_res) == 1 and isinstance(a_res[0], DirLock)
+    assert a_res[0].release() is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX dir_fd ESTALE guard test")
+def test_d3_estale_on_guard_open_fstat_and_read_fails_closed_preserving_tombstone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D3: ESTALE on guard open, fstat, or read returns unreadable (block_all=True), never absent."""
+    # Direct _read_reclaim_guard_file / _scan_reclaim_guards unit checks for open, fstat, read.
+    unit_dir = tmp_path / "unit"
+    unit_dir.mkdir()
+    unit_guard = ml._publish_reclaim_guard(unit_dir / "g.lock", "aa" * 12)
+    real_open = os.open
+    real_fstat = os.fstat
+    real_read = os.read
+
+    for mode in ("open", "fstat", "read"):
+        guard_fds: set[int] = set()
+
+        def spy_open(
+            path: os.PathLike[str] | str,
+            flags: int,
+            mode_bits: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+            _mode: str = mode,
+            _guard_fds: set[int] = guard_fds,
+        ) -> int:
+            if Path(path).name == unit_guard.name:
+                if _mode == "open":
+                    raise OSError(errno.ESTALE, "simulated ESTALE on guard open")
+                fd = real_open(path, flags, mode_bits, dir_fd=dir_fd)
+                _guard_fds.add(fd)
+                return fd
+            return real_open(path, flags, mode_bits, dir_fd=dir_fd)
+
+        def spy_fstat(
+            fd: int,
+            _mode: str = mode,
+            _guard_fds: set[int] = guard_fds,
+        ) -> os.stat_result:
+            if _mode == "fstat" and fd in _guard_fds:
+                raise OSError(errno.ESTALE, "simulated ESTALE on guard fstat")
+            return real_fstat(fd)
+
+        def spy_read(
+            fd: int,
+            n: int,
+            _mode: str = mode,
+            _guard_fds: set[int] = guard_fds,
+        ) -> bytes:
+            if _mode == "read" and fd in _guard_fds:
+                raise OSError(errno.ESTALE, "simulated ESTALE on guard read")
+            return real_read(fd, n)
+
+        monkeypatch.setattr("os.open", spy_open)
+        monkeypatch.setattr("os.fstat", spy_fstat)
+        monkeypatch.setattr("os.read", spy_read)
+        blocked, block_all = ml._scan_reclaim_guards(unit_dir, "g.lock")
+        monkeypatch.setattr("os.open", real_open)
+        monkeypatch.setattr("os.fstat", real_fstat)
+        monkeypatch.setattr("os.read", real_read)
+        assert block_all is True, f"expected block_all=True on ESTALE during {mode}"
+        assert blocked == set()
+        assert unit_guard.is_file()
+
+    # Delayed-waiter end-to-end reproduction for both open and read ESTALE across all scans.
+    real_rename = os.rename
+    for fail_phase in ("open", "read"):
+        case_dir = tmp_path / f"estale_{fail_phase}"
+        case_dir.mkdir()
+        lock_path = case_dir / "data.lock"
+        dead_tok = ("d3" if fail_phase == "open" else "d4") * 12
+        _write_owner_record(lock_path, _dead_owner_record(dead_tok, lock_name="data.lock"))
+        tombstone = case_dir / f".data.lock.stale-{dead_tok}"
+
+        a_paused = threading.Event()
+        resume_a = threading.Event()
+        a_done_rename = threading.Event()
+        a_tid: list[int] = []
+        a_res: list[DirLock | Exception] = []
+        paused_once = False
+
+        def pause_a(
+            src: os.PathLike[str] | str,
+            dst: os.PathLike[str] | str,
+            *,
+            src_dir_fd: int | None = None,
+            dst_dir_fd: int | None = None,
+            _lock_path: Path = lock_path,
+            _tombstone: Path = tombstone,
+            _a_tid: list[int] = a_tid,
+            _a_paused: threading.Event = a_paused,
+            _resume_a: threading.Event = resume_a,
+            _a_done: threading.Event = a_done_rename,
+        ) -> None:
+            nonlocal paused_once
+            if (
+                _a_tid
+                and threading.get_ident() == _a_tid[0]
+                and Path(src) == _lock_path
+                and Path(dst) == _tombstone
+                and not paused_once
+            ):
+                paused_once = True
+                _a_paused.set()
+                assert _resume_a.wait(timeout=10.0)
+                try:
+                    real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+                finally:
+                    _a_done.set()
+                return
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        monkeypatch.setattr("os.rename", pause_a)
+
+        def waiter_a(
+            _lock_path: Path = lock_path,
+            _a_tid: list[int] = a_tid,
+            _a_res: list[DirLock | Exception] = a_res,
+        ) -> None:
+            _a_tid.append(threading.get_ident())
+            try:
+                _a_res.append(acquire_dir_lock(_lock_path, timeout=600.0, poll_interval=0.01))
+            except Exception as exc:  # noqa: BLE001 -- capture thread outcome
+                _a_res.append(exc)
+
+        ta = threading.Thread(target=waiter_a)
+        ta.start()
+        assert a_paused.wait(timeout=5.0)
+        a_guards = [p for p in case_dir.iterdir() if p.name.startswith(".data.lock.guard-")]
+        assert len(a_guards) == 1
+        a_guard_name = a_guards[0].name
+
+        lease_b = acquire_dir_lock(lock_path, timeout=1.0, poll_interval=0.01)
+        assert lease_b.release() is True
+        assert tombstone.is_dir()
+        os.utime(tombstone, (time.time() - 400.0, time.time() - 400.0))
+
+        # Inject ESTALE on EVERY open or read of A's guard during C's acquire/prune.
+        injected_count = 0
+        opened_a_guard_fds: set[int] = set()
+
+        def estale_open(
+            path: os.PathLike[str] | str,
+            flags: int,
+            mode_bits: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+            _guard_name: str = a_guard_name,
+            _phase: str = fail_phase,
+            _fds: set[int] = opened_a_guard_fds,
+        ) -> int:
+            nonlocal injected_count
+            if Path(path).name == _guard_name:
+                if _phase == "open":
+                    injected_count += 1
+                    raise OSError(errno.ESTALE, "simulated ESTALE opening A guard")
+                fd = real_open(path, flags, mode_bits, dir_fd=dir_fd)
+                _fds.add(fd)
+                return fd
+            return real_open(path, flags, mode_bits, dir_fd=dir_fd)
+
+        def estale_read(
+            fd: int,
+            n: int,
+            _phase: str = fail_phase,
+            _fds: set[int] = opened_a_guard_fds,
+        ) -> bytes:
+            nonlocal injected_count
+            if _phase == "read" and fd in _fds:
+                injected_count += 1
+                raise OSError(errno.ESTALE, "simulated ESTALE reading A guard")
+            return real_read(fd, n)
+
+        monkeypatch.setattr("os.open", estale_open)
+        monkeypatch.setattr("os.read", estale_read)
+        lease_c = acquire_dir_lock(lock_path, timeout=0.0)
+        monkeypatch.setattr("os.open", real_open)
+        monkeypatch.setattr("os.read", real_read)
+        try:
+            assert injected_count >= 1
+            assert tombstone.is_dir(), f"C pruned tombstone on guard {fail_phase} ESTALE"
+            resume_a.set()
+            assert a_done_rename.wait(timeout=5.0)
+            time.sleep(0.05)
+            assert a_res == []
+            assert (
+                json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))["token"]
+                == lease_c.token
+            )
+            assert lease_c.release() is True
+        finally:
+            resume_a.set()
+            ta.join(timeout=5.0)
+            monkeypatch.setattr("os.rename", real_rename)
+        assert len(a_res) == 1 and isinstance(a_res[0], DirLock)
+        assert a_res[0].release() is True
+
+
+@pytest.mark.skipif(not hasattr(os, "pathconf"), reason="POSIX PC_NAME_MAX boundary test")
+def test_d4_sidecar_32_byte_boundary_221_222_223_and_224_rejects_at_acquire(
+    tmp_path: Path,
+) -> None:
+    """D4: Equal 32-byte overhead lets 221-223B names acquire+release and rejects 224B at acquire."""
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    max_ok = name_max - 32
+    if name_max == 255:
+        assert max_ok == 223
+
+    sub_release_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from metaproc.io.mkdir_lock import release_dir_lock\n"
+        "ok = release_dir_lock(\n"
+        "    Path(sys.argv[1]),\n"
+        "    token=sys.argv[2],\n"
+        "    expected_dev=int(sys.argv[3]),\n"
+        "    expected_ino=int(sys.argv[4]),\n"
+        ")\n"
+        "assert ok is True, f'expected True, got {ok!r}'\n"
+    )
+
+    for length in (max_ok - 2, max_ok - 1, max_ok):
+        case_dir = tmp_path / f"len_{length}"
+        case_dir.mkdir()
+        lock_path = case_dir / ("a" * length)
+        assert len(lock_path.name.encode("utf-8")) == length
+
+        # 1. Context manager API.
+        with dir_lock(lock_path, timeout=0.0):
+            assert lock_path.is_dir()
+        assert list(case_dir.iterdir()) == []
+
+        # 2. Split API self-release.
+        lease = acquire_dir_lock(lock_path, timeout=0.0)
+        assert lease.release() is True
+        assert list(case_dir.iterdir()) == []
+
+        # 3. Non-self subprocess release of the exact same handle.
+        lease_sub = acquire_dir_lock(lock_path, timeout=0.0)
+        assert (
+            lease_sub.token is not None and lease_sub.dev is not None and lease_sub.ino is not None
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                sub_release_script,
+                str(lock_path),
+                lease_sub.token,
+                str(lease_sub.dev),
+                str(lease_sub.ino),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        assert proc.returncode == 0, f"len={length} stderr={proc.stderr!r}"
+        assert list(case_dir.iterdir()) == []
+
+    # 4. Dead-lock quarantine + prune also works at the exact 223-byte boundary.
+    q_dir = tmp_path / "quarantine_max"
+    q_dir.mkdir()
+    q_lock = q_dir / ("b" * max_ok)
+    q_tok = "ab" * 12
+    _write_owner_record(q_lock, _dead_owner_record(q_tok, lock_name=q_lock.name))
+    q_lease = acquire_dir_lock(q_lock, timeout=0.0)
+    tomb = q_dir / f".{q_lock.name}.stale-{q_tok}"
+    assert tomb.is_dir()
+    assert q_lease.release() is True
+    os.utime(
+        tomb,
+        (time.time() - (QUARANTINE_RETENTION_S + 60), time.time() - (QUARANTINE_RETENTION_S + 60)),
+    )
+    ml._prune_expired_sidecars(q_lock, QUARANTINE_RETENTION_S, now_s=time.time())
+    assert list(q_dir.iterdir()) == []
+
+    # 5. 224 bytes (max_ok + 1) fails immediately at acquire with ENAMETOOLONG before publication.
+    too_long_dir = tmp_path / "too_long"
+    too_long_dir.mkdir()
+    too_long = too_long_dir / ("c" * (max_ok + 1))
+    with pytest.raises(OSError) as exc_info:
+        acquire_dir_lock(too_long, timeout=0.0)
+    assert exc_info.value.errno == errno.ENAMETOOLONG
+    assert not too_long.exists()
+    assert list(too_long_dir.iterdir()) == []
+
+    with pytest.raises(OSError) as ctx_exc:
+        with dir_lock(too_long, timeout=0.0):
+            pass
+    assert ctx_exc.value.errno == errno.ENAMETOOLONG
+    assert list(too_long_dir.iterdir()) == []
+
+
+def test_d5_ambiguous_rename_eio_reconciles_post_rename_and_preserves_other_holder_pre_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D5: Ambiguous EIO after os.rename releases our committed lock; pre-rename EIO preserves holder."""
+    lock_path = tmp_path / "eio.lock"
+    real_rename = os.rename
+    post_eio_injected = False
+
+    def commit_then_eio(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal post_eio_injected
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == lock_path and not post_eio_injected:
+            post_eio_injected = True
+            raise OSError(errno.EIO, "simulated ambiguous post-rename EIO")
+
+    monkeypatch.setattr("os.rename", commit_then_eio)
+    with pytest.raises(OSError, match="ambiguous post-rename EIO") as exc_info:
+        acquire_dir_lock(lock_path, timeout=0.5)
+    monkeypatch.setattr("os.rename", real_rename)
+
+    assert exc_info.value.errno == errno.EIO
+    assert post_eio_injected is True
+    assert not lock_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+    # Immediate retry succeeds without self-deadlock.
+    holder = acquire_dir_lock(lock_path, timeout=0.0)
+    try:
+        # Pre-rename EIO against an existing different holder must leave holder completely intact.
+        def fail_before_rename(
+            src: os.PathLike[str] | str,
+            dst: os.PathLike[str] | str,
+            *,
+            src_dir_fd: int | None = None,
+            dst_dir_fd: int | None = None,
+        ) -> None:
+            if Path(dst) == lock_path:
+                raise OSError(errno.EIO, "simulated pre-rename EIO")
+            real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        monkeypatch.setattr("os.rename", fail_before_rename)
+        with pytest.raises(OSError, match="pre-rename EIO"):
+            acquire_dir_lock(lock_path, timeout=0.5)
+        monkeypatch.setattr("os.rename", real_rename)
+
+        assert lock_path.is_dir()
+        rec = json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))
+        assert rec["token"] == holder.token
+        assert os.lstat(lock_path).st_ino == holder.ino
+        assert not [p for p in tmp_path.iterdir() if ".stage-" in p.name]
+    finally:
+        assert holder.release() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_d6_pruning_requires_explicit_lock_name_and_strict_24_hex_suffix(tmp_path: Path) -> None:
+    """D6: Aged sidecars missing lock_name or 24-hex suffix survive under reclaim_dead=False/True."""
+    lock_path = tmp_path / "data.lock"
+    old = time.time() - 3600
+
+    # 1. Exact Review D reproduction: .data.lock.stale-report/ with owner.json missing lock_name.
+    stale_report = tmp_path / ".data.lock.stale-report"
+    _write_owner_record(
+        stale_report,
+        {"version": 2, "token": "report", "host": "local", "pid": os.getpid()},
+    )
+    os.utime(stale_report, (old, old))
+
+    # 2. Strict 24-hex .stale-, .stage-, and .clean- dirs whose owner.json omits lock_name.
+    missing_name_stale = tmp_path / f".data.lock.stale-{'1' * 24}"
+    _write_owner_record(missing_name_stale, _dead_owner_record("1" * 24))
+    missing_name_stage = tmp_path / f".data.lock.stage-{'2' * 24}"
+    _write_owner_record(missing_name_stage, _dead_owner_record("2" * 24))
+    missing_name_clean = tmp_path / f".data.lock.clean-{'3' * 24}"
+    _write_owner_record(missing_name_clean, _dead_owner_record("3" * 24))
+    for p in (missing_name_stale, missing_name_stage, missing_name_clean):
+        os.utime(p, (old, old))
+
+    # 3. Positive control: aged .stale-<24hex> WITH matching lock_name="data.lock" IS pruned.
+    valid_tok = "4" * 24
+    valid_stale = tmp_path / f".data.lock.stale-{valid_tok}"
+    _write_owner_record(valid_stale, _dead_owner_record(valid_tok, lock_name="data.lock"))
+    os.utime(valid_stale, (old, old))
+
+    for reclaim_dead in (False, True):
+        with dir_lock(lock_path, timeout=0.5, reclaim_dead=reclaim_dead):
+            assert (stale_report / OWNER_FILE_NAME).is_file()
+            assert (missing_name_stale / OWNER_FILE_NAME).is_file()
+            assert (missing_name_stage / OWNER_FILE_NAME).is_file()
+            assert (missing_name_clean / OWNER_FILE_NAME).is_file()
+            assert not valid_stale.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX dir_fd ESTALE refresh test")
+def test_e1_repeated_estale_in_refresh_never_returns_absent_or_bypasses_zero_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E1: Repeated ESTALE in _refresh_verified_dead_dir_mtime returns failed and bounds timeout=0."""
+    lock_path = tmp_path / "e1.lock"
+
+    # Acquire lock in a real subprocess and let it exit without releasing.
+    sub_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from metaproc.io.mkdir_lock import acquire_dir_lock\n"
+        "lease = acquire_dir_lock(Path(sys.argv[1]), timeout=0.5)\n"
+        "print(lease.token)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_script, str(lock_path)],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    dead_token = proc.stdout.strip()
+    orig_owner_text = (lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8")
+    orig_stat = os.lstat(lock_path)
+
+    real_refresh = ml._refresh_verified_dead_dir_mtime
+    real_open = os.open
+    refresh_calls = 0
+
+    def estale_on_refresh_open(
+        path: Path,
+        *,
+        expected_dev: int,
+        expected_ino: int,
+        expected_token: str,
+        deadline: float | None = None,
+        raise_on_error: bool = False,
+    ) -> str:
+        nonlocal refresh_calls
+        refresh_calls += 1
+
+        def fail_open(
+            p: os.PathLike[str] | str,
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if dir_fd is None and Path(p) == lock_path:
+                raise OSError(errno.ESTALE, "simulated ESTALE during refresh open")
+            return real_open(p, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr("os.open", fail_open)
+        try:
+            return real_refresh(
+                path,
+                expected_dev=expected_dev,
+                expected_ino=expected_ino,
+                expected_token=expected_token,
+                deadline=deadline,
+                raise_on_error=raise_on_error,
+            )
+        finally:
+            monkeypatch.setattr("os.open", real_open)
+
+    # Direct check: ESTALE returns "failed" (never "absent") and raises under raise_on_error=True.
+    assert (
+        estale_on_refresh_open(
+            lock_path,
+            expected_dev=orig_stat.st_dev,
+            expected_ino=orig_stat.st_ino,
+            expected_token=dead_token,
+            raise_on_error=False,
+        )
+        == "failed"
+    )
+    with pytest.raises(OSError) as estale_exc:
+        estale_on_refresh_open(
+            lock_path,
+            expected_dev=orig_stat.st_dev,
+            expected_ino=orig_stat.st_ino,
+            expected_token=dead_token,
+            raise_on_error=True,
+        )
+    assert estale_exc.value.errno == errno.ESTALE
+
+    # End-to-end with timeout=0: must terminate with bounded calls and unchanged owner.
+    refresh_calls = 0
+    monkeypatch.setattr(ml, "_refresh_verified_dead_dir_mtime", estale_on_refresh_open)
+    with pytest.raises(LockTimeoutError):
+        acquire_dir_lock(lock_path, timeout=0.0)
+    monkeypatch.setattr(ml, "_refresh_verified_dead_dir_mtime", real_refresh)
+
+    assert 1 <= refresh_calls <= 3, f"expected bounded refresh calls, got {refresh_calls}"
+    assert (lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8") == orig_owner_text
+    assert os.lstat(lock_path).st_ino == orig_stat.st_ino
+
+    # Clean recovery succeeds once ESTALE clears.
+    recovered = acquire_dir_lock(lock_path, timeout=0.0)
+    assert recovered.release() is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX dir_fd EIO live-path test")
+def test_e2_release_preserves_io_errors_in_live_path_check_guard_and_utime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2: release_dir_lock propagates EIO from os.lstat in _dir_handle_matches_live_path and utime."""
+    lock_path = tmp_path / "e2.lock"
+    sub_script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from metaproc.io.mkdir_lock import acquire_dir_lock\n"
+        "lease = acquire_dir_lock(Path(sys.argv[1]), timeout=0.5)\n"
+        "print(lease.token)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_script, str(lock_path)],
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+    tok = proc.stdout.strip()
+    orig_owner_text = (lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8")
+
+    # 1. Inject EIO from os.lstat(lock_path) inside _dir_handle_matches_live_path during
+    #    _refresh_verified_dead_dir_mtime (3rd live-path check in release_dir_lock).
+    real_matches = ml._dir_handle_matches_live_path
+    real_lstat = os.lstat
+    match_calls = 0
+
+    def eio_on_nth_live_check(
+        path: Path,
+        dir_fd: int,
+        fst: os.stat_result,
+        *,
+        raise_on_error: bool = False,
+        target_call: int = 3,
+    ) -> bool:
+        nonlocal match_calls
+        match_calls += 1
+        if match_calls == target_call and path == lock_path:
+
+            def fail_lstat(
+                p: os.PathLike[str] | str, *, dir_fd: int | None = None
+            ) -> os.stat_result:
+                if dir_fd is None and Path(p) == lock_path:
+                    raise OSError(errno.EIO, "simulated lstat EIO in live-path check")
+                return real_lstat(p, dir_fd=dir_fd)
+
+            monkeypatch.setattr("os.lstat", fail_lstat)
+            try:
+                return real_matches(path, dir_fd, fst, raise_on_error=raise_on_error)
+            finally:
+                monkeypatch.setattr("os.lstat", real_lstat)
+        return real_matches(path, dir_fd, fst, raise_on_error=raise_on_error)
+
+    for target_call in (1, 2, 3):
+        match_calls = 0
+        monkeypatch.setattr(
+            ml,
+            "_dir_handle_matches_live_path",
+            lambda p, fd, fst, *, raise_on_error=False, _tc=target_call: eio_on_nth_live_check(
+                p, fd, fst, raise_on_error=raise_on_error, target_call=_tc
+            ),
+        )
+        with pytest.raises(OSError, match="simulated lstat EIO") as exc_info:
+            release_dir_lock(lock_path, token=tok)
+        monkeypatch.setattr(ml, "_dir_handle_matches_live_path", real_matches)
+        assert exc_info.value.errno == errno.EIO
+        assert (lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8") == orig_owner_text
+        assert not [p for p in tmp_path.iterdir() if ".guard-" in p.name]
+
+    # 2. Inject EIO from os.utime during _refresh_verified_dead_dir_mtime.
+    real_utime = os.utime
+
+    def fail_utime(path: Any, times: Any = None, **kwargs: Any) -> None:
+        raise OSError(errno.EIO, "simulated utime EIO during release")
+
+    monkeypatch.setattr("os.utime", fail_utime)
+    with pytest.raises(OSError, match="simulated utime EIO") as utime_exc:
+        release_dir_lock(lock_path, token=tok)
+    monkeypatch.setattr("os.utime", real_utime)
+    assert utime_exc.value.errno == errno.EIO
+    assert (lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8") == orig_owner_text
+    assert not [p for p in tmp_path.iterdir() if ".guard-" in p.name]
+
+    # 3. Clean retry succeeds and leaves directory completely empty.
+    assert release_dir_lock(lock_path, token=tok) is True
+    assert list(tmp_path.iterdir()) == []

@@ -61,13 +61,25 @@ def open_parent_dir(path: Path) -> int:
     return os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 
 
-def dir_handle_matches_live_path(path: Path, dir_fd: int, fst: os.stat_result) -> bool:
-    """Return True only if *dir_fd* is still linked and *path* still names its inode."""
+def dir_handle_matches_live_path(
+    path: Path, dir_fd: int, fst: os.stat_result, *, raise_on_error: bool = False
+) -> bool:
+    """Return True only if *dir_fd* is still linked and *path* still names its inode.
+
+    When *raise_on_error* is ``True``, I/O failures (e.g., ``EIO``, ``EACCES``,
+    ``ESTALE``) propagate instead of being reported as ``False``; only confirmed
+    detachment (``st_nlink == 0``), absence (``FileNotFoundError``), or inode/type
+    mismatch returns ``False``.
+    """
     try:
         if os.fstat(dir_fd).st_nlink == 0:
             return False
         live = os.lstat(path)
+    except FileNotFoundError:
+        return False
     except OSError:
+        if raise_on_error:
+            raise
         return False
     return (
         not is_symlink_or_reparse_point(live)
@@ -201,8 +213,6 @@ def read_regular_file_nofollow(
         except FileNotFoundError:
             return "missing", None, f"missing file {name}"
         except OSError as exc:
-            if exc.errno == errno.ESTALE:
-                return "missing", None, f"stale file handle for {name}"
             return "error", None, f"cannot open {name}: {exc}"
         try:
             st = os.fstat(fd)
@@ -214,8 +224,7 @@ def read_regular_file_nofollow(
             if len(raw) > max_bytes:
                 return "error", None, f"{name} exceeds max size"
         except OSError as exc:
-            tag: Literal["missing", "error"] = "missing" if exc.errno == errno.ESTALE else "error"
-            return tag, None, f"cannot read {name}: {exc}"
+            return "error", None, f"cannot read {name}: {exc}"
         finally:
             os.close(fd)
         return "ok", bytes(raw), ""

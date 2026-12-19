@@ -20,7 +20,10 @@ Fail-closed reclaim policy:
     With ``reclaim_dead=True`` (default), only holders strictly proven dead on
     the local ``(host, boot_id, pidns, pid, create_time)`` scope are
     quarantined in one syscall via ``os.rename(lock_path, .<name>.stale-<token>)``
-    while protected by a ``.<name>.reclaiming-<24hex>`` hazard-pointer guard.
+    while protected by a ``.<name>.guard-<24hex>`` hazard-pointer guard.
+    All four sidecars (``.stage-``, ``.stale-``, ``.clean-``, ``.guard-``) share
+    an equal 32-byte basename overhead so any acquirable lock name can also be
+    released, quarantined, and pruned.
     Live local holders, remote holders, and records with missing or mismatched
     scope are never evicted by age. Pass ``reclaim_dead=False`` to disable
     automatic reclaim completely.
@@ -81,7 +84,12 @@ _WIN_RETRY_S = 1.0
 _WIN_RETRY_POLL_S = 0.01
 _MAX_OWNER_BYTES = 65_536
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_HEX24_RE = re.compile(r"^[0-9a-f]{24}$")
+# Equal 7-byte tags across all four sidecars (.{name}{tag}{24hex} = len(name) + 32 bytes).
+_STAGE_TAG = ".stage-"
+_STALE_TAG = ".stale-"
+_CLEAN_TAG = ".clean-"
+_GUARD_TAG = ".guard-"
+_ANY_GUARD_RE = re.compile(r"^\..+\.guard-[0-9a-f]{24}$")
 _CREATE_TIME_TOLERANCE_S = 1.0
 _BOOT_FALLBACK_TOLERANCE_S = 5
 _BOOT_PREFIX = "boot:"
@@ -467,30 +475,6 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
     )
 
 
-def _is_current_process_owner(owner: dict[str, object]) -> bool:
-    """Return True only when *owner* strictly identifies the currently running live process."""
-    raw_host = owner.get("host")
-    if not isinstance(raw_host, str) or not raw_host or raw_host != platform.node():
-        return False
-    cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
-    rec_boot = raw_boot if isinstance(raw_boot, str) and raw_boot else None
-    if cur_boot is None or not _boot_ids_match(rec_boot, cur_boot):
-        return False
-    if not _pidns_matches_local(owner.get("pidns")):
-        return False
-    raw_pid = owner.get("pid")
-    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid != os.getpid():
-        return False
-    my_ct, my_ticks = _process_identity_times(os.getpid())
-    rec_ticks = _parse_start_ticks(owner.get("start_ticks"))
-    if rec_ticks is not None and my_ticks is not None:
-        return rec_ticks == my_ticks
-    rec_ct = _parse_create_time(owner.get("create_time"))
-    if rec_ct is not None and my_ct is not None:
-        return abs(rec_ct - my_ct) <= _CREATE_TIME_TOLERANCE_S
-    return False
-
-
 # --- Path anchoring & flat single-file directory helpers ---
 
 
@@ -534,12 +518,18 @@ def _open_parent_dir(path: Path) -> int:
     return os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
 
 
-def _dir_handle_matches_live_path(path: Path, dir_fd: int, fst: os.stat_result) -> bool:
+def _dir_handle_matches_live_path(
+    path: Path, dir_fd: int, fst: os.stat_result, *, raise_on_error: bool = False
+) -> bool:
     try:
         if os.fstat(dir_fd).st_nlink == 0:
             return False
         live = os.lstat(path)
+    except FileNotFoundError:
+        return False
     except OSError:
+        if raise_on_error:
+            raise
         return False
     return (
         not _is_symlink_or_reparse_point(live)
@@ -617,7 +607,7 @@ def _touch_dir_nofollow(path: Path, *, deadline: float | None = None) -> bool:
     except FileNotFoundError, NotADirectoryError:
         return False
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in {errno.ELOOP, errno.ESTALE}:
             return False
         try:
             st = os.lstat(path)
@@ -737,7 +727,6 @@ def _is_valid_sidecar_owner(
     *,
     lock_name: str,
     expected_token: str | None,
-    require_lock_name: bool,
 ) -> bool:
     version = owner.get("version")
     if isinstance(version, bool) or not isinstance(version, int) or version not in {1, 2}:
@@ -754,12 +743,12 @@ def _is_valid_sidecar_owner(
     if expected_token is not None and tok != expected_token:
         return False
     raw_lock_name = owner.get("lock_name")
-    if raw_lock_name is not None:
-        return isinstance(raw_lock_name, str) and raw_lock_name == lock_name
-    return not require_lock_name
+    return isinstance(raw_lock_name, str) and raw_lock_name == lock_name
 
 
-def _parse_reclaim_guard(raw: bytes, *, expected_lock_name: str) -> dict[str, object] | None:
+def _parse_reclaim_guard(
+    raw: bytes, *, expected_lock_name: str | None = None
+) -> dict[str, object] | None:
     guard = _parse_json_dict(raw)
     if guard is None:
         return None
@@ -768,7 +757,10 @@ def _parse_reclaim_guard(raw: bytes, *, expected_lock_name: str) -> dict[str, ob
         return None
     if guard.get("kind") != "reclaim_guard":
         return None
-    if guard.get("lock_name") != expected_lock_name:
+    raw_lock_name = guard.get("lock_name")
+    if not isinstance(raw_lock_name, str) or not raw_lock_name:
+        return None
+    if expected_lock_name is not None and raw_lock_name != expected_lock_name:
         return None
     target_token = guard.get("target_token")
     if not isinstance(target_token, str) or not _SAFE_TOKEN_RE.fullmatch(target_token):
@@ -790,8 +782,6 @@ def _read_regular_file_fd(
     except FileNotFoundError:
         return "missing", None, f"missing {name}"
     except OSError as exc:
-        if exc.errno == errno.ESTALE:
-            return "missing", None, f"stale file handle for {name}"
         return "error", None, f"cannot open {name}: {exc}"
     try:
         st = os.fstat(rec_fd)
@@ -803,11 +793,38 @@ def _read_regular_file_fd(
         if len(raw) > _MAX_OWNER_BYTES:
             return "error", None, f"{name} exceeds max size"
     except OSError as exc:
-        tag: Literal["missing", "error"] = "missing" if exc.errno == errno.ESTALE else "error"
-        return tag, None, f"cannot read {name}: {exc}"
+        return "error", None, f"cannot read {name}: {exc}"
     finally:
         os.close(rec_fd)
     return "ok", bytes(raw), ""
+
+
+def _read_reclaim_guard_file(
+    name: str,
+    *,
+    parent_fd: int | None = None,
+    guard_path: Path | None = None,
+) -> tuple[Literal["ok", "absent", "unreadable"], bytes | None]:
+    """Read a guard regular file fail-closed: only ``FileNotFoundError`` returns ``"absent"``.
+
+    ``ESTALE`` and all other ``OSError`` failures on ``open``, ``fstat``, or
+    ``read`` return ``"unreadable"`` so callers block pruning/deletion.
+    """
+    if parent_fd is not None:
+        status, raw, _detail = _read_regular_file_fd(name, parent_fd)
+        if status == "missing":
+            return "absent", None
+        if status != "ok" or raw is None:
+            return "unreadable", None
+        return "ok", raw
+
+    assert guard_path is not None  # pragma: no cover -- Windows fallback
+    status, raw, _detail = _read_regular_file_win(guard_path)
+    if status == "missing":
+        return "absent", None
+    if status != "ok" or raw is None:
+        return "unreadable", None
+    return "ok", raw
 
 
 def _read_owner_file_fd(
@@ -822,10 +839,16 @@ def _read_owner_file_fd(
     return ("ok", owner, "") if owner is not None else ("error", None, f"invalid {OWNER_FILE_NAME}")
 
 
-def _win_path_still_matches(lock_path: Path, st: os.stat_result) -> bool:
+def _win_path_still_matches(
+    lock_path: Path, st: os.stat_result, *, raise_on_error: bool = False
+) -> bool:
     try:
         live = os.lstat(lock_path)
+    except FileNotFoundError:
+        return False
     except OSError:
+        if raise_on_error:
+            raise
         return False
     return (
         not _is_symlink_or_reparse_point(live)
@@ -871,7 +894,6 @@ def _inspect_sidecar_dir(
     *,
     lock_name: str,
     expected_token: str | None,
-    require_lock_name: bool,
     allow_empty: bool,
 ) -> Literal["verified", "empty", "skip"]:
     """Inspect a candidate sidecar directory without modifying anything."""
@@ -895,7 +917,6 @@ def _inspect_sidecar_dir(
                     owner,
                     lock_name=lock_name,
                     expected_token=expected_token,
-                    require_lock_name=require_lock_name,
                 )
                 else "skip"
             )
@@ -933,7 +954,6 @@ def _inspect_sidecar_dir(
             owner,
             lock_name=lock_name,
             expected_token=expected_token,
-            require_lock_name=require_lock_name,
         )
         else "skip"
     )
@@ -944,10 +964,9 @@ def _remove_verified_cleanup_dir(
     *,
     lock_name: str,
     expected_token: str | None,
-    require_lock_name: bool,
     allow_empty: bool,
 ) -> bool:
-    """Re-verify C1 invariants on a detached ``.cleanup-*`` dir and remove it."""
+    """Re-verify strict ownership invariants on a detached ``.clean-*`` dir and remove it."""
     if _PINNED_DIR_HANDLES:
         try:
             dir_fd = _open_dir_nofollow(cleanup_path)
@@ -969,7 +988,6 @@ def _remove_verified_cleanup_dir(
                         owner,
                         lock_name=lock_name,
                         expected_token=expected_token,
-                        require_lock_name=require_lock_name,
                     )
                 ):
                     return False
@@ -988,7 +1006,6 @@ def _remove_verified_cleanup_dir(
             cleanup_path,
             lock_name=lock_name,
             expected_token=expected_token,
-            require_lock_name=require_lock_name,
             allow_empty=allow_empty,
         )
         if state == "skip":
@@ -1005,25 +1022,87 @@ def _remove_verified_cleanup_dir(
     return True
 
 
-def _detach_and_remove_sidecar(
+def _remove_released_legacy_cleanup_dir(
+    cleanup_path: Path,
+    *,
+    lock_name: str,
+    expected_token: str,
+) -> bool:
+    """Remove a freshly released legacy lock detached into ``.clean-<24hex>`` without ``lock_name``."""
+    if _PINNED_DIR_HANDLES:
+        try:
+            dir_fd = _open_dir_nofollow(cleanup_path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            entries = os.listdir(dir_fd)
+            if entries != [OWNER_FILE_NAME]:
+                return False
+            status, owner, _detail = _read_owner_file_fd(dir_fd)
+            if status != "ok" or owner is None or owner.get("token") != expected_token:
+                return False
+            raw_lock_name = owner.get("lock_name")
+            if raw_lock_name is not None and (
+                not isinstance(raw_lock_name, str) or raw_lock_name != lock_name
+            ):
+                return False
+            with contextlib.suppress(FileNotFoundError):
+                _retry_win_permission(functools.partial(os.unlink, OWNER_FILE_NAME, dir_fd=dir_fd))
+        except OSError:
+            return False
+        finally:
+            os.close(dir_fd)
+    else:  # pragma: no cover -- Windows fallback
+        try:
+            st = os.lstat(cleanup_path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+            return False
+        with os.scandir(cleanup_path) as it:
+            entries = [e.name for e in it]
+        if entries != [OWNER_FILE_NAME]:
+            return False
+        owner_path = cleanup_path / OWNER_FILE_NAME
+        status, raw, _detail = _read_regular_file_win(owner_path)
+        if status != "ok" or raw is None:
+            return False
+        owner = _parse_owner_record(raw)
+        if owner is None or owner.get("token") != expected_token:
+            return False
+        raw_lock_name = owner.get("lock_name")
+        if raw_lock_name is not None and (
+            not isinstance(raw_lock_name, str) or raw_lock_name != lock_name
+        ):
+            return False
+        with contextlib.suppress(FileNotFoundError):
+            _retry_win_permission(functools.partial(os.unlink, owner_path))
+    with contextlib.suppress(FileNotFoundError):
+        _retry_win_permission(functools.partial(os.rmdir, cleanup_path))
+    return True
+
+
+def _prune_verified_sidecar_dir(
     sidecar_path: Path,
     *,
     lock_path: Path,
     expected_token: str | None,
-    require_lock_name: bool,
     allow_empty: bool,
 ) -> None:
-    """Verify C1 invariants, atomically detach to ``.cleanup-<24hex>``, then remove."""
+    """Verify strict ownership invariants, atomically detach to ``.clean-<24hex>``, then remove."""
     state = _inspect_sidecar_dir(
         sidecar_path,
         lock_name=lock_path.name,
         expected_token=expected_token,
-        require_lock_name=require_lock_name,
         allow_empty=allow_empty,
     )
     if state == "skip":
         return
-    cleanup_path = lock_path.parent / f".{lock_path.name}.cleanup-{secrets.token_hex(12)}"
+    cleanup_path = lock_path.parent / f".{lock_path.name}{_CLEAN_TAG}{secrets.token_hex(12)}"
     try:
         _retry_win_permission(functools.partial(os.rename, sidecar_path, cleanup_path))
     except FileNotFoundError:
@@ -1034,7 +1113,6 @@ def _detach_and_remove_sidecar(
         cleanup_path,
         lock_name=lock_path.name,
         expected_token=expected_token,
-        require_lock_name=require_lock_name,
         allow_empty=allow_empty,
     )
 
@@ -1042,7 +1120,7 @@ def _detach_and_remove_sidecar(
 def _publish_reclaim_guard(
     lock_path: Path, target_token: str, *, deadline: float | None = None
 ) -> Path:
-    """Atomically publish a regular-file reclaim hazard-pointer guard."""
+    """Atomically publish a regular-file reclaim/release hazard-pointer guard."""
     pid = os.getpid()
     create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
@@ -1060,8 +1138,8 @@ def _publish_reclaim_guard(
         },
         sort_keys=True,
     ).encode("utf-8")
-    tmp_path = lock_path.parent / f".{lock_path.name}.cleanup-{secrets.token_hex(12)}"
-    guard_path = lock_path.parent / f".{lock_path.name}.reclaiming-{secrets.token_hex(12)}"
+    tmp_path = lock_path.parent / f".{lock_path.name}{_CLEAN_TAG}{secrets.token_hex(12)}"
+    guard_path = lock_path.parent / f".{lock_path.name}{_GUARD_TAG}{secrets.token_hex(12)}"
     try:
         _write_bytes_create_only(tmp_path, encoded)
         _retry_win_permission(functools.partial(os.rename, tmp_path, guard_path), deadline=deadline)
@@ -1079,19 +1157,21 @@ def _unlink_reclaim_guard(guard_path: Path) -> None:
 
 def _scan_reclaim_guards(
     parent: Path,
-    lock_name: str,
+    lock_name: str = "",
     *,
     exclude_names: frozenset[str] = frozenset(),
 ) -> tuple[set[str], bool]:
-    """Freshly scan *parent* for ``.<lock_name>.reclaiming-<24hex>`` hazard pointers.
+    """Freshly scan *parent* for ANY ``.<any>.guard-<24hex>`` hazard pointers by ``target_token``.
 
-    Returns ``(blocked_tokens, block_all_stale)``. Proven-dead local guards are
+    Matches across all basename spellings/casings so mixed-case aliases on
+    case-insensitive volumes cannot hide an active guard. Returns
+    ``(blocked_tokens, block_all_stale)``. Proven-dead local guards are
     unlinked; live, remote, unknown, malformed, symlink, or unreadable guards
-    fail closed and are left intact.
+    (including ``ESTALE``) fail closed and are left intact.
     """
+    _ = lock_name  # Scanning matches every guard spelling in *parent* by target_token.
     blocked_tokens: set[str] = set()
     block_all_stale = False
-    guard_re = re.compile(rf"^{re.escape(f'.{lock_name}.')}reclaiming-[0-9a-f]{{24}}$")
 
     if _PINNED_DIR_HANDLES:
         try:
@@ -1103,18 +1183,18 @@ def _scan_reclaim_guards(
                 guard_names = [
                     n
                     for n in os.listdir(parent_fd)
-                    if n not in exclude_names and guard_re.fullmatch(n)
+                    if n not in exclude_names and _ANY_GUARD_RE.fullmatch(n) is not None
                 ]
             except OSError:
                 return set(), True
             for name in guard_names:
-                status, raw, _detail = _read_regular_file_fd(name, parent_fd)
-                if status == "missing":
+                status, raw = _read_reclaim_guard_file(name, parent_fd=parent_fd)
+                if status == "absent":
                     continue
                 if status != "ok" or raw is None:
                     block_all_stale = True
                     continue
-                guard = _parse_reclaim_guard(raw, expected_lock_name=lock_name)
+                guard = _parse_reclaim_guard(raw)
                 if guard is None:
                     block_all_stale = True
                     continue
@@ -1137,18 +1217,18 @@ def _scan_reclaim_guards(
             guard_paths = [
                 Path(e.path)
                 for e in entries
-                if e.name not in exclude_names and guard_re.fullmatch(e.name)
+                if e.name not in exclude_names and _ANY_GUARD_RE.fullmatch(e.name) is not None
             ]
     except OSError:
         return set(), True
     for guard_path in guard_paths:
-        status, raw, _detail = _read_regular_file_win(guard_path)
-        if status == "missing":
+        status, raw = _read_reclaim_guard_file(guard_path.name, guard_path=guard_path)
+        if status == "absent":
             continue
         if status != "ok" or raw is None:
             block_all_stale = True
             continue
-        guard = _parse_reclaim_guard(raw, expected_lock_name=lock_name)
+        guard = _parse_reclaim_guard(raw)
         if guard is None:
             block_all_stale = True
             continue
@@ -1169,24 +1249,6 @@ def _scan_reclaim_guards(
     return blocked_tokens, block_all_stale
 
 
-def _is_token_guarded_by_reclaim(parent: Path, lock_name: str, token: str) -> bool:
-    """Return True if any active/unknown/unreadable reclaim guard blocks *token*."""
-    guard_prefix = f".{lock_name}.reclaiming-"
-    try:
-        with os.scandir(parent) as entries:
-            has_candidate = any(
-                e.name.startswith(guard_prefix)
-                and _HEX24_RE.fullmatch(e.name[len(guard_prefix) :]) is not None
-                for e in entries
-            )
-    except OSError:
-        return True
-    if not has_candidate:
-        return False
-    blocked_tokens, block_all_stale = _scan_reclaim_guards(parent, lock_name)
-    return block_all_stale or token in blocked_tokens
-
-
 def _prune_expired_sidecars(
     lock_path: Path,
     retention_s: float,
@@ -1197,16 +1259,15 @@ def _prune_expired_sidecars(
     lock_name = lock_path.name
     escaped = re.escape(f".{lock_name}.")
     stage_re = re.compile(rf"^{escaped}stage-([0-9a-f]{{24}})$")
-    stale_re = re.compile(rf"^{escaped}stale-([A-Za-z0-9_-]{{1,64}})$")
-    cleanup_re = re.compile(rf"^{escaped}cleanup-([0-9a-f]{{24}})$")
-    reclaiming_re = re.compile(rf"^{escaped}reclaiming-([0-9a-f]{{24}})$")
+    stale_re = re.compile(rf"^{escaped}stale-([0-9a-f]{{24}})$")
+    clean_re = re.compile(rf"^{escaped}clean-([0-9a-f]{{24}})$")
 
     resolved_now = now_s
     expired_stages: list[tuple[Path, str]] = []
     expired_stales: list[tuple[Path, str]] = []
     expired_cleanup_dirs: list[Path] = []
     expired_cleanup_files: list[Path] = []
-    saw_reclaiming = False
+    saw_guard = False
 
     try:
         with os.scandir(lock_path.parent) as entries:
@@ -1214,13 +1275,13 @@ def _prune_expired_sidecars(
                 name = entry.name
                 if name in exclude_names:
                     continue
-                if reclaiming_re.fullmatch(name):
-                    saw_reclaiming = True
+                if _ANY_GUARD_RE.fullmatch(name) is not None:
+                    saw_guard = True
                     continue
                 stage_m = stage_re.fullmatch(name)
                 stale_m = None if stage_m else stale_re.fullmatch(name)
-                cleanup_m = None if (stage_m or stale_m) else cleanup_re.fullmatch(name)
-                if stage_m is None and stale_m is None and cleanup_m is None:
+                clean_m = None if (stage_m or stale_m) else clean_re.fullmatch(name)
+                if stage_m is None and stale_m is None and clean_m is None:
                     continue
                 if entry.is_symlink():
                     continue
@@ -1240,7 +1301,7 @@ def _prune_expired_sidecars(
                             expired_stales.append((entry_path, stale_m.group(1)))
                         else:
                             expired_cleanup_dirs.append(entry_path)
-                    elif cleanup_m is not None and stat.S_ISREG(entry_st.st_mode):
+                    elif clean_m is not None and stat.S_ISREG(entry_st.st_mode):
                         if resolved_now is None:
                             resolved_now = _probe_fs_now(lock_path.parent)
                         if (resolved_now - entry_st.st_mtime) > retention_s:
@@ -1251,16 +1312,15 @@ def _prune_expired_sidecars(
 
     blocked_tokens: set[str] = set()
     block_all_stale = False
-    if expired_stales or saw_reclaiming:
+    if expired_stales or saw_guard:
         blocked_tokens, block_all_stale = _scan_reclaim_guards(lock_path.parent, lock_name)
 
     for stage_path, suffix_token in expired_stages:
         with contextlib.suppress(OSError):
-            _detach_and_remove_sidecar(
+            _prune_verified_sidecar_dir(
                 stage_path,
                 lock_path=lock_path,
                 expected_token=suffix_token,
-                require_lock_name=False,
                 allow_empty=True,
             )
 
@@ -1270,7 +1330,6 @@ def _prune_expired_sidecars(
                 cleanup_dir,
                 lock_name=lock_name,
                 expected_token=None,
-                require_lock_name=True,
                 allow_empty=True,
             )
 
@@ -1294,11 +1353,10 @@ def _prune_expired_sidecars(
                 if re_block_all or suffix_token in re_blocked:
                     continue
                 with contextlib.suppress(OSError):
-                    _detach_and_remove_sidecar(
+                    _prune_verified_sidecar_dir(
                         stale_path,
                         lock_path=lock_path,
                         expected_token=suffix_token,
-                        require_lock_name=False,
                         allow_empty=False,
                     )
             finally:
@@ -1346,7 +1404,7 @@ def _prune_expired_cleanup_guard_files(
 
 
 def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
-    stage_dir = lock_path.parent / f".{lock_path.name}.stage-{token}"
+    stage_dir = lock_path.parent / f".{lock_path.name}{_STAGE_TAG}{token}"
     pid = os.getpid()
     create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
@@ -1374,7 +1432,7 @@ def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_resul
         raise
 
 
-def _inspect_lock_path(lock_path: Path) -> _LockInspection:
+def _inspect_lock_path(lock_path: Path, *, raise_on_error: bool = False) -> _LockInspection:
     if _PINNED_DIR_HANDLES:
         try:
             dir_fd = _open_dir_nofollow(lock_path)
@@ -1385,15 +1443,17 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
                 kind="unexpected", detail="lock path is not a directory", not_a_dir=True
             )
         except OSError as exc:
-            if exc.errno == errno.ESTALE:
-                return _LockInspection(kind="absent")
-            is_symlink = exc.errno == errno.ELOOP
-            msg = "lock path is a symlink" if is_symlink else str(exc)
-            return _LockInspection(kind="unexpected", detail=msg, not_a_dir=is_symlink)
+            if exc.errno == errno.ELOOP:
+                return _LockInspection(
+                    kind="unexpected", detail="lock path is a symlink", not_a_dir=True
+                )
+            if raise_on_error:
+                raise
+            return _LockInspection(kind="unexpected", detail=str(exc))
         try:
             fst = os.fstat(dir_fd)
             status, owner, detail = _read_owner_file_fd(dir_fd)
-            if not _dir_handle_matches_live_path(lock_path, dir_fd, fst):
+            if not _dir_handle_matches_live_path(lock_path, dir_fd, fst, raise_on_error=True):
                 return _LockInspection(kind="absent")
             if status != "ok" or owner is None:
                 return _LockInspection(
@@ -1403,8 +1463,8 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
         except FileNotFoundError:
             return _LockInspection(kind="absent")
         except OSError as exc:
-            if exc.errno == errno.ESTALE:
-                return _LockInspection(kind="absent")
+            if raise_on_error:
+                raise
             return _LockInspection(kind="unexpected", detail=str(exc))
         finally:
             os.close(dir_fd)
@@ -1414,6 +1474,8 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
     except FileNotFoundError:
         return _LockInspection(kind="absent")
     except OSError as exc:
+        if raise_on_error:
+            raise
         return _LockInspection(kind="unexpected", detail=str(exc))
     if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
         msg = (
@@ -1425,7 +1487,13 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
     bad = lambda m: _LockInspection("unexpected", st.st_dev, st.st_ino, st.st_mtime, detail=m)
     rec_path = lock_path / OWNER_FILE_NAME
     status, raw, detail = _read_regular_file_win(rec_path)
-    if not _win_path_still_matches(lock_path, st):
+    try:
+        still_matches = _win_path_still_matches(lock_path, st, raise_on_error=True)
+    except OSError as exc:
+        if raise_on_error:
+            raise
+        return bad(str(exc))
+    if not still_matches:
         return _LockInspection(kind="absent")
     if status == "missing":
         return bad(f"lock directory is missing {OWNER_FILE_NAME}")
@@ -1439,12 +1507,117 @@ def _inspect_lock_path(lock_path: Path) -> _LockInspection:
     )
 
 
+def _refresh_verified_dead_dir_mtime(
+    path: Path,
+    *,
+    expected_dev: int,
+    expected_ino: int,
+    expected_token: str,
+    deadline: float | None = None,
+    raise_on_error: bool = False,
+) -> Literal["ok", "absent", "changed", "failed"]:
+    """Refresh *path*'s mtime only while it still names the verified inode and token.
+
+    Only ``FileNotFoundError`` returns ``"absent"``; ``ESTALE`` and all other
+    I/O errors return ``"failed"`` (or propagate when *raise_on_error* is True).
+    """
+    if _PINNED_DIR_HANDLES and os.utime in os.supports_fd:
+        try:
+            dir_fd = _open_dir_nofollow(path)
+        except FileNotFoundError:
+            return "absent"
+        except NotADirectoryError:
+            if raise_on_error:
+                raise
+            return "changed"
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                if raise_on_error:
+                    raise
+                return "changed"
+            if raise_on_error:
+                raise
+            return "failed"
+        try:
+            fst = os.fstat(dir_fd)
+            if expected_ino != 0 and (fst.st_dev, fst.st_ino) != (expected_dev, expected_ino):
+                return "changed"
+            status, owner, detail = _read_owner_file_fd(dir_fd)
+            if not _dir_handle_matches_live_path(path, dir_fd, fst, raise_on_error=True):
+                return "changed"
+            if status != "ok" or owner is None:
+                if raise_on_error:
+                    raise OSError(f"refusing to refresh lock path {path}: {detail}")
+                return "failed"
+            if owner.get("token") != expected_token:
+                return "changed"
+            _retry_win_permission(functools.partial(os.utime, dir_fd, None), deadline=deadline)
+            return "ok"
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            if raise_on_error:
+                raise
+            return "failed"
+        finally:
+            os.close(dir_fd)
+
+    try:  # pragma: no cover -- Windows fallback
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        if raise_on_error:
+            raise
+        return "failed"
+    if _is_symlink_or_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+        if raise_on_error:
+            raise NotADirectoryError(f"refusing to refresh non-directory lock path {path}")
+        return "changed"
+    if expected_ino != 0 and (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+        return "changed"
+    status, raw, detail = _read_regular_file_win(path / OWNER_FILE_NAME)
+    try:
+        still_matches = _win_path_still_matches(path, st, raise_on_error=True)
+    except OSError:
+        if raise_on_error:
+            raise
+        return "failed"
+    if not still_matches:
+        return "changed"
+    if status != "ok" or raw is None:
+        if raise_on_error:
+            raise OSError(f"refusing to refresh lock path {path}: {detail}")
+        return "failed"
+    owner = _parse_owner_record(raw)
+    if owner is None:
+        if raise_on_error:
+            raise OSError(f"refusing to refresh lock path {path}: invalid {OWNER_FILE_NAME}")
+        return "failed"
+    if owner.get("token") != expected_token:
+        return "changed"
+    try:
+        if os.utime in os.supports_follow_symlinks:
+            _retry_win_permission(
+                functools.partial(os.utime, path, None, follow_symlinks=False), deadline=deadline
+            )
+        else:
+            _retry_win_permission(functools.partial(os.utime, path, None), deadline=deadline)
+        return "ok"
+    except FileNotFoundError:
+        return "absent"
+    except OSError:
+        if raise_on_error:
+            raise
+        return "failed"
+
+
 def _quarantine_dead_lock(
     lock_path: Path, inspection: _LockInspection, *, deadline: float | None = None
 ) -> bool:
     if (token := inspection.safe_token) is None:
         return False
-    tombstone = lock_path.parent / f".{lock_path.name}.stale-{token}"
+    tombstone = lock_path.parent / f".{lock_path.name}{_STALE_TAG}{token}"
     effective_deadline = time.monotonic() + _WIN_RETRY_S if deadline is None else deadline
     try:
         guard_path = _publish_reclaim_guard(lock_path, token, deadline=effective_deadline)
@@ -1474,7 +1647,18 @@ def _quarantine_dead_lock(
             # Refresh mtime BEFORE rename so an old dead lock never arrives at
             # .stale-<token> with an already-expired mtime that a concurrent pruner
             # could delete immediately.
-            _touch_dir_nofollow(lock_path, deadline=effective_deadline)
+            refresh = _refresh_verified_dead_dir_mtime(
+                lock_path,
+                expected_dev=cur_insp.dev,
+                expected_ino=cur_insp.ino,
+                expected_token=token,
+                deadline=effective_deadline,
+                raise_on_error=False,
+            )
+            if refresh == "absent":
+                return True
+            if refresh != "ok":
+                return False
             try:
                 os.rename(lock_path, tombstone)
             except FileNotFoundError:
@@ -1574,6 +1758,7 @@ def acquire_dir_lock(
     rename_attempted = False
     last_refresh_mono = time.monotonic()
     last_prune_mono: float | None = None
+    post_deadline_quarantine_retries = 1
 
     def _timeout_err(insp: _LockInspection) -> LockTimeoutError:
         return LockTimeoutError(
@@ -1626,9 +1811,9 @@ def acquire_dir_lock(
                 last_refresh_mono = time.monotonic()
                 continue
             except PermissionError as exc:
-                rename_attempted = False
                 if sys.platform != "win32":
                     raise
+                rename_attempted = False
                 insp = _inspect_lock_path(anchored_path)
                 if insp.not_a_dir:
                     raise NotADirectoryError(
@@ -1668,20 +1853,25 @@ def acquire_dir_lock(
                 and insp.owner is not None
                 and _probe_owner_liveness(insp.owner) is False
             ):
-                if _quarantine_dead_lock(anchored_path, insp, deadline=deadline):
-                    continue
-                now = time.monotonic()
-                if (
-                    last_prune_mono is None
-                    or (now - last_prune_mono) >= _CONTENTION_PRUNE_INTERVAL_S
-                ):
-                    _prune_expired_sidecars(
-                        anchored_path,
-                        retention_s,
-                        exclude_names=frozenset({stage_dir.name}),
-                    )
-                    last_prune_mono = now
-                    if _quarantine_dead_lock(anchored_path, insp, deadline=deadline):
+                quarantined = _quarantine_dead_lock(anchored_path, insp, deadline=deadline)
+                if not quarantined:
+                    now = time.monotonic()
+                    if (
+                        last_prune_mono is None
+                        or (now - last_prune_mono) >= _CONTENTION_PRUNE_INTERVAL_S
+                    ):
+                        _prune_expired_sidecars(
+                            anchored_path,
+                            retention_s,
+                            exclude_names=frozenset({stage_dir.name}),
+                        )
+                        last_prune_mono = now
+                        quarantined = _quarantine_dead_lock(anchored_path, insp, deadline=deadline)
+                if quarantined:
+                    if time.monotonic() < deadline:
+                        continue
+                    if post_deadline_quarantine_retries > 0:
+                        post_deadline_quarantine_retries -= 1
                         continue
 
             if time.monotonic() >= deadline:
@@ -1706,7 +1896,6 @@ def acquire_dir_lock(
                     stage_dir,
                     lock_name=anchored_path.name,
                     expected_token=token,
-                    require_lock_name=True,
                     allow_empty=True,
                 )
 
@@ -1718,15 +1907,14 @@ def release_dir_lock(
     expected_dev: int | None = None,
     expected_ino: int | None = None,
 ) -> bool:
-    """Release *lock_path* via token-verified atomic rename and safe cleanup.
+    """Release *lock_path* via unified guarded, token-deterministic atomic rename.
 
-    Self-release (when ``owner.json`` belongs to the current live process)
-    detaches into ``.stale-<token>`` so any concurrent quarantine/force-release
-    fails closed, then immediately moves into ``.cleanup-<24hex>`` and removes
-    it when no reclaim hazard-pointer guard is active (leaving zero ``.stale-*``
-    tombstones on normal acquire/release). Cross-process release publishes a
-    ``.reclaiming-<24hex>`` guard, re-inspects, renames to ``.stale-<token>``,
-    and retains the tombstone until retention expires with no active guards.
+    Every release (including self-release) publishes a ``.<name>.guard-<24hex>``
+    hazard-pointer guard BEFORE final identity verification, renames *lock_path*
+    to the deterministic tombstone ``.<name>.stale-<target_token>``, and
+    immediately removes that tombstone via ``.<name>.clean-<24hex>`` only when
+    a post-rename guard scan (excluding its own guard) confirms zero other
+    guards targeting ``target_token`` and zero unreadable/malformed guards.
 
     Args:
         lock_path: Directory lock path to release.
@@ -1741,44 +1929,97 @@ def release_dir_lock(
 
     Raises:
         ValueError: If *lock_path* has an invalid name.
-        OSError: If *lock_path* is a symlink, non-directory, unreadable, or a
+        OSError: If *lock_path* is a symlink, non-directory, unreadable, hits an
+            I/O error during verification/refresh/guard publication, or is a
             same-inode directory with missing/corrupt ``owner.json``.
     """
     anchored_path = _validate_lock_path(lock_path)
     with _serialize_in_process_release(anchored_path):
         effective_deadline = time.monotonic() + _WIN_RETRY_S
-        while True:
-            insp = _inspect_lock_path(anchored_path)
-            if insp.kind == "absent":
-                return False
-            if insp.kind == "unexpected":
-                if (
-                    expected_dev is not None
-                    and expected_ino is not None
-                    and insp.ino != 0
-                    and (insp.dev, insp.ino) != (expected_dev, expected_ino)
-                ):
-                    return False
-                raise OSError(f"refusing to release lock path {anchored_path}: {insp.detail}")
+        insp = _inspect_lock_path(anchored_path, raise_on_error=True)
+        if insp.kind == "absent":
+            return False
+        if insp.kind == "unexpected":
             if (
                 expected_dev is not None
                 and expected_ino is not None
+                and insp.ino != 0
                 and (insp.dev, insp.ino) != (expected_dev, expected_ino)
             ):
                 return False
-            if token is not None and (insp.owner is None or insp.owner.get("token") != token):
-                return False
+            raise OSError(f"refusing to release lock path {anchored_path}: {insp.detail}")
+        if (
+            expected_dev is not None
+            and expected_ino is not None
+            and (insp.dev, insp.ino) != (expected_dev, expected_ino)
+        ):
+            return False
+        if token is not None and (insp.owner is None or insp.owner.get("token") != token):
+            return False
 
-            suffix = (
-                token
-                if (token is not None and _SAFE_TOKEN_RE.fullmatch(token))
-                else insp.safe_token
-            )
-            if suffix is None:
-                raise OSError(f"refusing to release lock path {anchored_path}: invalid owner token")
-            tombstone = anchored_path.parent / f".{anchored_path.name}.stale-{suffix}"
+        suffix = (
+            token if (token is not None and _SAFE_TOKEN_RE.fullmatch(token)) else insp.safe_token
+        )
+        if suffix is None:
+            raise OSError(f"refusing to release lock path {anchored_path}: invalid owner token")
+        tombstone = anchored_path.parent / f".{anchored_path.name}{_STALE_TAG}{suffix}"
+        target_dev = (
+            expected_dev
+            if (expected_dev is not None and expected_ino is not None)
+            else (insp.dev if insp.ino != 0 else None)
+        )
+        target_ino = (
+            expected_ino
+            if (expected_dev is not None and expected_ino is not None)
+            else (insp.ino if insp.ino != 0 else None)
+        )
 
-            if insp.owner is not None and _is_current_process_owner(insp.owner):
+        # Unified guarded transition for EVERY release (both self and cross-process):
+        # publish guard BEFORE final identity verification so any concurrent release
+        # or reclaimer sees our guard and retains .stale-<suffix>.
+        guard_path = _publish_reclaim_guard(anchored_path, suffix, deadline=effective_deadline)
+        try:
+            while True:
+                cur_insp = _inspect_lock_path(anchored_path, raise_on_error=True)
+                if cur_insp.kind == "absent":
+                    return False
+                if cur_insp.kind == "unexpected":
+                    if (
+                        target_dev is not None
+                        and target_ino is not None
+                        and cur_insp.ino != 0
+                        and (cur_insp.dev, cur_insp.ino) != (target_dev, target_ino)
+                    ):
+                        return False
+                    raise OSError(
+                        f"refusing to release lock path {anchored_path}: {cur_insp.detail}"
+                    )
+                if cur_insp.safe_token != suffix:
+                    return False
+                if (
+                    target_dev is not None
+                    and target_ino is not None
+                    and (cur_insp.dev, cur_insp.ino) != (target_dev, target_ino)
+                ):
+                    return False
+                try:
+                    os.lstat(tombstone)
+                except FileNotFoundError:
+                    pass
+                else:
+                    return False
+                refresh = _refresh_verified_dead_dir_mtime(
+                    anchored_path,
+                    expected_dev=cur_insp.dev,
+                    expected_ino=cur_insp.ino,
+                    expected_token=suffix,
+                    deadline=effective_deadline,
+                    raise_on_error=True,
+                )
+                if refresh in {"absent", "changed"}:
+                    return False
+                if refresh != "ok":
+                    raise OSError(f"failed to refresh lock directory mtime for {anchored_path}")
                 try:
                     os.rename(anchored_path, tombstone)
                 except FileNotFoundError, FileExistsError:
@@ -1795,11 +2036,22 @@ def release_dir_lock(
                     if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
                         return False
                     raise
-                if _is_token_guarded_by_reclaim(anchored_path.parent, anchored_path.name, suffix):
+
+                # Post-rename guard scan (excluding our own guard): only remove
+                # .stale-<suffix> immediately when zero other guards target suffix
+                # and no guard was unreadable/malformed.
+                blocked_tokens, block_all_stale = _scan_reclaim_guards(
+                    anchored_path.parent,
+                    anchored_path.name,
+                    exclude_names=frozenset({guard_path.name}),
+                )
+                if block_all_stale or suffix in blocked_tokens:
                     _touch_dir_nofollow(tombstone, deadline=effective_deadline)
                     return True
+
                 cleanup_path = (
-                    anchored_path.parent / f".{anchored_path.name}.cleanup-{secrets.token_hex(12)}"
+                    anchored_path.parent
+                    / f".{anchored_path.name}{_CLEAN_TAG}{secrets.token_hex(12)}"
                 )
                 try:
                     _retry_win_permission(
@@ -1810,81 +2062,33 @@ def release_dir_lock(
                     return True
                 except OSError:
                     log.warning(
-                        "Failed to detach self-released lock directory %s", tombstone, exc_info=True
+                        "Failed to detach released lock directory %s", tombstone, exc_info=True
                     )
                     return True
                 try:
-                    _remove_verified_cleanup_dir(
-                        cleanup_path,
-                        lock_name=anchored_path.name,
-                        expected_token=suffix,
-                        require_lock_name=False,
-                        allow_empty=False,
-                    )
+                    if (
+                        cur_insp.owner is not None
+                        and cur_insp.owner.get("lock_name") == anchored_path.name
+                    ):
+                        _remove_verified_cleanup_dir(
+                            cleanup_path,
+                            lock_name=anchored_path.name,
+                            expected_token=suffix,
+                            allow_empty=False,
+                        )
+                    else:
+                        _remove_released_legacy_cleanup_dir(
+                            cleanup_path,
+                            lock_name=anchored_path.name,
+                            expected_token=suffix,
+                        )
                 except OSError:
                     log.warning(
                         "Failed to remove detached lock directory %s", cleanup_path, exc_info=True
                     )
                 return True
-
-            # Cross-process release: publish reclaim hazard-pointer guard, re-inspect,
-            # move to .stale-<token>, and retain the tombstone.
-            guard_path = _publish_reclaim_guard(anchored_path, suffix, deadline=effective_deadline)
-            try:
-                while True:
-                    cur_insp = _inspect_lock_path(anchored_path)
-                    if cur_insp.kind == "absent":
-                        return False
-                    if cur_insp.kind == "unexpected":
-                        if (
-                            expected_dev is not None
-                            and expected_ino is not None
-                            and cur_insp.ino != 0
-                            and (cur_insp.dev, cur_insp.ino) != (expected_dev, expected_ino)
-                        ):
-                            return False
-                        if (
-                            insp.ino != 0
-                            and cur_insp.ino != 0
-                            and (cur_insp.dev, cur_insp.ino) != (insp.dev, insp.ino)
-                        ):
-                            return False
-                        raise OSError(
-                            f"refusing to release lock path {anchored_path}: {cur_insp.detail}"
-                        )
-                    if cur_insp.safe_token != suffix:
-                        return False
-                    if insp.ino != 0 and (cur_insp.dev, cur_insp.ino) != (insp.dev, insp.ino):
-                        return False
-                    try:
-                        os.lstat(tombstone)
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        raise
-                    else:
-                        return False
-                    _touch_dir_nofollow(anchored_path, deadline=effective_deadline)
-                    try:
-                        os.rename(anchored_path, tombstone)
-                    except FileNotFoundError, FileExistsError:
-                        return False
-                    except PermissionError:
-                        if (
-                            sys.platform != "win32"
-                            or (remaining := effective_deadline - time.monotonic()) <= 0
-                        ):
-                            raise
-                        time.sleep(min(_WIN_RETRY_POLL_S, remaining))
-                        continue
-                    except OSError as exc:
-                        if exc.errno in {errno.ENOTEMPTY, errno.EEXIST}:
-                            return False
-                        raise
-                    _touch_dir_nofollow(tombstone, deadline=effective_deadline)
-                    return True
-            finally:
-                _unlink_reclaim_guard(guard_path)
+        finally:
+            _unlink_reclaim_guard(guard_path)
 
 
 @contextlib.contextmanager
