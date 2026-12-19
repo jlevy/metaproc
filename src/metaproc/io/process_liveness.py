@@ -68,6 +68,7 @@ _LINUX_SELF_STATUS_PATH = "/proc/self/status"
 # a lease, a slot, and a strif lock written on one machine record the same value.
 _MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
 _MACHINE_ID_HEX_CHARS = 32
+_WIN_MACHINE_GUID_KEY = r"SOFTWARE\Microsoft\Cryptography"
 
 OwnerScope = Literal["local", "earlier_boot", "unknown"]
 """Where a recorded owner ran, as far as this process can tell (see :func:`owner_scope`)."""
@@ -197,7 +198,8 @@ def _platform_machine_id() -> bytes | None:
 
     Linux reads ``/etc/machine-id``, else ``/var/lib/dbus/machine-id``, and skips an
     uninitialized (empty, ``uninitialized``, or all-zero) value; macOS reads the
-    hardware UUID. Other platforms return ``None``. These bytes are only ever used as
+    hardware UUID (``gethostuuid()``) as an uppercase hyphenated UUID; Windows reads
+    ``MachineGuid``. Other platforms return ``None``. These bytes are only ever used as
     an HMAC key (:func:`hash_machine_id`) and are never recorded.
     """
     if sys.platform.startswith("linux"):
@@ -211,6 +213,29 @@ def _platform_machine_id() -> bytes | None:
         return None
     if sys.platform == "darwin":
         return _detect_macos_host_uuid()
+    if sys.platform == "win32":
+        return _detect_windows_machine_guid()
+    return None
+
+
+def _detect_windows_machine_guid() -> bytes | None:
+    """Read ``MachineGuid`` from the 64-bit registry view, UTF-8 encoded, or ``None``.
+
+    metaproc does not support Windows; this keeps the derivation identical to strif's on
+    every platform, so the two record the same machine id.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg  # noqa: PLC0415 -- Windows-only module
+
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_MACHINE_GUID_KEY, 0, access) as key:
+            value, _kind = winreg.QueryValueEx(key, "MachineGuid")
+    except ImportError, OSError:
+        return None
+    if isinstance(value, str) and (stripped := value.strip()):
+        return stripped.encode("utf-8")
     return None
 
 
@@ -235,8 +260,8 @@ def local_machine_id() -> str | None:
     """Return this machine's recorded machine id (cached once per process).
 
     A keyed hash of ``/etc/machine-id`` (or the D-Bus copy) on Linux and of the
-    hardware UUID on macOS (see :func:`hash_machine_id`). Other platforms, and
-    machines without an initialized identifier, return ``None``.
+    hardware UUID on macOS (``MachineGuid`` on Windows; see :func:`hash_machine_id`).
+    Other platforms, and machines without an initialized identifier, return ``None``.
     """
     return _cached_machine_id()
 

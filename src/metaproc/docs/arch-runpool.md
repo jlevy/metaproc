@@ -471,6 +471,8 @@ strif’s `dir_lock` applies to the owners of its locks:
 
 The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
 UUID (macOS), never the identifier itself.
+It is derived exactly as strif’s `mkdir_lock` derives its `machine_id`, so both record
+the same value on one machine.
 
 The rule has limits:
 
