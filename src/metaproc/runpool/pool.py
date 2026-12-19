@@ -664,6 +664,7 @@ class RunPool:
         # Asyncio state (set on first submit).
         self._started = False
         self._shutdown_event = asyncio.Event()
+        self._suppress_status_writes: bool = False
         self._monitor_task: asyncio.Task[None] | None = None
         self._submission_tasks: set[asyncio.Task[None]] = set()
         self._submission_tasks_by_future: dict[
@@ -1355,8 +1356,31 @@ class RunPool:
             exc.add_note(f"RunPool shutdown also failed: {cleanup_exc!r}")
             log.exception("RunPool shutdown failed while handling the caller's exception")
 
-    async def shutdown(self, timeout_s: float | None = None) -> None:
-        """Graceful shutdown, or immediate shutdown during task cancellation."""
+    def suppress_status_writes(self) -> None:
+        """Stop writing ``runpool-status.yaml`` and ``scale-state.yaml`` from now on.
+
+        An orchestrator that loses its lease calls this before it cancels its own
+        tasks, so the cancellation unwind (``admit_code`` and submission ``finally``
+        blocks) cannot overwrite status files the successor orchestrator now owns.
+        """
+        self._suppress_status_writes = True
+
+    async def shutdown(
+        self,
+        timeout_s: float | None = None,
+        *,
+        write_status: bool = True,
+    ) -> None:
+        """Graceful shutdown, or immediate shutdown during task cancellation.
+
+        When *write_status* is ``False`` (for example after losing the
+        orchestrator lease), remaining tasks are torn down and log handles are
+        closed without overwriting ``runpool-status.yaml`` or emitting a
+        terminal ``pool_shutdown`` event into a run directory owned by another
+        orchestrator.
+        """
+        if not write_status:
+            self.suppress_status_writes()
         if timeout_s is None:
             current_task = asyncio.current_task()
             timeout_s = 0.0 if current_task is not None and current_task.cancelling() else 30.0
@@ -1417,16 +1441,18 @@ class RunPool:
 
             if not self._code_tasks and not self._submission_tasks:
                 self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
-            self._write_status()
+            if write_status:
+                self._write_status()
             try:
                 if self._event_logger is not None:
                     try:
-                        self._event_logger.pool_shutdown(
-                            self._pool_id,
-                            self._completed_count,
-                            self._failed_count,
-                            self._killed_count,
-                        )
+                        if write_status:
+                            self._event_logger.pool_shutdown(
+                                self._pool_id,
+                                self._completed_count,
+                                self._failed_count,
+                                self._killed_count,
+                            )
                     finally:
                         self._event_logger.close()
             finally:
@@ -2574,7 +2600,7 @@ class RunPool:
 
     def _write_status(self) -> None:
         """Write current status to the YAML file (if configured)."""
-        if self._status_path is None:
+        if self._suppress_status_writes or self._status_path is None:
             return
         try:
             status = self._build_status()

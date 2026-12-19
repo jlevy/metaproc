@@ -20,6 +20,7 @@ from pathlib import Path
 import psutil
 
 from metaproc.io import atomic_output_file, new_dump_yaml, read_yaml_file
+from metaproc.io.process_liveness import is_local_pid_alive
 from metaproc.paths import POOL_KILL_SENTINEL_FILE, POOL_STATUS_FILE, STATE_DIR
 from metaproc.runpool.status import ProcessStatus, is_pool_alive, read_status
 
@@ -79,6 +80,8 @@ def _write_sentinel(
 
 def _kill_process_group(pid: int, sig: int) -> str:
     """Send a signal to a process group. Returns status string."""
+    if isinstance(pid, bool) or pid <= 0:
+        return "already_exited"
     try:
         pgid = os.getpgid(pid)
         os.killpg(pgid, sig)
@@ -98,11 +101,7 @@ def _kill_with_escalation(pid: int) -> str:
     # Brief wait for graceful exit, then escalate.
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)  # Check if still alive.
-        except ProcessLookupError:
-            return "killed"
-        except PermissionError:
+        if not is_local_pid_alive(pid):
             return "killed"
         time.sleep(0.2)
 

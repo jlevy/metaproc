@@ -505,6 +505,24 @@ Host admission is a local-backend mechanism.
 Non-local backends skip it entirely, so two cloud-backed runs share nothing on the
 operator host.
 
+### Clearing Stuck Host Slots
+
+A slot is reclaimed automatically once its owner and recorded child are proven dead,
+including after a reboot of this machine.
+`metaproc pool host-slots` shows the slots that are never reclaimed automatically:
+
+- `unknown`: the owner cannot be proven dead, because it ran on another host or in
+  another PID namespace (for example a container that has since restarted).
+- `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the
+  `--json` output says why.
+
+To clear one, first make sure its owner and child are gone: check `owner_pid` and
+`child_pid` on the host and in the container that recorded them.
+Then stop every local launcher that uses the namespace, remove the slot directory, for
+example `rm -r ~/.metaproc/runpool/host-slots/local-agents/slot-3`, and run
+`metaproc pool host-slots` again.
+Never remove a slot that is still `alive`.
+
 ## Iterating on a Single Step
 
 This is the routine “I edited one step, rerun the process and reuse everything else”

@@ -17,6 +17,7 @@ from frontmatter_format import read_yaml_file, to_yaml_string
 from pydantic import BaseModel, ConfigDict, Field
 from strif import atomic_write_text
 
+from metaproc.io.mkdir_lock import mkdir_lock
 from metaproc.paths import OVERRIDES_FILE, STATE_DIR
 
 log = logging.getLogger(__name__)
@@ -52,6 +53,10 @@ def _overrides_path(run_dir: Path) -> Path:
     return run_dir / STATE_DIR / OVERRIDES_FILE
 
 
+def _overrides_lock_path(run_dir: Path) -> Path:
+    return run_dir / STATE_DIR / ".overrides.lock"
+
+
 def _entry_key(entry: OverrideEntry) -> tuple[str, str | None, tuple[str, ...] | None]:
     """Identity tuple for dedup: (step, item, sorted for_downstream or None)."""
     fd = tuple(sorted(entry.for_downstream)) if entry.for_downstream else None
@@ -61,9 +66,10 @@ def _entry_key(entry: OverrideEntry) -> tuple[str, str | None, tuple[str, ...] |
 def read_overrides(run_dir: Path) -> OverridesDocument | None:
     """Read the overrides document, returning None if the file is absent."""
     path = _overrides_path(run_dir)
-    if not path.exists():
+    try:
+        raw = read_yaml_file(path)
+    except FileNotFoundError:
         return None
-    raw = read_yaml_file(path)
     return OverridesDocument.model_validate(raw)
 
 
@@ -90,7 +96,6 @@ def upsert_override(
     fields are updated. Otherwise a new entry is appended.
     """
     run_id = run_dir.name
-    doc = read_overrides(run_dir) or OverridesDocument(run_id=run_id)
     now = datetime.now(tz=UTC).isoformat()
 
     new_entry = OverrideEntry(
@@ -104,17 +109,19 @@ def upsert_override(
     )
     new_key = _entry_key(new_entry)
 
-    replaced = False
-    for i, existing in enumerate(doc.entries):
-        if _entry_key(existing) == new_key:
-            doc.entries[i] = new_entry
-            replaced = True
-            break
+    with mkdir_lock(_overrides_lock_path(run_dir)):
+        doc = read_overrides(run_dir) or OverridesDocument(run_id=run_id)
+        replaced = False
+        for i, existing in enumerate(doc.entries):
+            if _entry_key(existing) == new_key:
+                doc.entries[i] = new_entry
+                replaced = True
+                break
 
-    if not replaced:
-        doc.entries.append(new_entry)
+        if not replaced:
+            doc.entries.append(new_entry)
 
-    _write_overrides(run_dir, doc)
+        _write_overrides(run_dir, doc)
     log.info("Override upserted: step=%s item=%s action=%s", step, item, action)
 
 
@@ -129,20 +136,21 @@ def clear_override(
 
     Returns True if an entry was removed, False if no match found.
     """
-    doc = read_overrides(run_dir)
-    if doc is None:
-        return False
-
     target_fd = tuple(sorted(for_downstream)) if for_downstream else None
     target_key = (step, item, target_fd)
 
-    original_len = len(doc.entries)
-    doc.entries = [e for e in doc.entries if _entry_key(e) != target_key]
+    with mkdir_lock(_overrides_lock_path(run_dir)):
+        doc = read_overrides(run_dir)
+        if doc is None:
+            return False
 
-    if len(doc.entries) == original_len:
-        return False
+        original_len = len(doc.entries)
+        doc.entries = [e for e in doc.entries if _entry_key(e) != target_key]
 
-    _write_overrides(run_dir, doc)
+        if len(doc.entries) == original_len:
+            return False
+
+        _write_overrides(run_dir, doc)
     log.info("Override cleared: step=%s item=%s", step, item)
     return True
 

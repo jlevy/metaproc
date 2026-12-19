@@ -682,7 +682,10 @@ class TestRunPool:
             )
             observed: list[float | None] = []
 
-            async def record_shutdown(timeout_s: float | None = None) -> None:
+            async def record_shutdown(
+                timeout_s: float | None = None, *, write_status: bool = True
+            ) -> None:
+                del write_status
                 observed.append(timeout_s)
 
             pool.shutdown = record_shutdown  # type: ignore[method-assign]

@@ -1396,3 +1396,64 @@ class TestWriteBackRotated:
         assert e.blob == "new"
         assert e.state.fp == fingerprint_blob("new")
         assert e.state.status == "active"
+
+
+def test_local_backend_single_fd_load_prevents_etag_toctou_and_handles_concurrent_delete(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """get_entry()/list_entries() derive document and etag from the same file open."""
+    from pathlib import Path as _Path  # noqa: PLC0415 -- local backend test
+
+    from metaproc.dispatch.credential_pool import (  # noqa: PLC0415 -- local backend test
+        LocalFilesystemBackend,
+    )
+
+    cred_path = tmp_path / "credentials.json"
+    backend = LocalFilesystemBackend(path=cred_path)
+    backend.upsert_entry(
+        "claude-code-cli",
+        "laptop",
+        blob="v1-blob",
+        state=EntryState(status="active", fp="fp-v1"),
+    )
+
+    # Race a concurrent V2 replacement immediately after get_entry() opens V1's inode:
+    # the returned entry must keep V1's etag (from the pinned fd), so CAS fails instead
+    # of silently clobbering V2.
+    real_open = _Path.open
+    replaced = False
+
+    def race_after_open(self_path: _Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal replaced
+        fh = real_open(self_path, *args, **kwargs)
+        if self_path == cred_path and args and args[0] == "rb" and not replaced:
+            replaced = True
+            backend.upsert_entry(
+                "claude-code-cli",
+                "laptop",
+                blob="v2-fresh-token",
+                state=EntryState(status="cooling", fp="fp-v2"),
+            )
+        return fh
+
+    monkeypatch.setattr(_Path, "open", race_after_open)
+    stale_entry = backend.get_entry("claude-code-cli", "laptop")
+    monkeypatch.undo()
+
+    assert replaced is True
+    assert stale_entry.blob == "v1-blob"
+    with pytest.raises(ConcurrentModificationError):
+        backend.upsert_entry(
+            "claude-code-cli",
+            "laptop",
+            blob=stale_entry.blob,
+            state=EntryState(status="active", fp="fp-v1-stale"),
+            expected_etag=stale_entry.etag,
+        )
+    final = backend.get_entry("claude-code-cli", "laptop")
+    assert final.blob == "v2-fresh-token"
+    assert final.state.fp == "fp-v2"
+
+    # Concurrent deletion returns empty default document + empty etag (not RuntimeError).
+    cred_path.unlink()
+    assert backend.list_entries() == []

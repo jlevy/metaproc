@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import signal
 from pathlib import Path
 from unittest.mock import patch
 
+import psutil
+import pytest
 from strif import atomic_output_file
 from typer.testing import CliRunner
 
 from metaproc.cli import app
 from metaproc.io import to_yaml_string
+from metaproc.io.process_liveness import local_boot_id, local_pidns
 from metaproc.osutils.memory_pressure import PressureLevel
 from metaproc.paths import (
     ORCHESTRATOR_LEASE_FILE,
@@ -115,6 +119,51 @@ def test_kill_cli_orchestrator_only(tmp_path: Path) -> None:
     assert not lease_path.exists()
 
 
+def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) -> None:
+    """Kill must never signal a process across boot sessions or after PID recycling."""
+    lease_dir = tmp_path / STATE_DIR
+    lease_dir.mkdir(parents=True)
+    lease_path = lease_dir / ORCHESTRATOR_LEASE_FILE
+
+    # 1. Mismatched boot_id -> refused without calling os.kill.
+    data: dict[str, object] = {
+        "lease_schema": 2,
+        "owner_type": "local",
+        "owner_host": platform.node(),
+        "owner_boot_id": "different-boot-session",
+        "owner_pidns": local_pidns(),
+        "owner_pid": os.getpid(),
+        "owner_create_time": psutil.Process(os.getpid()).create_time(),
+        "owner_token": "tok-boot",
+        "started_at": "2026-05-14T23:00:00",
+        "last_heartbeat_at": "2026-05-14T23:00:00",
+    }
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 1
+    mock_kill.assert_not_called()
+    assert json.loads(result.output)["status"] == "remote_orchestrator"
+    assert lease_path.exists()
+
+    # 2. Recycled PID (same host/boot/pidns, mismatched create_time) -> no signal, clears lease.
+    data["owner_boot_id"] = local_boot_id()
+    data["owner_create_time"] = psutil.Process(os.getpid()).create_time() - 60.0
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
+    assert result.exit_code == 0
+    mock_kill.assert_not_called()
+    payload = json.loads(result.output)
+    assert payload["status"] == "already_exited"
+    assert payload["lease_cleared"] is True
+    assert not lease_path.exists()
+
+
 def test_kill_cli_dead_pool(tmp_path: Path) -> None:
     status = RunPoolStatus(
         pool_id="pool-dead",
@@ -178,3 +227,74 @@ def test_kill_cli_drain_mode(tmp_path: Path) -> None:
     mock_kill.assert_not_called()
     mock_kill_pg.assert_not_called()
     assert "Drain mode" in result.output
+
+
+def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from metaproc.commands.kill import _kill_local_orchestrator  # noqa: PLC0415 -- unit test
+
+    # 1. Concurrent FileNotFoundError during read_yaml_file returns None cleanly.
+    state_dir = tmp_path / STATE_DIR
+    state_dir.mkdir(parents=True)
+    lease_path = state_dir / ORCHESTRATOR_LEASE_FILE
+    lease_path.write_text("owner_pid: 1\n", encoding="utf-8")
+
+    def vanish(_p: Path) -> object:
+        raise FileNotFoundError("vanished")
+
+    monkeypatch.setattr("metaproc.commands.kill.read_yaml_file", vanish)
+    assert _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False) is None
+    monkeypatch.undo()
+
+    # 2. Schema-v2 lease missing owner_boot_id refuses to signal (fails closed as remote).
+    v2_missing_boot = {
+        "lease_schema": 2,
+        "owner_type": "local",
+        "owner_host": platform.node(),
+        "owner_boot_id": None,
+        "owner_pidns": None,
+        "owner_pid": os.getpid(),
+        "owner_create_time": psutil.Process(os.getpid()).create_time(),
+        "owner_token": "v2-no-boot",
+    }
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(v2_missing_boot), encoding="utf-8")
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        out = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
+    assert out is not None and out["status"] == "remote_orchestrator"
+    mock_kill.assert_not_called()
+
+    # 3. boot:<int> fallback tolerates +-1s jitter across Windows processes (signals local PID).
+    v2_jitter = dict(v2_missing_boot, owner_boot_id="boot:1700000001")
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(v2_jitter), encoding="utf-8")
+    monkeypatch.setattr("metaproc.commands.kill.local_boot_id", lambda: "boot:1700000000")
+    monkeypatch.setattr("metaproc.commands.kill.local_pidns", lambda: None)
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        with patch("metaproc.commands.kill.is_local_pid_alive", return_value=False):
+            out2 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
+    assert out2 is not None and out2["status"] == "terminated"
+    mock_kill.assert_called_once()
+
+    # 4. Empty owner_host fails closed as remote_orchestrator even if local_host() is empty.
+    empty_host = dict(v2_jitter, owner_host="")
+    with atomic_output_file(lease_path) as tmp:
+        Path(tmp).write_text(to_yaml_string(empty_host), encoding="utf-8")
+    monkeypatch.setattr("metaproc.commands.kill.local_host", lambda: "")
+    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+        out3 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
+    assert out3 is not None and out3["status"] == "remote_orchestrator"
+    mock_kill.assert_not_called()
+
+    # 5. _kill_process_group rejects non-positive and boolean PIDs without signaling.
+    from metaproc.runpool.kill import _kill_process_group  # noqa: PLC0415 -- PID safety test
+
+    with (
+        patch("metaproc.runpool.kill.os.getpgid") as mock_getpgid,
+        patch("metaproc.runpool.kill.os.killpg") as mock_killpg,
+    ):
+        for bad_pid in (0, -1, -12345, True, False):
+            assert _kill_process_group(bad_pid, signal.SIGTERM) == "already_exited"
+    mock_getpgid.assert_not_called()
+    mock_killpg.assert_not_called()
