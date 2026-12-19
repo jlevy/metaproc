@@ -515,6 +515,10 @@ including after a reboot of this machine.
   another PID namespace (for example a container that has since restarted).
 - `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the
   `--json` output says why.
+  An empty slot directory, or a `lease.json` that is empty or not a JSON object, is
+  reclaimed automatically once it is 10 minutes old.
+  Other cases (an I/O or permission error, a symlink, an unexpected entry) stay until
+  removed.
 
 To clear one, first make sure its owner and child are gone: check `owner_pid` and
 `child_pid` on the host and in the container that recorded them.
@@ -522,6 +526,18 @@ Then stop every local launcher that uses the namespace, remove the slot director
 example `rm -r ~/.metaproc/runpool/host-slots/local-agents/slot-3`, and run
 `metaproc pool host-slots` again.
 Never remove a slot that is still `alive`.
+
+Hidden entries next to the slots (`.slot-N.stage-*`, `.slot-N.stale-*`,
+`.slot-N.clean-*`, and `.slot-N.guard-*`) are pruned automatically after the retention
+period, `max(300, acquire_timeout + 300)` seconds.
+Two kinds need a hand when no local launcher is running:
+
+- A `.guard-` file that cannot be read stops tombstone pruning for the namespace; the
+  launcher logs a warning that names it.
+  Delete it.
+- After an upgrade from a released version, a slot reclaimed from the old format leaves
+  a `.slot-N.stale-<32 hex digits>` tombstone that is never pruned.
+  Delete these too.
 
 ## Iterating on a Single Step
 

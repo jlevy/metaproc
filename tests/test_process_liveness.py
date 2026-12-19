@@ -11,10 +11,10 @@ import pytest
 from metaproc.io import process_liveness as pl
 
 
-def test_c4_linux_both_unknown_pidns_returns_none_without_probing_pid(
+def test_linux_unknown_pidns_on_both_sides_returns_none_without_probing_pid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C4: On Linux with require_pidns=True, two None pidns values return None and never probe PID."""
+    """On Linux with require_pidns=True, two None pidns values return None and never probe PID."""
     probe_called = False
 
     def fail_if_probed(*_args: object, **_kwargs: object) -> bool:
@@ -75,8 +75,8 @@ def test_c4_linux_both_unknown_pidns_returns_none_without_probing_pid(
     )
 
 
-def test_c8_process_liveness_imports_without_ctypes() -> None:
-    """C8: Importing process_liveness works even when ctypes/_ctypes is unavailable."""
+def test_process_liveness_imports_without_ctypes() -> None:
+    """Importing process_liveness works even when ctypes/_ctypes is unavailable."""
     script = (
         "import builtins\n"
         "real_import = builtins.__import__\n"

@@ -426,7 +426,21 @@ Stale reclamation checks the recorded host/boot/PID-namespace-scoped process ide
 been recorded) and quarantines proven-dead slots in one syscall via
 `os.rename(slot_dir, .slot-<id>.stale-<token>)` so concurrent reclaimers or late
 releases cannot evict a successor.
+Release takes the same path: the owner renames its own slot to
+`.slot-<id>.stale-<token>` before removing it.
 A surviving child is protected only when its identity was recorded.
+
+Next to the slots, the namespace directory holds short-lived sidecars, all named after
+their slot: `.slot-<id>.stage-<token>` (a slot being published),
+`.slot-<id>.stale-<token>` (a released or quarantined slot), `.slot-<id>.clean-<id>` (a
+sidecar being deleted), and `.slot-<id>.guard-<id>` (a file that protects a tombstone
+while a reclaimer or a releaser still needs it).
+Tombstones are kept for `max(300, acquire_timeout + 300)` seconds, so a delayed actor
+still finds them, and are then pruned by later acquisitions.
+A guard whose process is proven dead is removed.
+A guard that cannot be parsed blocks pruning until it is older than the retention
+period, then it is removed; one that cannot be read blocks pruning until an operator
+deletes it. Each case is logged once per process.
 Because POSIX `rename(non_empty_dir, empty_dir)` replaces an empty target directory, do
 not mix pre-v2 bare-`mkdir` launchers concurrently with v2 launchers against the same
 host-slot namespace during an upgrade.
@@ -464,8 +478,12 @@ of this machine (same host name and machine id, a different boot-session id), so
 held when the host went down are reclaimed after a reboot.
 Process identity is the start time in clock ticks since boot on Linux and the kernel’s
 stored start time on macOS, so a wall-clock step never makes a live holder look dead.
-A slot whose owner cannot be proven dead (another host, another PID namespace of the
-current boot, or a record the gate cannot read) is never reclaimed automatically.
+A slot whose directory is empty, or whose `lease.json` is empty or not a JSON object, is
+reclaimed once it is 10 minutes old: this version never publishes such a record, so it
+was left by a writer that died, for example by power loss before the data reached disk.
+A slot whose owner cannot be proven dead (another host, or another PID namespace of the
+current boot), or whose record cannot be read (an I/O or permission error, a symlink, an
+unexpected entry), is never reclaimed automatically.
 `metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator
 reference (Clearing Stuck Host Slots) describes how to remove it.
 Process-tree inspection is supporting evidence only; the slot directory is the

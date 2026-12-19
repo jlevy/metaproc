@@ -9,9 +9,11 @@ import logging
 import os
 import platform
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -21,6 +23,7 @@ import pytest
 
 from metaproc.io._lock_fs import (
     is_symlink_or_reparse_point,
+    open_dir_nofollow,
     probe_fs_now,
     remove_flat_lock_dir,
 )
@@ -32,6 +35,7 @@ from metaproc.io.process_liveness import (
 )
 from metaproc.runpool import host_admission as ha
 from metaproc.runpool.host_admission import (
+    BAD_LEASE_RECORD_GRACE_S,
     DEFAULT_HOST_ADMISSION_TIMEOUT_S,
     SLOT_QUARANTINE_RETENTION_S,
     UNRECORDED_LEASE_GRACE_S,
@@ -431,13 +435,13 @@ def test_stale_fd_slot_inspection_race_never_evicts_successor(
     l3_active = threading.Event()
     paused = False
 
-    def hooked_read_fd(dir_fd: int) -> ha._LeaseReadResult:
+    def hooked_read_fd(dir_fd: int, *, strict: bool = False) -> ha._LeaseReadResult:
         nonlocal paused
         if not paused:
             paused = True
             l2_in_scan.set()
             assert l3_active.wait(timeout=5.0)
-        return real_read_fd(dir_fd)
+        return real_read_fd(dir_fd, strict=strict)
 
     monkeypatch.setattr(ha, "_read_lease_from_fd", hooked_read_fd)
     inspections: list[ha._SlotInspection] = []
@@ -687,7 +691,7 @@ def test_unreadable_slot_lease_fails_closed_as_unexpected(tmp_path: Path) -> Non
 def test_busy_poll_occupied_slots_skips_stage_churn_and_lazy_fs_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Polling live slots creates zero stage dirs (A1) and uncontended acquire skips .fs-clock (A5)."""
+    """Polling live slots creates zero stage dirs and uncontended acquire skips .fs-clock."""
     slots_root = tmp_path / "slots"
     holder_gate = HostAdmissionGate(
         root_dir=slots_root, limit=2, poll_interval_s=0.01, acquire_timeout_s=0.5
@@ -743,7 +747,7 @@ def test_busy_poll_occupied_slots_skips_stage_churn_and_lazy_fs_probe(
 def test_record_child_leftover_tmp_file_cleaned_and_narrow_sidecar_pruning(
     tmp_path: Path,
 ) -> None:
-    """Orphaned .lease.json.tmp.* is cleaned on release & prune (A3/B7); non-sidecar .slot-* preserved (A10/B12)."""
+    """Orphaned .lease.json.tmp.* is cleaned on release and prune; non-sidecar .slot-* is kept."""
     slots_root = tmp_path / "slots"
     gate = HostAdmissionGate(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
@@ -789,17 +793,17 @@ def test_record_child_leftover_tmp_file_cleaned_and_narrow_sidecar_pruning(
         gate.release(lease2)
 
 
-def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd_error(
+def _gate_with_one_slot(tmp_path: Path) -> HostAdmissionGate:
+    return HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+
+
+def test_windows_release_retry_reinspects_and_keeps_a_successor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify B3 (Windows retry, unified .stale-, concurrent release), A5 post-commit cleanup, A8/B13."""
-    slots_root = tmp_path / "slots"
-    gate = HostAdmissionGate(
-        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
-    )
+    gate = _gate_with_one_slot(tmp_path)
     real_rename = os.rename
-
-    # 1. Windows PermissionError retry on gate.release() re-inspects and preserves successor L2.
     l1 = asyncio.run(gate.acquire(label="l1", pool_id="p1"))
     l2_box: list[ha.HostAdmissionLease] = []
     swapped = False
@@ -823,14 +827,18 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
 
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("os.rename", win_retry_slot_swap)
-    gate.release(l1)
-    monkeypatch.setattr("os.rename", real_rename)
+    assert gate.release(l1) is True
     monkeypatch.undo()
     assert len(l2_box) == 1
     assert json.loads(l2_box[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_box[0].token
-    gate.release(l2_box[0])
+    assert gate.release(l2_box[0]) is True
 
-    # 2. Windows PermissionError retry on _quarantine_slot_dir re-inspects and preserves live L2.
+
+def test_windows_quarantine_retry_reinspects_and_keeps_a_live_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+    real_rename = os.rename
     slot0 = gate.namespace_dir / "slot-0"
     slot0.mkdir(parents=True, exist_ok=True)
     (slot0 / "lease.json").write_text(
@@ -860,23 +868,25 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("os.rename", win_retry_quarantine_swap)
     assert ha._quarantine_slot_dir(slot0, dead_snap) is False
-    monkeypatch.setattr("os.rename", real_rename)
     monkeypatch.undo()
     assert len(l2_q) == 1
     assert json.loads(l2_q[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_q[0].token
-    gate.release(l2_q[0])
+    assert gate.release(l2_q[0]) is True
 
-    # 3. Unified .slot-0.stale-<token>: late release after quarantine cannot evict successor.
+
+def test_late_release_after_quarantine_cannot_evict_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Release and quarantine share ``.slot-0.stale-<token>``, so the later one loses."""
+    gate = _gate_with_one_slot(tmp_path)
     l1_late = asyncio.run(gate.acquire(label="late1", pool_id="pl1"))
     real_inspect = ha._inspect_slot_dir
     l2_late: list[ha.HostAdmissionLease] = []
     intercepted = False
 
-    def quarantine_after_slot_inspect(
-        path: Path, *, raise_on_error: bool = False
-    ) -> ha._SlotInspection:
+    def quarantine_after_slot_inspect(path: Path, **kwargs: Any) -> ha._SlotInspection:
         nonlocal intercepted
-        insp = real_inspect(path, raise_on_error=raise_on_error)
+        insp = real_inspect(path, **kwargs)
         if path == l1_late.slot_dir and not intercepted:
             intercepted = True
             assert ha._quarantine_slot_dir(path, insp) is True
@@ -885,16 +895,21 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
 
     monkeypatch.setattr(ha, "_inspect_slot_dir", quarantine_after_slot_inspect)
     gate.release(l1_late)
-    monkeypatch.setattr(ha, "_inspect_slot_dir", real_inspect)
+    monkeypatch.undo()
     assert len(l2_late) == 1
     assert l2_late[0].slot_dir.is_dir()
     assert (l1_late.slot_dir.parent / f".slot-0.stale-{l1_late.token}").is_dir()
     assert (
         json.loads(l2_late[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_late[0].token
     )
-    gate.release(l2_late[0])
+    assert gate.release(l2_late[0]) is True
 
-    # 4. Concurrent in-process gate.release(lease) never deletes successor L2.
+
+def test_concurrent_in_process_releases_never_delete_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+    real_rename = os.rename
     l1_conc = asyncio.run(gate.acquire(label="c1", pool_id="pc1"))
     t1_done_rename = threading.Event()
     t2_ready = threading.Event()
@@ -924,15 +939,20 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
     t2.start()
     t1.join(timeout=5.0)
     t2.join(timeout=5.0)
-    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
     assert len(l2_conc) == 1
     assert l2_conc[0].slot_dir.is_dir()
     assert (
         json.loads(l2_conc[0].lease_file.read_text(encoding="utf-8"))["token"] == l2_conc[0].token
     )
-    gate.release(l2_conc[0])
+    assert gate.release(l2_conc[0]) is True
 
-    # 5. A5: BaseException during post-commit pruning releases the committed slot.
+
+def test_interrupt_during_post_commit_pruning_releases_the_committed_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+
     def interrupt_slot_prune(*_args: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt("simulated interrupt during slot prune")
 
@@ -940,13 +960,18 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(gate.acquire(label="post-boom", pool_id="ppb"))
     assert not (gate.namespace_dir / "slot-0").exists()
-    monkeypatch.undo()
 
-    # 6. A8/B13: status=="error" on an already-detached dir_fd returns "absent", not "unexpected".
+
+def test_read_error_on_a_detached_slot_handle_reports_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
     l_err = asyncio.run(gate.acquire(label="err", pool_id="perr"))
     real_read_lease = ha._read_lease_from_fd
 
-    def detach_and_err(_dir_fd: int) -> tuple[str, dict[str, object] | None, str]:
+    def detach_and_err(
+        _dir_fd: int, *, strict: bool = False
+    ) -> tuple[str, dict[str, object] | None, str]:
         monkeypatch.setattr(ha, "_read_lease_from_fd", real_read_lease)
         gate.release(l_err)
         return "error", None, "simulated EIO on detached slot fd"
@@ -955,10 +980,9 @@ def test_host_admission_release_quarantine_monotonicity_post_commit_and_stale_fd
     assert ha._inspect_slot_dir(l_err.slot_dir).kind == "absent"
 
 
-def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
+def test_quarantine_refreshes_mtime_before_rename_so_a_pruner_keeps_the_tombstone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify pre-rename tombstone touch, NTFS reparse rejection, huge JSON guard, and Win inspect."""
     slots_root = tmp_path / "slots"
     namespace_dir = slots_root / "local-agents"
     slot_dir = namespace_dir / "slot-0"
@@ -968,8 +992,6 @@ def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
     )
     old = time.time() - 10_000
     os.utime(slot_dir, (old, old))
-
-    # 1. Pre-rename mtime refresh prevents concurrent pruner from deleting new .stale-<token>.
     tombstone = namespace_dir / ".slot-0.stale-aged-dead-slot"
     real_rename = os.rename
     checked_mid_rename = False
@@ -1000,14 +1022,15 @@ def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
     )
     lease = asyncio.run(gate.acquire(label="fresh-tomb", pool_id="pft"))
-    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
     try:
         assert checked_mid_rename is True
         assert tombstone.is_dir()
     finally:
         gate.release(lease)
 
-    # 2. Huge JSON numbers fail closed without raising OverflowError or ValueError.
+
+def test_huge_json_numbers_fail_closed_without_raising() -> None:
     assert parse_float(10**400) is None
     assert ha._parse_json_mapping(b'{"token":"x","owner_pid":' + (b"9" * 5000) + b"}") is None
     huge_payload: dict[str, object] = {
@@ -1024,27 +1047,34 @@ def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
         is True
     )
 
-    # 3. Windows NTFS junction / reparse points are refused by inspect, remove, and prune.
-    junc_dir = namespace_dir / "slot-junc"
-    junc_dir.mkdir()
+
+class _JunctionStat:
+    def __init__(self, base: os.stat_result) -> None:
+        self.st_mode = base.st_mode
+        self.st_dev = base.st_dev
+        self.st_ino = base.st_ino
+        self.st_size = base.st_size
+        self.st_mtime = base.st_mtime
+        self.st_reparse_tag = 0xA0000003
+        self.st_file_attributes = 0x410
+
+
+def _use_windows_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ha, "_PINNED_DIR_HANDLES", False)
+    monkeypatch.setattr("metaproc.io._lock_fs.PINNED_DIR_HANDLES", False)
+
+
+def test_windows_reparse_point_slot_is_refused_by_inspect_and_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    junc_dir = tmp_path / "slots" / "local-agents" / "slot-junc"
+    junc_dir.mkdir(parents=True)
     (junc_dir / "lease.json").write_text('{"token":"keep"}', encoding="utf-8")
-
-    class _JunctionStat:
-        def __init__(self, base: os.stat_result) -> None:
-            self.st_mode = base.st_mode
-            self.st_dev = base.st_dev
-            self.st_ino = base.st_ino
-            self.st_size = base.st_size
-            self.st_mtime = base.st_mtime
-            self.st_reparse_tag = 0xA0000003
-            self.st_file_attributes = 0x410
-
     real_lstat = os.lstat
     junc_st: Any = _JunctionStat(real_lstat(junc_dir))
     assert is_symlink_or_reparse_point(junc_st) is True
 
-    monkeypatch.setattr(ha, "_PINNED_DIR_HANDLES", False)
-    monkeypatch.setattr("metaproc.io._lock_fs.PINNED_DIR_HANDLES", False)
+    _use_windows_fallback(monkeypatch)
 
     def lstat_junc(path: os.PathLike[str] | str, *, dir_fd: int | None = None) -> Any:
         st = real_lstat(path, dir_fd=dir_fd)
@@ -1057,10 +1087,15 @@ def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
     with pytest.raises(NotADirectoryError):
         remove_flat_lock_dir(junc_dir, "lease.json")
     assert (junc_dir / "lease.json").is_file()
-    monkeypatch.setattr("os.lstat", real_lstat)
 
-    # 4. Windows _inspect_slot_dir returns "absent" on transient OSError after concurrent release
-    #    and enforces hard byte cap even when lstat().st_size is stale.
+
+def test_windows_inspect_reports_absent_after_a_concurrent_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    _use_windows_fallback(monkeypatch)
     l_win = asyncio.run(gate.acquire(label="win-insp", pool_id="pwi"))
     real_path_open = Path.open
 
@@ -1074,12 +1109,18 @@ def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
     monkeypatch.setattr(Path, "open", open_after_release)
     assert ha._inspect_slot_dir(l_win.slot_dir).kind == "absent"
 
-    big_slot = namespace_dir / "slot-big"
-    big_slot.mkdir()
+
+def test_windows_inspect_enforces_the_byte_cap_when_lstat_size_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    big_slot = tmp_path / "slots" / "local-agents" / "slot-big"
+    big_slot.mkdir(parents=True)
     big_lease = big_slot / "lease.json"
     big_lease.write_bytes(
         b'{"token":"big","pad":"' + (b"x" * (ha._MAX_LEASE_FILE_BYTES + 128)) + b'"}'
     )
+    _use_windows_fallback(monkeypatch)
+    real_lstat = os.lstat
 
     class _StaleSizeStat:
         def __init__(self, base: os.stat_result) -> None:
@@ -1099,8 +1140,8 @@ def test_slot_quarantine_pre_rename_mtime_reparse_huge_json_and_win_inspect(
     assert "exceeds max size" in big_insp.detail
 
 
-def test_c1_slot_pruning_preserves_unrelated_dirs_and_mismatched_sidecars(tmp_path: Path) -> None:
-    """C1: Slot pruning skips unrelated dirs, extra files, empty .stale-*, and token mismatches."""
+def test_slot_pruning_preserves_unrelated_dirs_and_mismatched_sidecars(tmp_path: Path) -> None:
+    """Slot pruning skips unrelated dirs, extra files, empty .stale-*, and token mismatches."""
     slots_root = tmp_path / "slots"
     namespace_dir = slots_root / "local-agents"
     namespace_dir.mkdir(parents=True)
@@ -1168,10 +1209,10 @@ def test_c1_slot_pruning_preserves_unrelated_dirs_and_mismatched_sidecars(tmp_pa
         gate.release(lease)
 
 
-def test_c2_slot_pruning_detaches_stage_before_unlink_and_rebuilds(
+def test_slot_pruning_detaches_stage_before_unlink_and_rebuilds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C2: Interrupting slot pruning between unlink and rmdir never publishes an empty slot dir."""
+    """Interrupting slot pruning between unlink and rmdir never publishes an empty slot dir."""
     slots_root = tmp_path / "slots"
     gate = HostAdmissionGate(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
@@ -1241,10 +1282,10 @@ def test_c2_slot_pruning_detaches_stage_before_unlink_and_rebuilds(
         gate.release(lease)
 
 
-def test_c3_slot_reclaim_guard_protects_paused_reclaimer_from_shorter_retention_pruner(
+def test_slot_reclaim_guard_protects_paused_reclaimer_from_shorter_retention_pruner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C3: Live .slot-0.guard-* guard protects aged .stale-* from shorter-timeout pruner."""
+    """Live .slot-0.guard-* guard protects aged .stale-* from shorter-timeout pruner."""
     slots_root = tmp_path / "slots"
     namespace_dir = slots_root / "local-agents"
     slot_dir = namespace_dir / "slot-0"
@@ -1381,10 +1422,10 @@ def test_c3_slot_reclaim_guard_protects_paused_reclaimer_from_shorter_retention_
     assert not tombstone.exists()
 
 
-def test_c5_interrupt_immediately_after_slot_rename_releases_own_slot(
+def test_interrupt_immediately_after_slot_rename_releases_own_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C5: KeyboardInterrupt immediately after os.rename(stage, slot) releases our slot cleanly."""
+    """KeyboardInterrupt immediately after os.rename(stage, slot) releases our slot cleanly."""
     slots_root = tmp_path / "slots"
     gate = HostAdmissionGate(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
@@ -1421,8 +1462,8 @@ def test_c5_interrupt_immediately_after_slot_rename_releases_own_slot(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO test")
-def test_c6_fifo_lease_file_does_not_block_inspection_or_acquire(tmp_path: Path) -> None:
-    """C6: A FIFO at slot-0/lease.json never hangs _inspect_slot_dir or acquire and stays intact."""
+def test_fifo_lease_file_does_not_block_inspection_or_acquire(tmp_path: Path) -> None:
+    """A FIFO at slot-0/lease.json never hangs _inspect_slot_dir or acquire and stays intact."""
     slots_root = tmp_path / "slots"
     slot_dir = slots_root / "local-agents" / "slot-0"
     slot_dir.mkdir(parents=True)
@@ -1453,10 +1494,10 @@ def test_c6_fifo_lease_file_does_not_block_inspection_or_acquire(tmp_path: Path)
     assert stat.S_ISFIFO(os.lstat(fifo_path).st_mode)
 
 
-def test_c7_host_admission_anchors_relative_root_dir_across_chdir(
+def test_host_admission_anchors_relative_root_dir_across_chdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C7: Relative root_dir is anchored at HostAdmissionGate construction without resolving symlinks."""
+    """Relative root_dir is anchored at HostAdmissionGate construction without resolving symlinks."""
     child = tmp_path / "elsewhere"
     child.mkdir()
     monkeypatch.chdir(tmp_path)
@@ -1477,7 +1518,7 @@ def test_c7_host_admission_anchors_relative_root_dir_across_chdir(
     assert not lease.slot_dir.exists()
 
 
-def test_c3_audit_slot_pruner_publishes_guard_and_rescans_before_stale_detach(
+def test_slot_pruner_publishes_guard_and_rescans_before_stale_detach(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Slot pruner publishes its own .guard-* and re-scans before detaching .stale-*."""
@@ -1516,10 +1557,10 @@ def test_c3_audit_slot_pruner_publishes_guard_and_rescans_before_stale_detach(
     assert not [p for p in namespace_dir.iterdir() if p.name.startswith(".slot-0.guard-")]
 
 
-def test_d1_slot_delayed_owner_release_vs_concurrent_subprocess_release(
+def test_delayed_owner_release_vs_concurrent_subprocess_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D1: Unified guarded slot release preserves successor across concurrent subprocess release."""
+    """Unified guarded slot release preserves successor across concurrent subprocess release."""
     slots_root = tmp_path / "slots"
     gate = HostAdmissionGate(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
@@ -1615,80 +1656,84 @@ def test_d1_slot_delayed_owner_release_vs_concurrent_subprocess_release(
     assert not [p for p in gate.namespace_dir.iterdir() if p.name.startswith(".slot-0.guard-")]
 
 
-def test_d2_d3_d5_d6_e1_e2_slot_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify D2 mixed-case guard, D3 ESTALE guard, D5 EIO rename, D6 slot_name, E1/E2 errors."""
-    slots_root = tmp_path / "slots"
-    namespace_dir = slots_root / "local-agents"
-    namespace_dir.mkdir(parents=True)
-    old = time.time() - 10_000
+_OLD_S = 10_000
 
-    # D2: Mixed-case .SLOT-0.guard-<24hex> matches by target_token and blocks pruning .slot-0.stale-*.
-    d2_tok = "d2" * 12
-    d2_tomb = namespace_dir / f".slot-0.stale-{d2_tok}"
-    d2_tomb.mkdir()
-    (d2_tomb / "lease.json").write_text(
-        json.dumps(_dead_slot_payload(token=d2_tok, slot_name="slot-0")), encoding="utf-8"
+
+def _aged_valid_tombstone(namespace_dir: Path, token: str) -> Path:
+    tombstone = namespace_dir / f".slot-0.stale-{token}"
+    tombstone.mkdir(parents=True)
+    (tombstone / "lease.json").write_text(
+        json.dumps(_dead_slot_payload(token=token, slot_name="slot-0")), encoding="utf-8"
     )
-    os.utime(d2_tomb, (old, old))
-    upper_guard = ha._publish_slot_reclaim_guard(namespace_dir / "SLOT-0", d2_tok)
+    _age_path(tombstone, _OLD_S)
+    return tombstone
+
+
+def test_mixed_case_guard_blocks_pruning_of_its_tombstone(tmp_path: Path) -> None:
+    namespace_dir = tmp_path / "slots" / "local-agents"
+    token = "d2" * 12
+    tombstone = _aged_valid_tombstone(namespace_dir, token)
+    upper_guard = ha._publish_slot_reclaim_guard(namespace_dir / "SLOT-0", token)
     assert upper_guard.name.startswith(".SLOT-0.guard-")
     try:
         ha._prune_expired_slot_sidecars(
             namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time()
         )
-        assert d2_tomb.is_dir(), "slot pruner missed mixed-case .SLOT-0.guard-*"
+        assert tombstone.is_dir(), "slot pruner missed mixed-case .SLOT-0.guard-*"
     finally:
         upper_guard.unlink()
+    ha._prune_expired_slot_sidecars(namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time())
+    assert not tombstone.exists()
 
-    # D3: ESTALE on open and read of a live guard fails closed (block_all=True) and preserves tombstone.
-    if sys.platform != "win32":
-        live_guard = ha._publish_slot_reclaim_guard(namespace_dir / "slot-0", "00" * 12)
-        real_open = os.open
-        real_read = os.read
-        try:
-            for phase in ("open", "read"):
-                fds: set[int] = set()
 
-                def estale_open(
-                    path: os.PathLike[str] | str,
-                    flags: int,
-                    mode_bits: int = 0o777,
-                    *,
-                    dir_fd: int | None = None,
-                    _phase: str = phase,
-                    _fds: set[int] = fds,
-                    _gname: str = live_guard.name,
-                ) -> int:
-                    if Path(path).name == _gname:
-                        if _phase == "open":
-                            raise OSError(errno.ESTALE, "simulated ESTALE on slot guard open")
-                        fd = real_open(path, flags, mode_bits, dir_fd=dir_fd)
-                        _fds.add(fd)
-                        return fd
-                    return real_open(path, flags, mode_bits, dir_fd=dir_fd)
+@pytest.mark.skipif(sys.platform == "win32", reason="ESTALE is a POSIX errno")
+@pytest.mark.parametrize("phase", ["open", "read"])
+def test_estale_on_a_guard_fails_closed_and_keeps_tombstones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    namespace_dir = tmp_path / "slots" / "local-agents"
+    tombstone = _aged_valid_tombstone(namespace_dir, "d3" * 12)
+    live_guard = ha._publish_slot_reclaim_guard(namespace_dir / "slot-0", "00" * 12)
+    real_open = os.open
+    real_read = os.read
+    fds: set[int] = set()
 
-                def estale_read(
-                    fd: int,
-                    n: int,
-                    _phase: str = phase,
-                    _fds: set[int] = fds,
-                ) -> bytes:
-                    if _phase == "read" and fd in _fds:
-                        raise OSError(errno.ESTALE, "simulated ESTALE on slot guard read")
-                    return real_read(fd, n)
+    def estale_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode_bits: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if Path(path).name == live_guard.name:
+            if phase == "open":
+                raise OSError(errno.ESTALE, "simulated ESTALE on slot guard open")
+            fd = real_open(path, flags, mode_bits, dir_fd=dir_fd)
+            fds.add(fd)
+            return fd
+        return real_open(path, flags, mode_bits, dir_fd=dir_fd)
 
-                monkeypatch.setattr("os.open", estale_open)
-                monkeypatch.setattr("os.read", estale_read)
-                ha._prune_expired_slot_sidecars(
-                    namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time()
-                )
-                monkeypatch.setattr("os.open", real_open)
-                monkeypatch.setattr("os.read", real_read)
-                assert d2_tomb.is_dir(), f"slot pruner deleted tombstone on guard {phase} ESTALE"
-        finally:
-            live_guard.unlink()
+    def estale_read(fd: int, n: int) -> bytes:
+        if phase == "read" and fd in fds:
+            raise OSError(errno.ESTALE, "simulated ESTALE on slot guard read")
+        return real_read(fd, n)
 
-    # D6: Aged .slot-0.stale-report/ and 24-hex .stale-/.clean-/.stage- missing slot_name survive.
+    monkeypatch.setattr("os.open", estale_open)
+    monkeypatch.setattr("os.read", estale_read)
+    try:
+        ha._prune_expired_slot_sidecars(
+            namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time()
+        )
+    finally:
+        monkeypatch.undo()
+        live_guard.unlink()
+    assert tombstone.is_dir(), f"slot pruner deleted tombstone on guard {phase} ESTALE"
+
+
+def test_pruning_keeps_sidecars_that_do_not_verify(tmp_path: Path) -> None:
+    """A non-hex suffix, or a lease without ``slot_name``, is not this module's tombstone."""
+    namespace_dir = tmp_path / "slots" / "local-agents"
+    verified = _aged_valid_tombstone(namespace_dir, "d6" * 12)
     stale_report = namespace_dir / ".slot-0.stale-report"
     stale_report.mkdir()
     (stale_report / "lease.json").write_text(
@@ -1700,18 +1745,19 @@ def test_d2_d3_d5_d6_e1_e2_slot_hardening(tmp_path: Path, monkeypatch: pytest.Mo
         json.dumps(_dead_slot_payload(token="7" * 24)), encoding="utf-8"
     )
     for p in (stale_report, missing_name_stale):
-        os.utime(p, (old, old))
+        _age_path(p, _OLD_S)
 
     ha._prune_expired_slot_sidecars(namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time())
-    assert not d2_tomb.exists()
+    assert not verified.exists()
     assert (stale_report / "lease.json").is_file()
     assert (missing_name_stale / "lease.json").is_file()
 
-    # D5: Post-rename EIO releases own committed slot; pre-rename EIO preserves different holder.
-    gate = HostAdmissionGate(
-        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
-    )
-    slot_dir = namespace_dir / "slot-0"
+
+def test_error_after_a_committed_rename_releases_the_own_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+    slot_dir = gate.namespace_dir / "slot-0"
     real_rename = os.rename
     post_eio_done = False
 
@@ -1730,12 +1776,18 @@ def test_d2_d3_d5_d6_e1_e2_slot_hardening(tmp_path: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr("os.rename", post_rename_eio)
     with pytest.raises(OSError, match="post-rename slot EIO"):
-        asyncio.run(gate.acquire(label="d5", pool_id="pd5"))
-    monkeypatch.setattr("os.rename", real_rename)
+        asyncio.run(gate.acquire(label="eio", pool_id="peio"))
+    monkeypatch.undo()
     assert post_eio_done is True
     assert not slot_dir.exists()
 
-    # Pre-rename EIO while another holder concurrently claims slot-0 preserves that holder.
+
+def test_error_before_rename_keeps_another_holders_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+    slot_dir = gate.namespace_dir / "slot-0"
+    real_rename = os.rename
     other_holder: list[ha.HostAdmissionLease] = []
 
     def pre_rename_eio_against_other(
@@ -1756,78 +1808,85 @@ def test_d2_d3_d5_d6_e1_e2_slot_hardening(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr("os.rename", pre_rename_eio_against_other)
     with pytest.raises(OSError, match="pre-rename slot EIO"):
         asyncio.run(gate.acquire(label="contender", pool_id="pcont"))
-    monkeypatch.setattr("os.rename", real_rename)
+    monkeypatch.undo()
     assert len(other_holder) == 1
     assert json.loads(other_holder[0].lease_file.read_text(encoding="utf-8"))["token"] == (
         other_holder[0].token
     )
-    gate.release(other_holder[0])
+    assert gate.release(other_holder[0]) is True
 
-    # E1 & E2: ESTALE in _refresh_verified_slot_dir_mtime returns "failed" (never "absent");
-    #          EIO from os.lstat in dir_handle_matches_live_path propagates under raise_on_error=True.
-    if sys.platform != "win32":
-        lease_e = asyncio.run(gate.acquire(label="e1e2", pool_id="pe"))
-        e_st = os.lstat(lease_e.slot_dir)
-        real_open = os.open
-        real_lstat = os.lstat
 
-        def estale_slot_open(
-            path: os.PathLike[str] | str,
-            flags: int,
-            mode_bits: int = 0o777,
-            *,
-            dir_fd: int | None = None,
-        ) -> int:
-            if dir_fd is None and Path(path) == lease_e.slot_dir:
-                raise OSError(errno.ESTALE, "simulated ESTALE refreshing slot")
-            return real_open(path, flags, mode_bits, dir_fd=dir_fd)
+@pytest.mark.skipif(sys.platform == "win32", reason="ESTALE is a POSIX errno")
+def test_estale_while_refreshing_a_slot_is_a_failure_not_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+    lease = asyncio.run(gate.acquire(label="estale", pool_id="pe"))
+    st = os.lstat(lease.slot_dir)
+    real_open = os.open
 
-        monkeypatch.setattr("os.open", estale_slot_open)
-        assert (
-            ha._refresh_verified_slot_dir_mtime(
-                lease_e.slot_dir,
-                expected_dev=e_st.st_dev,
-                expected_ino=e_st.st_ino,
-                expected_token=lease_e.token,
-                raise_on_error=False,
-            )
-            == "failed"
+    def estale_slot_open(
+        path: os.PathLike[str] | str,
+        flags: int,
+        mode_bits: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if dir_fd is None and Path(path) == lease.slot_dir:
+            raise OSError(errno.ESTALE, "simulated ESTALE refreshing slot")
+        return real_open(path, flags, mode_bits, dir_fd=dir_fd)
+
+    def refresh(*, raise_on_error: bool) -> str:
+        return ha._refresh_verified_slot_dir_mtime(
+            lease.slot_dir,
+            expected_dev=st.st_dev,
+            expected_ino=st.st_ino,
+            expected_token=lease.token,
+            raise_on_error=raise_on_error,
         )
-        with pytest.raises(OSError) as estale_err:
-            ha._refresh_verified_slot_dir_mtime(
-                lease_e.slot_dir,
-                expected_dev=e_st.st_dev,
-                expected_ino=e_st.st_ino,
-                expected_token=lease_e.token,
-                raise_on_error=True,
-            )
-        monkeypatch.setattr("os.open", real_open)
-        assert estale_err.value.errno == errno.ESTALE
 
-        def eio_slot_lstat(
-            path: os.PathLike[str] | str, *, dir_fd: int | None = None
-        ) -> os.stat_result:
-            if dir_fd is None and Path(path) == lease_e.slot_dir:
-                raise OSError(errno.EIO, "simulated lstat EIO on slot")
-            return real_lstat(path, dir_fd=dir_fd)
+    monkeypatch.setattr("os.open", estale_slot_open)
+    assert refresh(raise_on_error=False) == "failed"
+    with pytest.raises(OSError) as estale_err:
+        refresh(raise_on_error=True)
+    monkeypatch.undo()
+    assert estale_err.value.errno == errno.ESTALE
+    assert gate.release(lease) is True
 
-        monkeypatch.setattr("os.lstat", eio_slot_lstat)
-        with pytest.raises(OSError, match="simulated lstat EIO on slot"):
-            ha._inspect_slot_dir(lease_e.slot_dir, raise_on_error=True)
-        with pytest.raises(OSError, match="simulated lstat EIO on slot"):
-            ha._refresh_verified_slot_dir_mtime(
-                lease_e.slot_dir,
-                expected_dev=e_st.st_dev,
-                expected_ino=e_st.st_ino,
-                expected_token=lease_e.token,
-                raise_on_error=True,
-            )
-        # gate.release logs the I/O error and leaves the slot intact so retry succeeds.
-        gate.release(lease_e)
-        monkeypatch.setattr("os.lstat", real_lstat)
-        assert lease_e.lease_file.is_file()
-        gate.release(lease_e)
-        assert not lease_e.slot_dir.exists()
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pinned-handle identity check")
+def test_lstat_error_in_the_identity_check_propagates_and_release_can_be_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = _gate_with_one_slot(tmp_path)
+    lease = asyncio.run(gate.acquire(label="eio", pool_id="pe"))
+    st = os.lstat(lease.slot_dir)
+    real_lstat = os.lstat
+
+    def eio_slot_lstat(
+        path: os.PathLike[str] | str, *, dir_fd: int | None = None
+    ) -> os.stat_result:
+        if dir_fd is None and Path(path) == lease.slot_dir:
+            raise OSError(errno.EIO, "simulated lstat EIO on slot")
+        return real_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.lstat", eio_slot_lstat)
+    with pytest.raises(OSError, match="simulated lstat EIO on slot"):
+        ha._inspect_slot_dir(lease.slot_dir, raise_on_error=True)
+    with pytest.raises(OSError, match="simulated lstat EIO on slot"):
+        ha._refresh_verified_slot_dir_mtime(
+            lease.slot_dir,
+            expected_dev=st.st_dev,
+            expected_ino=st.st_ino,
+            expected_token=lease.token,
+            raise_on_error=True,
+        )
+    # release() logs the I/O error, reports it, and leaves the slot for a retry.
+    assert gate.release(lease) is False
+    monkeypatch.undo()
+    assert lease.lease_file.is_file()
+    assert gate.release(lease) is True
+    assert not lease.slot_dir.exists()
 
 
 # --- Clock-independent identity, earlier boots, and fail-closed visibility ---
@@ -1980,3 +2039,367 @@ def test_unreadable_slot_is_listed_and_its_refusal_logged_once_per_acquire(
     assert snapshot.status == "unreadable"
     assert snapshot.unreadable_detail
     assert slot_dir.is_dir()
+
+
+# --- Lost commit replies, bad records, torn guards, and release results ---
+
+
+def _age_path(path: Path, seconds: float) -> None:
+    old = time.time() - seconds
+    os.utime(path, (old, old), follow_symlinks=False)
+
+
+def _sidecars(namespace_dir: Path, tag: str) -> list[str]:
+    return sorted(p.name for p in namespace_dir.iterdir() if tag in p.name)
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+@pytest.mark.parametrize(
+    "fault",
+    ["none", "lease-enoent-once", "slot-enoent-once", "slot-enoent-until-rebuild"],
+)
+def test_lost_commit_reply_returns_the_committed_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """A rename that committed but reported ENOENT still yields the lease that names us.
+
+    The faults model what an NFS client can show right after a lost RENAME reply: a
+    stale negative lookup of ``lease.json`` or of the slot itself, for one inspection
+    or for longer than the reconciliation retries.
+    """
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=1.0
+    )
+    slot_dir = gate.namespace_dir / "slot-0"
+    real_rename = os.rename
+    real_open = os.open
+    real_open_dir = open_dir_nofollow
+    lost = False
+    lease_enoent = 1 if fault == "lease-enoent-once" else 0
+    slot_enoent = {"slot-enoent-once": 1, "slot-enoent-until-rebuild": ha._RECONCILE_ATTEMPTS}.get(
+        fault, 0
+    )
+
+    def lose_first_reply(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal lost
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == slot_dir and not lost:
+            lost = True
+            raise FileNotFoundError("simulated lost NFS RENAME reply")
+
+    def stale_lease_lookup(path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None) -> int:
+        nonlocal lease_enoent
+        if lost and lease_enoent and path == "lease.json" and dir_fd is not None:
+            lease_enoent -= 1
+            raise FileNotFoundError(errno.ENOENT, "simulated stale negative lookup", path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def stale_slot_lookup(path: Path) -> int:
+        nonlocal slot_enoent
+        if lost and slot_enoent and Path(path) == slot_dir:
+            slot_enoent -= 1
+            raise FileNotFoundError(errno.ENOENT, "simulated stale negative lookup", str(path))
+        return real_open_dir(path)
+
+    monkeypatch.setattr("os.rename", lose_first_reply)
+    monkeypatch.setattr("os.open", stale_lease_lookup)
+    monkeypatch.setattr("metaproc.runpool.host_admission.open_dir_nofollow", stale_slot_lookup)
+    lease = asyncio.run(gate.acquire(label="nfs", pool_id="pnfs"))
+    monkeypatch.undo()
+    try:
+        assert lost
+        payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+        assert payload["token"] == lease.token
+        assert lease.ino == os.lstat(slot_dir).st_ino
+        assert _sidecars(gate.namespace_dir, ".stage-") == []
+    finally:
+        assert gate.release(lease) is True
+    assert not slot_dir.exists()
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+def test_lost_commit_reply_with_unreadable_lease_frees_the_slot_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An inconclusive reconciliation never leaves a slot that names this live process."""
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    slot_dir = gate.namespace_dir / "slot-0"
+    real_rename = os.rename
+    real_open = os.open
+    lost = False
+    eio_left = 1
+
+    def lose_first_reply(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal lost
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == slot_dir and not lost:
+            lost = True
+            raise FileNotFoundError("simulated lost NFS RENAME reply")
+
+    def eio_once(path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None) -> int:
+        nonlocal eio_left
+        if lost and eio_left and path == "lease.json" and dir_fd is not None:
+            eio_left -= 1
+            raise OSError(errno.EIO, "simulated EIO", path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.rename", lose_first_reply)
+    monkeypatch.setattr("os.open", eio_once)
+    with pytest.raises(OSError, match="simulated EIO"):
+        asyncio.run(gate.acquire(label="nfs", pool_id="pnfs"))
+    monkeypatch.undo()
+
+    assert not slot_dir.exists()
+    retry = asyncio.run(gate.acquire(label="retry", pool_id="pnfs"))
+    assert gate.release(retry) is True
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+@pytest.mark.parametrize(
+    ("record", "detail"),
+    [
+        pytest.param(None, "slot directory is empty", id="empty-directory"),
+        pytest.param(b"", "is empty", id="zero-length-lease"),
+        pytest.param(b'{"schema": "metaproc.runpool.host-ad', "invalid", id="truncated-lease"),
+        pytest.param(b"[1, 2, 3]", "invalid", id="json-array-lease"),
+        pytest.param(b"[" * 200_000, "invalid", id="deeply-nested-lease"),
+    ],
+)
+def test_slot_with_a_bad_record_is_reclaimed_after_the_grace_period(
+    tmp_path: Path, record: bytes | None, detail: str
+) -> None:
+    slots_root = tmp_path / "slots"
+    namespace_dir = slots_root / "local-agents"
+    slot_dir = namespace_dir / "slot-0"
+    slot_dir.mkdir(parents=True)
+    if record is not None:
+        (slot_dir / "lease.json").write_bytes(record)
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
+    )
+
+    # Young: never reclaimed, and listed as unreadable with the reason.
+    _age_path(slot_dir, BAD_LEASE_RECORD_GRACE_S / 2)
+    with pytest.raises(TimeoutError):
+        asyncio.run(gate.acquire(label="early", pool_id="p"))
+    [snapshot] = list_host_admission_slots(root_dir=slots_root)
+    assert snapshot.status == "unreadable"
+    assert snapshot.unreadable_detail is not None and detail in snapshot.unreadable_detail
+
+    # Past the grace period: reclaimed.
+    _age_path(slot_dir, BAD_LEASE_RECORD_GRACE_S + 60)
+    lease = asyncio.run(gate.acquire(label="late", pool_id="p"))
+    try:
+        assert lease.slot_id == 0
+        assert json.loads(lease.lease_file.read_text(encoding="utf-8"))["token"] == lease.token
+    finally:
+        assert gate.release(lease) is True
+
+    # A quarantined bad record is pruned like any tombstone once it expires.
+    for tombstone in namespace_dir.glob(".slot-0.stale-*"):
+        _age_path(tombstone, gate._quarantine_retention_s() + 60)
+    again = asyncio.run(gate.acquire(label="prune", pool_id="p"))
+    assert gate.release(again) is True
+    assert _sidecars(namespace_dir, ".stale-") == []
+    assert _sidecars(namespace_dir, ".clean-") == []
+
+
+def test_slot_with_an_unexpected_entry_is_never_reclaimed(tmp_path: Path) -> None:
+    slots_root = tmp_path / "slots"
+    slot_dir = slots_root / "local-agents" / "slot-0"
+    (slot_dir / "unexpected-subdir").mkdir(parents=True)
+    _age_path(slot_dir, BAD_LEASE_RECORD_GRACE_S * 10)
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.1
+    )
+    with pytest.raises(TimeoutError):
+        asyncio.run(gate.acquire(label="blocked", pool_id="p"))
+    assert (slot_dir / "unexpected-subdir").is_dir()
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+def test_expired_torn_guard_is_removed_so_tombstones_are_pruned_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    namespace_dir = gate.namespace_dir
+    namespace_dir.mkdir(parents=True)
+    torn_guard = namespace_dir / f".slot-0.guard-{'ab' * 12}"
+    torn_guard.write_bytes(b"")
+    _age_path(torn_guard, gate._quarantine_retention_s() + 60)
+
+    with caplog.at_level(logging.WARNING, logger="metaproc.runpool.host_admission"):
+        for _ in range(3):
+            assert gate.release(asyncio.run(gate.acquire(label="cycle", pool_id="p"))) is True
+    assert not torn_guard.exists()
+    assert any("Removed expired malformed" in r.getMessage() for r in caplog.records)
+
+    for tombstone in namespace_dir.glob(".slot-0.stale-*"):
+        _age_path(tombstone, gate._quarantine_retention_s() + 60)
+    assert gate.release(asyncio.run(gate.acquire(label="prune", pool_id="p"))) is True
+    assert _sidecars(namespace_dir, ".stale-") == []
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+def test_young_torn_guard_keeps_blocking_and_is_reported_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    namespace_dir = gate.namespace_dir
+    namespace_dir.mkdir(parents=True)
+    torn_guard = namespace_dir / f".slot-0.guard-{'cd' * 12}"
+    torn_guard.write_bytes(b"")
+
+    with caplog.at_level(logging.WARNING, logger="metaproc.runpool.host_admission"):
+        for _ in range(3):
+            assert gate.release(asyncio.run(gate.acquire(label="cycle", pool_id="p"))) is True
+    assert torn_guard.exists()
+    # A guard that may protect a paused actor keeps its tombstones.
+    assert len(_sidecars(namespace_dir, ".stale-")) == 3
+    reports = [r for r in caplog.records if "Malformed slot reclaim guard" in r.getMessage()]
+    assert len(reports) == 1
+    assert str(torn_guard) in reports[0].getMessage()
+
+
+def test_release_reports_failure_and_a_retry_frees_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.1
+    )
+    lease = asyncio.run(gate.acquire(label="held", pool_id="p"))
+
+    def no_space(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "simulated ENOSPC")
+
+    monkeypatch.setattr("metaproc.runpool.host_admission.atomic_publish_regular_file", no_space)
+    assert gate.release(lease) is False
+    assert lease.slot_dir.is_dir()
+    [snapshot] = list_host_admission_slots(root_dir=gate.root_dir)
+    assert snapshot.status == "alive"
+
+    monkeypatch.undo()
+    assert gate.release(lease) is True
+    assert not lease.slot_dir.exists()
+    # Releasing again, or releasing a lease whose slot another lease now holds, is a success.
+    assert gate.release(lease) is True
+    successor = asyncio.run(gate.acquire(label="next", pool_id="p"))
+    assert gate.release(lease) is True
+    assert successor.slot_dir.is_dir()
+    assert gate.release(successor) is True
+
+
+def test_deeply_nested_record_does_not_escape_listing_or_acquire(tmp_path: Path) -> None:
+    slots_root = tmp_path / "slots"
+    slot_dir = slots_root / "local-agents" / "slot-0"
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "lease.json").write_bytes(b"[" * 200_000)
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.05
+    )
+    with pytest.raises(TimeoutError):
+        asyncio.run(gate.acquire(label="nested", pool_id="p"))
+    [snapshot] = list_host_admission_slots(root_dir=slots_root)
+    assert snapshot.status == "unreadable"
+
+
+_CONTENTION_WORKER = textwrap.dedent(
+    """
+    import asyncio, os, random, sys, time
+    from pathlib import Path
+    from metaproc.runpool.host_admission import HostAdmissionGate
+
+    root, log_path = Path(sys.argv[1]), sys.argv[2]
+    limit, cycles, die = int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "die"
+    gate = HostAdmissionGate(root_dir=root, limit=limit, poll_interval_s=0.002, acquire_timeout_s=60)
+    fd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    rng = random.Random(os.getpid())
+
+    async def main():
+        for i in range(cycles):
+            lease = await gate.acquire(label=f"w{os.getpid()}", pool_id="contention")
+            # Record a child so a killed holder's slot is reclaimable without the grace period.
+            gate.record_child(lease, child_pid=os.getpid(), external_id=None, backend="local")
+            os.write(fd, f"{time.monotonic_ns()} E {os.getpid()} {lease.slot_id}\\n".encode())
+            if die and i == cycles // 2:
+                os.kill(os.getpid(), 9)
+            time.sleep(rng.uniform(0.001, 0.004))
+            os.write(fd, f"{time.monotonic_ns()} X {os.getpid()} {lease.slot_id}\\n".encode())
+            assert gate.release(lease)
+
+    asyncio.run(main())
+    """
+)
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX multi-process run")
+@pytest.mark.timeout(120)
+def test_multi_process_contention_never_exceeds_the_limit(tmp_path: Path) -> None:
+    """Real renames across processes, including holders killed mid-hold."""
+    root = tmp_path / "slots"
+    log_path = tmp_path / "holds.log"
+    limit, workers, cycles, killers = 2, 6, 12, 2
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                _CONTENTION_WORKER,
+                str(root),
+                str(log_path),
+                str(limit),
+                str(cycles),
+                "die" if i < killers else "live",
+            ],
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for i in range(workers)
+    ]
+    errors: list[str] = []
+    for proc in procs:
+        _, err = proc.communicate(timeout=100)
+        if proc.returncode not in (0, -signal.SIGKILL):
+            errors.append(err[-600:])
+    assert errors == []
+    killed = {p.pid for p in procs if p.returncode == -signal.SIGKILL}
+    assert len(killed) == killers
+
+    events = sorted(
+        (int(ts), kind, int(pid), int(slot))
+        for ts, kind, pid, slot in (line.split() for line in log_path.read_text().splitlines())
+    )
+    holders: dict[int, set[int]] = {}
+    max_live = 0
+    for _ts, kind, pid, slot in events:
+        slot_holders = holders.setdefault(slot, set())
+        if kind == "E":
+            # A killed holder's hold ends when it dies, before anyone reclaims its slot.
+            slot_holders.difference_update(killed)
+            assert not slot_holders, f"slot-{slot} held twice"
+            slot_holders.add(pid)
+            max_live = max(max_live, sum(len(h - killed) for h in holders.values()))
+        else:
+            slot_holders.discard(pid)
+    assert sum(1 for e in events if e[1] == "E") == (workers - killers) * cycles + killers * (
+        cycles // 2 + 1
+    )
+    assert max_live <= limit
+
+    namespace_dir = root / "local-agents"
+    for tag in (".stage-", ".guard-", ".clean-"):
+        assert _sidecars(namespace_dir, tag) == []

@@ -727,7 +727,9 @@ def _remove_flat_dir(detached: Path) -> None:
 def _parse_json_dict(raw: bytes) -> dict[str, object] | None:
     try:
         decoded = cast(object, json.loads(raw.decode("utf-8")))
-    except UnicodeDecodeError, ValueError:
+    except UnicodeDecodeError, ValueError, RecursionError:
+        # RecursionError: deeply nested JSON within the size cap is a corrupt record,
+        # not a crash; callers only expect OSError.
         return None
     if not isinstance(decoded, dict):
         return None
