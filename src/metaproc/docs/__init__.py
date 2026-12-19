@@ -153,8 +153,8 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
     Topic(
         "arch-file-io",
         "arch-file-io-utilities",
-        "Architecture: the curated metaproc.io surface, write contracts, and frontmatter gotchas.",
-        2300,
+        "Architecture: metaproc.io, write contracts, directory locks, and frontmatter gotchas.",
+        2800,
     ),
 )
 

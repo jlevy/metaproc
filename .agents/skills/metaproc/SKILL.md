@@ -105,4 +105,4 @@ Available via `metaproc help <topic>`, in recommended reading order:
 - **arch-harness** (~2.9k words): Architecture: the Claude Code adapter harness and its wire format.
 - **arch-execution** (~2.6k words): Architecture: the executable reference model for scheduling, as implemented.
 - **arch-testing** (~1.3k words): Architecture: the test tiers, when to use each, and per-adapter credentials.
-- **arch-file-io** (~2.3k words): Architecture: the curated metaproc.io surface, write contracts, and frontmatter gotchas.
+- **arch-file-io** (~2.8k words): Architecture: metaproc.io, write contracts, directory locks, and frontmatter gotchas.
