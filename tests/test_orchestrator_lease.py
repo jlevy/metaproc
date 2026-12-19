@@ -949,6 +949,8 @@ def test_lease_from_an_earlier_boot_of_this_machine_is_taken_over(tmp_path: Path
     boot_id = local_boot_id()
     if boot_id is None or boot_id.startswith("boot:"):
         pytest.skip("needs a boot-session UUID (Linux or macOS)")
+    if platform.node().lower().startswith("localhost"):
+        pytest.skip("a generic host name never proves an earlier boot")
     run_dir = tmp_path / "run"
     owner = _spawn_lease_owner(run_dir)
     try:

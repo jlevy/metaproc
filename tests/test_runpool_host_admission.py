@@ -547,9 +547,15 @@ def test_windows_transient_permission_error_retries_on_slot_mkdir_and_release(
             raise PermissionError("simulated WinError 32")
         real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
+    # Create the loop before faking win32: asyncio would otherwise pick its Windows
+    # event loop when this is the first loop in the process.
+    loop = asyncio.new_event_loop()
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("os.mkdir", flaky_mkdir)
-    lease = asyncio.run(gate.acquire(label="win", pool_id="pwin"))
+    try:
+        lease = loop.run_until_complete(gate.acquire(label="win", pool_id="pwin"))
+    finally:
+        loop.close()
     assert mkdir_flaky == 2
 
     monkeypatch.setattr("os.rename", flaky_rename)
@@ -786,6 +792,8 @@ def _uuid_boot_id_required() -> None:
     boot_id = local_boot_id()
     if boot_id is None or boot_id.startswith("boot:"):
         pytest.skip("needs a boot-session UUID (Linux or macOS)")
+    if platform.node().lower().startswith("localhost"):
+        pytest.skip("a generic host name never proves an earlier boot")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="simulates Linux btime")

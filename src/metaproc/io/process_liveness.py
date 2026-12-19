@@ -37,6 +37,10 @@ import psutil
 PROCESS_CREATE_TIME_TOLERANCE_S = 1.0
 BOOT_TIME_FALLBACK_TOLERANCE_S = 5
 _BOOT_FALLBACK_PREFIX = "boot:"
+# Default host names that unrelated machines share, so a match proves nothing.
+_GENERIC_HOST_NAMES = frozenset(
+    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6"}
+)
 _LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _LINUX_MACHINE_ID_PATHS = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
 _LINUX_MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -223,9 +227,11 @@ def is_previous_boot_of_local_machine(
     alone), and both boot ids are boot-session UUIDs that differ. Every process of an
     earlier boot has exited, whatever its PID namespace. ``boot:<int>`` fallback ids
     are derived from the wall clock, so a mismatch between them proves nothing.
+    Generic host names (``localhost`` and its variants) never qualify, as in strif's
+    ``dir_lock``: unrelated machines share them.
     """
     current_boot = local_boot_id()
-    if not host or host != local_host():
+    if not host or host != local_host() or host.lower() in _GENERIC_HOST_NAMES:
         return False
     if machine_id != local_machine_id():
         return False

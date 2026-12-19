@@ -22,6 +22,7 @@ linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="uses /proc/<pid>/stat and psutil's Linux btime"
 )
 
+_THIS_HOST = "build-host"
 _THIS_BOOT = "aaaaaaaa-1111-4222-8333-444444444444"
 _EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
 _THIS_MACHINE = "0123456789abcdef0123456789abcdef"
@@ -42,7 +43,8 @@ def step_wall_clock(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
 
 @pytest.fixture
 def fixed_machine_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin this machine's boot id and machine id so the rules are platform independent."""
+    """Pin this machine's host name, boot id and machine id so the rules are platform independent."""
+    monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
     monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
     monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
 
@@ -134,6 +136,7 @@ def test_record_from_an_earlier_boot_of_this_machine_is_proven_dead() -> None:
 def test_previous_boot_rule_ignores_clock_derived_fallback_boot_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
     monkeypatch.setattr(pl, "local_boot_id", lambda: "boot:2000")
     monkeypatch.setattr(pl, "local_machine_id", lambda: None)
     host = pl.local_host()
@@ -142,12 +145,31 @@ def test_previous_boot_rule_ignores_clock_derived_fallback_boot_ids(
 
 
 def test_machines_without_machine_id_compare_by_host_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
     monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
     monkeypatch.setattr(pl, "local_machine_id", lambda: None)
     host = pl.local_host()
     assert is_previous_boot_of_local_machine(host=host, machine_id=None, boot_id=_EARLIER_BOOT)
     assert not is_previous_boot_of_local_machine(
         host=host, machine_id=_THIS_MACHINE, boot_id=_EARLIER_BOOT
+    )
+
+
+@pytest.mark.parametrize("generic_host", ["localhost", "LOCALHOST.localdomain", "localhost6"])
+def test_generic_host_names_never_prove_an_earlier_boot(
+    monkeypatch: pytest.MonkeyPatch, generic_host: str
+) -> None:
+    monkeypatch.setattr(pl, "local_host", lambda: generic_host)
+    monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
+    monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
+    assert not is_previous_boot_of_local_machine(
+        host=generic_host, machine_id=_THIS_MACHINE, boot_id=_EARLIER_BOOT
+    )
+    assert (
+        probe_process_liveness(
+            pid=os.getpid(), host=generic_host, machine_id=_THIS_MACHINE, boot_id=_EARLIER_BOOT
+        )
+        is None
     )
 
 
