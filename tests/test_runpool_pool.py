@@ -1405,6 +1405,125 @@ class TestRunPool:
         assert event_types.count("host_slot_released") == 1
         assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
 
+    def test_failed_host_slot_release_is_retried_at_the_next_launch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review D7: with limit 1, the second launch first frees the first one's slot."""
+
+        async def _run() -> None:
+            pool = RunPool(
+                RunPoolConfig(
+                    max_concurrency=1,
+                    initial_concurrency=1,
+                    min_concurrency=1,
+                    monitor_interval_s=0.05,
+                    pressure_check_interval_s=60.0,
+                    state_dir=tmp_path / "state",
+                    logs_dir=tmp_path / "logs",
+                    host_admission_enabled=True,
+                    host_admission_dir=tmp_path / "host-slots",
+                    host_admission_limit=1,
+                )
+            )
+            gate = pool._host_admission
+            assert gate is not None
+            gate.acquire_timeout_s = 0.5
+            real_release = gate.release
+            failures_left = 1
+
+            def flaky_release(lease: HostAdmissionLease) -> bool:
+                nonlocal failures_left
+                if failures_left:
+                    failures_left -= 1
+                    return False
+                return real_release(lease)
+
+            monkeypatch.setattr(gate, "release", flaky_release)
+            try:
+                for label in ("first", "second"):
+                    result = await pool.submit(
+                        ProcessConfig(launch=PreparedLaunch(command=("echo", label)), label=label)
+                    )
+                    assert result.exit_code == 0
+                assert pool._unreleased_host_leases == []
+            finally:
+                await pool.shutdown()
+
+        asyncio.run(_run())
+        events_file = tmp_path / "logs" / "events.jsonl"
+        event_types = [json.loads(line)["event"] for line in events_file.read_text().splitlines()]
+        assert event_types.count("host_slot_acquired") == 2
+        assert event_types.count("host_slot_released") == 2
+        assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
+
+    def test_lease_whose_acquired_event_fails_is_kept_until_released(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review D7: a failed release after a failed host_slot_acquired is retried."""
+
+        async def _run() -> None:
+            pool = RunPool(
+                RunPoolConfig(
+                    max_concurrency=1,
+                    initial_concurrency=1,
+                    min_concurrency=1,
+                    monitor_interval_s=0.05,
+                    pressure_check_interval_s=60.0,
+                    state_dir=tmp_path / "state",
+                    logs_dir=tmp_path / "logs",
+                    host_admission_enabled=True,
+                    host_admission_dir=tmp_path / "host-slots",
+                    host_admission_limit=1,
+                )
+            )
+            gate = pool._host_admission
+            assert gate is not None and pool._event_logger is not None
+
+            def fail_to_record(**_kwargs: object) -> None:
+                raise RuntimeError("simulated event log failure")
+
+            monkeypatch.setattr(pool._event_logger, "host_slot_acquired", fail_to_record)
+            monkeypatch.setattr(gate, "release", lambda _lease: False)
+            try:
+                with pytest.raises(RuntimeError, match="simulated event log failure"):
+                    await pool.submit(
+                        ProcessConfig(launch=PreparedLaunch(command=("echo", "x")), label="x")
+                    )
+                assert len(pool._unreleased_host_leases) == 1
+            finally:
+                monkeypatch.undo()
+                await pool.shutdown()
+            assert pool._unreleased_host_leases == []
+
+        asyncio.run(_run())
+        assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
+
+    def test_shutdown_releases_what_the_gate_could_not(self, tmp_path: Path) -> None:
+        """Review D2: RunPool shutdown also retries the gate's pending releases."""
+
+        async def _run() -> None:
+            pool = RunPool(
+                RunPoolConfig(
+                    max_concurrency=1,
+                    initial_concurrency=1,
+                    min_concurrency=1,
+                    state_dir=tmp_path / "state",
+                    logs_dir=tmp_path / "logs",
+                    host_admission_enabled=True,
+                    host_admission_dir=tmp_path / "host-slots",
+                    host_admission_limit=1,
+                )
+            )
+            gate = pool._host_admission
+            assert gate is not None
+            orphan = await gate.acquire(label="orphan", pool_id="p")
+            gate.defer_release(orphan)
+            await pool.shutdown()
+            assert gate.pending_release_count == 0
+
+        asyncio.run(_run())
+        assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
+
     def test_host_refusal_records_wait_then_failure_without_launch(self, tmp_path: Path) -> None:
         marker = tmp_path / "launched"
         slots = tmp_path / "host-slots"

@@ -445,7 +445,9 @@ def pool_host_slots(
         out.data(line)
     if counts["unknown"] or counts["unreadable"]:
         out.data(
-            "Slots marked unknown or unreadable are never reclaimed automatically; "
+            "Slots marked unknown stay until removed, and unreadable ones too unless "
+            "the record is empty or torn (reclaimed after "
+            f"{fmt_timedelta(host_admission.BAD_LEASE_RECORD_GRACE_S)}); "
             "see `metaproc help operator`, 'Clearing stuck host slots'."
         )
 

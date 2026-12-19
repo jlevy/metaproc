@@ -1705,7 +1705,7 @@ class RunPool:
                 )
         except BaseException:
             # The caller cannot release a lease that has not been returned yet.
-            self._host_admission.release(lease)
+            self._release_host_slot(lease)
             raise
         return lease
 
@@ -1723,8 +1723,16 @@ class RunPool:
         self._record_host_slot_released(lease)
 
     def _retry_unreleased_host_slots(self) -> None:
-        """Retry releasing host slots whose earlier release failed."""
-        if self._host_admission is None or not self._unreleased_host_leases:
+        """Retry releasing host slots whose earlier release failed.
+
+        This covers the pool's own leases and the gate's: slots that a failed
+        acquisition may have committed but could not release.
+        """
+        if self._host_admission is None:
+            return
+        if self._host_admission.pending_release_count:
+            self._host_admission.retry_pending_releases()
+        if not self._unreleased_host_leases:
             return
         pending, self._unreleased_host_leases = self._unreleased_host_leases, []
         for lease in pending:

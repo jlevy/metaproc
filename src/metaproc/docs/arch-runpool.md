@@ -433,14 +433,19 @@ A surviving child is protected only when its identity was recorded.
 Next to the slots, the namespace directory holds short-lived sidecars, all named after
 their slot: `.slot-<id>.stage-<token>` (a slot being published),
 `.slot-<id>.stale-<token>` (a released or quarantined slot), `.slot-<id>.clean-<id>` (a
-sidecar being deleted), and `.slot-<id>.guard-<id>` (a file that protects a tombstone
-while a reclaimer or a releaser still needs it).
+sidecar being deleted, or a guard being written), and `.slot-<id>.guard-<id>` (a file
+that protects a tombstone while a reclaimer or a releaser still needs it).
 Tombstones are kept for `max(300, acquire_timeout + 300)` seconds, so a delayed actor
 still finds them, and are then pruned by later acquisitions.
-A guard whose process is proven dead is removed.
-A guard that cannot be parsed blocks pruning until it is older than the retention
-period, then it is removed; one that cannot be read blocks pruning until an operator
-deletes it. Each case is logged once per process.
+A `.clean-` file older than that is removed whatever it holds, since nothing reads a
+guard before its rename.
+A guard whose process is proven dead is removed, and one whose process cannot be judged
+(another host or PID namespace) keeps protecting its tombstone.
+A torn guard (empty, not JSON, or not a JSON object) blocks pruning until it is older
+than the retention period, then it is removed.
+One that cannot be read, or that is a JSON object in a format this version does not
+read, blocks pruning until an operator deletes it.
+Each torn, unreadable, or unrecognized guard is logged once per process.
 Because POSIX `rename(non_empty_dir, empty_dir)` replaces an empty target directory, do
 not mix pre-v2 bare-`mkdir` launchers concurrently with v2 launchers against the same
 host-slot namespace during an upgrade.
@@ -519,9 +524,11 @@ The rule has limits:
   It is probed by PID and wall-clock start time, as v0.7.0 did, so a clock step during
   an upgrade can still make its holder look dead.
 
-A slot whose directory is empty, or whose `lease.json` is empty or not a JSON object, is
-reclaimed once it is 10 minutes old: this version never publishes such a record, so it
-was left by a writer that died, for example by power loss before the data reached disk.
+A slot whose directory is empty or holds only an unfinished lease temp file, or whose
+`lease.json` is empty, not a JSON object, or without a token, is reclaimed once it is 10
+minutes old: this version never publishes such a record, so it was left by a writer that
+died, for example by power loss before the data reached disk, or a v0.7.0 launcher
+killed while writing its lease.
 A slot whose owner cannot be proven dead, or whose record cannot be read (an I/O or
 permission error, a symlink, an unexpected entry), is never reclaimed automatically.
 `metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator

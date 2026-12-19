@@ -32,6 +32,7 @@ import re
 import secrets
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -73,11 +74,13 @@ DEFAULT_HOST_ADMISSION_NAMESPACE = "local-agents"
 DEFAULT_HOST_ADMISSION_TIMEOUT_S = 300.0
 UNRECORDED_LEASE_GRACE_S = 120.0
 SLOT_QUARANTINE_RETENTION_S = 300.0
-# An empty slot directory, or one whose lease.json is zero-length or not a JSON object,
-# is reclaimed once it is this old. This version never publishes such a record (a slot
-# appears with its lease in one rename), so one comes from a writer that died: power
-# loss before the data reached disk, or a released-version launcher killed mid-acquire.
-# An unreadable record (an I/O or permission error) is never reclaimed.
+# A slot directory that is empty, holds only unfinished lease temp files, or whose
+# lease.json is zero-length, not a JSON object, or has no valid token, is reclaimed once
+# it is this old. This version never publishes such a record (a slot appears with its
+# lease in one rename), so one comes from a writer that died: power loss before the data
+# reached disk, or a released-version launcher killed mid-acquire, before or after it
+# created its temp file. An unreadable record (an I/O or permission error) is never
+# reclaimed.
 BAD_LEASE_RECORD_GRACE_S = 600.0
 _CONTENTION_PRUNE_INTERVAL_S = 1.0
 
@@ -85,6 +88,9 @@ _LEASE_SCHEMA = "metaproc.runpool.host-admission/v1"
 _LEASE_FILE_NAME = "lease.json"
 _LEASE_TMP_PREFIX = f".{_LEASE_FILE_NAME}.tmp."
 _LEASE_TMP_FILE_RE = re.compile(r"^\.lease\.json\.tmp\.[0-9a-f]{16}$")
+# The temp file of metaproc v0.7.0's writer (strif's atomic_output_file): lease.json, a
+# base36 uid, and ".partial".
+_RELEASED_LEASE_TMP_FILE_RE = re.compile(r"^lease\.json[0-9a-z]{1,32}\.partial$")
 _MAX_LEASE_FILE_BYTES = 262_144
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # Equal 7-byte tags across all four sidecars (.{slot}{tag}{24hex} = len(slot) + 32 bytes).
@@ -102,7 +108,11 @@ _RECONCILE_POLL_S = 0.01
 
 
 def _is_allowed_slot_extra_file(name: str) -> bool:
-    return _LEASE_TMP_FILE_RE.fullmatch(name) is not None
+    """Return whether *name* is a lease temp file of this version or of v0.7.0."""
+    return (
+        _LEASE_TMP_FILE_RE.fullmatch(name) is not None
+        or _RELEASED_LEASE_TMP_FILE_RE.fullmatch(name) is not None
+    )
 
 
 def _is_allowed_slot_entry(name: str) -> bool:
@@ -174,8 +184,11 @@ class HostAdmissionSlotSnapshot:
           dead (another host or machine, another PID or time namespace, an earlier
           boot that cannot be proven, a foreign ``/proc``, or a malformed PID). The
           gate never reclaims such a slot.
-        - ``unreadable``: the slot's record cannot be read safely. The gate never
-          reclaims such a slot either.
+        - ``unreadable``: the slot's record cannot be read safely. The gate reclaims
+          it only when the record is torn (an empty slot directory, only unfinished
+          lease temp files, or a ``lease.json`` that is empty, not a JSON object, or
+          without a token) and older than ``BAD_LEASE_RECORD_GRACE_S``; any other
+          unreadable slot stays until an operator removes it.
         - ``stale``: both are proven dead; the next acquisition reclaims the slot.
         """
         if self.unreadable_detail is not None:
@@ -366,10 +379,26 @@ def _read_lease_from_fd(dir_fd: int, *, strict: bool = False) -> _LeaseReadResul
         os.close(fd)
     payload = _parse_json_mapping(bytes(raw))
     if payload is not None:
-        return "ok", payload, ""
+        tok = payload.get("token")
+        if isinstance(tok, str) and _SAFE_TOKEN_RE.fullmatch(tok):
+            return "ok", payload, ""
+        # Every writer records a token, so a record without one is torn or foreign.
+        return "malformed", None, f"{_LEASE_FILE_NAME!r} has no valid token"
     if not raw:
         return "malformed", None, f"{_LEASE_FILE_NAME!r} is empty"
     return "malformed", None, f"invalid {_LEASE_FILE_NAME!r}"
+
+
+def _only_lease_temp_files(names: list[str], dir_fd: int) -> bool:
+    """Return whether *names* are regular lease temp files only (a torn, unpublished lease)."""
+    if not names:
+        return False
+    for name in names:
+        if not _is_allowed_slot_extra_file(name):
+            return False
+        if not stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            return False
+    return True
 
 
 def _win_slot_path_still_matches(
@@ -424,9 +453,14 @@ def _inspect_slot_dir(
                 bad_record: Literal["empty", "malformed"] | None = None
                 if status == "malformed":
                     bad_record = "malformed"
-                elif status == "missing" and not os.listdir(dir_fd):
-                    bad_record = "empty"
-                    detail = "slot directory is empty"
+                elif status == "missing":
+                    names = os.listdir(dir_fd)
+                    if not names:
+                        bad_record = "empty"
+                        detail = "slot directory is empty"
+                    elif _only_lease_temp_files(names, dir_fd):
+                        bad_record = "malformed"
+                        detail = f"slot directory holds only an unfinished {_LEASE_FILE_NAME}"
                 return _SlotInspection(
                     "unexpected",
                     fst.st_dev,
@@ -581,6 +615,8 @@ def _refresh_verified_slot_dir_mtime(
             if expected_ino != 0 and (fst.st_dev, fst.st_ino) != (expected_dev, expected_ino):
                 return "changed"
             status, payload, detail = _read_lease_from_fd(dir_fd)
+            if status == "missing" and _only_lease_temp_files(os.listdir(dir_fd), dir_fd):
+                status = "malformed"
             if not dir_handle_matches_live_path(slot_dir, dir_fd, fst, raise_on_error=True):
                 return "changed"
             if status == "malformed":
@@ -761,13 +797,14 @@ def _inspect_slot_sidecar_dir(
                 return "empty" if allow_empty else "skip"
             if any(not _is_allowed_slot_entry(name) for name in entries):
                 return "skip"
-            if _LEASE_FILE_NAME not in entries:
-                return "skip"
             for name in entries:
                 st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                 if not stat.S_ISREG(st.st_mode):
                     return "skip"
             status, payload, _detail = _read_lease_from_fd(dir_fd)
+            if status == "missing":
+                # Only lease temp files: a torn record, judged like a malformed lease.
+                status = "malformed"
             if status == "malformed":
                 return (
                     "verified"
@@ -860,13 +897,14 @@ def _remove_verified_slot_cleanup_dir(
             else:
                 if any(not _is_allowed_slot_entry(name) for name in entries):
                     return False
-                if _LEASE_FILE_NAME not in entries:
-                    return False
                 for name in entries:
                     st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                     if not stat.S_ISREG(st.st_mode):
                         return False
                 status, payload, _detail = _read_lease_from_fd(dir_fd)
+                if status == "missing":
+                    # Only lease temp files: a torn record, judged like a malformed lease.
+                    status = "malformed"
                 if status == "malformed":
                     if not _malformed_record_matches(
                         dir_fd, expected_token=expected_token, allow_empty=allow_empty
@@ -979,6 +1017,12 @@ def _unlink_reclaim_guard(guard_path: Path) -> None:
 _warned_guard_paths: set[str] = set()
 
 
+_UNRECOGNIZED_GUARD_MESSAGE = (
+    "Slot reclaim guard in an unrecognized format blocks tombstone pruning; "
+    "delete it if no launcher is running"
+)
+
+
 def _warn_guard_once(guard_path: Path, message: str) -> None:
     """Log *message* about *guard_path* once per process."""
     key = str(guard_path)
@@ -1019,11 +1063,13 @@ def _scan_slot_reclaim_guards(
     live, remote, unknown, symlink, or unreadable guards (including ``ESTALE``)
     fail closed and are left intact, with one warning per guard per process.
 
-    A guard that reads but does not parse is torn: guards are published by renaming
-    a complete file, so only a writer that died before its data reached disk leaves
-    one. It fails closed while young; once its mtime is before *invalid_cutoff_s*
-    (the pruner passes its retention cutoff) it is unlinked, so one torn guard
-    cannot stop tombstone pruning for the whole namespace for good.
+    A guard that is empty, not JSON, or not a JSON object is torn: guards are
+    published by renaming a complete file, so only a writer that died before its data
+    reached disk leaves one. It fails closed while young; once its mtime is before
+    *invalid_cutoff_s* (the pruner passes its retention cutoff) it is unlinked, so one
+    torn guard cannot stop tombstone pruning for the whole namespace for good. A JSON
+    object that is not a guard this version reads (another format version, say) may
+    protect a live actor, so it keeps blocking, with one warning.
     """
     blocked_tokens: set[str] = set()
     block_all = False
@@ -1078,7 +1124,12 @@ def _scan_slot_reclaim_guards(
                     continue
                 guard = _parse_slot_reclaim_guard(raw)
                 if guard is None:
-                    if _invalid_guard(name, guard_path, parent_fd):
+                    if _parse_json_mapping(raw) is not None:
+                        # A JSON object, just not a guard this version reads (another
+                        # version, say): it may protect a live actor, so it keeps blocking.
+                        _warn_guard_once(guard_path, _UNRECOGNIZED_GUARD_MESSAGE)
+                        block_all = True
+                    elif _invalid_guard(name, guard_path, parent_fd):
                         block_all = True
                     continue
                 target_token = cast(str, guard["target_token"])
@@ -1120,6 +1171,10 @@ def _scan_slot_reclaim_guards(
             continue
         guard = _parse_slot_reclaim_guard(raw)
         if guard is None:
+            if _parse_json_mapping(raw) is not None:
+                _warn_guard_once(guard_path, _UNRECOGNIZED_GUARD_MESSAGE)
+                block_all = True
+                continue
             try:
                 st = os.lstat(guard_path)
             except OSError:
@@ -1148,22 +1203,23 @@ def _scan_slot_reclaim_guards(
 def _prune_expired_cleanup_guard_files(
     namespace_dir: Path, cleanup_files: list[tuple[Path, str]]
 ) -> None:
+    """Unlink expired ``.slot-N.clean-<24hex>`` regular files, whatever they hold.
+
+    These are guard temp files: a guard is written there and renamed to its
+    ``.guard-`` name, and nothing reads the temp name. One older than the retention
+    period was left by a writer that died before its rename, possibly before its data
+    reached disk, so its content does not matter.
+    """
     if _PINNED_DIR_HANDLES:
         try:
             parent_fd = open_parent_dir(namespace_dir)
         except OSError:
             return
         try:
-            for file_path, slot_name in cleanup_files:
-                status, raw, _detail = read_regular_file_nofollow(
-                    file_path.name, max_bytes=_MAX_LEASE_FILE_BYTES, dir_fd=parent_fd
-                )
-                if (
-                    status == "ok"
-                    and raw is not None
-                    and _parse_slot_reclaim_guard(raw, expected_slot_name=slot_name) is not None
-                ):
-                    with contextlib.suppress(FileNotFoundError, OSError):
+            for file_path, _slot_name in cleanup_files:
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    st = os.stat(file_path.name, dir_fd=parent_fd, follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
                         retry_windows_permission_error(
                             functools.partial(os.unlink, file_path.name, dir_fd=parent_fd)
                         )
@@ -1171,19 +1227,11 @@ def _prune_expired_cleanup_guard_files(
             os.close(parent_fd)
         return
 
-    for file_path, slot_name in cleanup_files:  # pragma: no cover -- Windows fallback
-        status, raw, _detail = read_regular_file_nofollow(
-            file_path, max_bytes=_MAX_LEASE_FILE_BYTES
-        )
-        if (
-            status == "ok"
-            and raw is not None
-            and _parse_slot_reclaim_guard(raw, expected_slot_name=slot_name) is not None
-        ):
-            with contextlib.suppress(FileNotFoundError, OSError):
-                st = os.lstat(file_path)
-                if not is_symlink_or_reparse_point(st) and stat.S_ISREG(st.st_mode):
-                    retry_windows_permission_error(functools.partial(os.unlink, file_path))
+    for file_path, _slot_name in cleanup_files:  # pragma: no cover -- Windows fallback
+        with contextlib.suppress(FileNotFoundError, OSError):
+            st = os.lstat(file_path)
+            if not is_symlink_or_reparse_point(st) and stat.S_ISREG(st.st_mode):
+                retry_windows_permission_error(functools.partial(os.unlink, file_path))
 
 
 def _prune_expired_slot_sidecars(
@@ -1548,6 +1596,12 @@ class HostAdmissionGate:
         self.acquire_timeout_s: float | None = acquire_timeout_s
         self.namespace_dir: Path = self.root_dir / self.namespace
         self._last_contention_prune_mono: float | None = None
+        # Leases this gate could not release, or may have committed without confirming
+        # it, keyed by (slot path, token). Retried before every acquisition and by
+        # retry_pending_releases(); release() checks token and inode, so a retry never
+        # touches a successor.
+        self._pending_releases: dict[tuple[str, str], HostAdmissionLease] = {}
+        self._pending_releases_lock = threading.Lock()
 
     def _quarantine_retention_s(self) -> float:
         timeout_s = max(
@@ -1558,6 +1612,43 @@ class HostAdmissionGate:
         )
         return max(SLOT_QUARANTINE_RETENTION_S, timeout_s + SLOT_QUARANTINE_RETENTION_S)
 
+    @property
+    def pending_release_count(self) -> int:
+        """Return how many leases this gate still has to release."""
+        with self._pending_releases_lock:
+            return len(self._pending_releases)
+
+    def defer_release(self, lease: HostAdmissionLease) -> None:
+        """Keep *lease* for a later release attempt (see :meth:`retry_pending_releases`)."""
+        with self._pending_releases_lock:
+            self._pending_releases[(str(lease.slot_dir), lease.token)] = lease
+
+    def retry_pending_releases(self) -> bool:
+        """Retry the releases this gate could not finish; return whether none remain.
+
+        A lease lands here when the cleanup of a failed acquisition could not release
+        a slot it may have committed, for example when an I/O error outlasts the
+        commit. Each retry is :meth:`release`, which verifies token and inode.
+        """
+        with self._pending_releases_lock:
+            pending = list(self._pending_releases.items())
+            self._pending_releases.clear()
+        failed: list[tuple[tuple[str, str], HostAdmissionLease]] = []
+        for key, lease in pending:
+            released = False
+            try:
+                released = self.release(lease)
+            except OSError:
+                log.warning("Retrying release of host admission slot %s failed", lease.slot_dir)
+            if released:
+                log.info("Released host admission slot %s on retry", lease.slot_dir)
+            else:
+                failed.append((key, lease))
+        with self._pending_releases_lock:
+            for key, lease in failed:
+                self._pending_releases.setdefault(key, lease)
+            return not self._pending_releases
+
     async def acquire(
         self,
         *,
@@ -1566,8 +1657,13 @@ class HostAdmissionGate:
         metadata: dict[str, object] | None = None,
         on_wait: Callable[[], None] | None = None,
     ) -> HostAdmissionLease:
-        """Wait until a host slot is available and return its lease."""
+        """Wait until a host slot is available and return its lease.
+
+        Releases that failed earlier on this gate are retried first.
+        """
         self.namespace_dir.mkdir(parents=True, exist_ok=True)
+        if self.pending_release_count:
+            self.retry_pending_releases()
         ident = current_process_identity()
         fs_clock: tuple[float, float] | None = None
 
@@ -1998,10 +2094,80 @@ class HostAdmissionGate:
                 return None
 
         resolved_ident = current_process_identity() if ident is None else ident
-        rebuilds_remaining = 1
         # Stages of this call whose rename reported ENOENT but could not be confirmed:
         # if one of them shows up at slot_dir later, that slot is ours.
         earlier_stages: dict[str, tuple[int, int]] = {}
+        try:
+            return self._commit_slot_stages(
+                slot_id,
+                slot_dir,
+                label=label,
+                pool_id=pool_id,
+                metadata=metadata,
+                ident=resolved_ident,
+                fs_now=fs_now,
+                get_fs_now=get_fs_now,
+                deadline=deadline,
+                refusals_logged=refusals_logged,
+                earlier_stages=earlier_stages,
+            )
+        finally:
+            # A stage whose commit could not be confirmed may still appear at the slot
+            # (a lost rename reply). Unless this call adopted it, release it later.
+            for stage_token, (dev, ino) in earlier_stages.items():
+                self.defer_release(
+                    HostAdmissionLease(
+                        namespace=self.namespace,
+                        slot_id=slot_id,
+                        slot_dir=slot_dir,
+                        token=stage_token,
+                        label=label,
+                        limit=self.limit,
+                        acquired_at=time.time(),
+                        dev=dev if ino != 0 else None,
+                        ino=ino if ino != 0 else None,
+                    )
+                )
+
+    def _stage_lease(
+        self,
+        slot_id: int,
+        slot_dir: Path,
+        token: str,
+        label: str,
+        stage_stat: os.stat_result,
+    ) -> HostAdmissionLease:
+        """Return a lease naming a stage this call may have committed to *slot_dir*."""
+        return HostAdmissionLease(
+            namespace=self.namespace,
+            slot_id=slot_id,
+            slot_dir=slot_dir,
+            token=token,
+            label=label,
+            limit=self.limit,
+            acquired_at=time.time(),
+            dev=stage_stat.st_dev if stage_stat.st_ino != 0 else None,
+            ino=stage_stat.st_ino if stage_stat.st_ino != 0 else None,
+        )
+
+    def _commit_slot_stages(
+        self,
+        slot_id: int,
+        slot_dir: Path,
+        *,
+        label: str,
+        pool_id: str,
+        metadata: dict[str, object],
+        ident: ProcessIdentity,
+        fs_now: float | None,
+        get_fs_now: Callable[[], float] | None,
+        deadline: float | None,
+        refusals_logged: set[Path] | None,
+        earlier_stages: dict[str, tuple[int, int]],
+    ) -> HostAdmissionLease | None:
+        """Stage and commit a lease at *slot_dir*, rebuilding once after a lost stage."""
+        resolved_ident = ident
+        rebuilds_remaining = 1
         while True:
             token, stage_dir, stage_stat = self._prepare_slot_stage(
                 slot_id,
@@ -2067,6 +2233,7 @@ class HostAdmissionGate:
                     earlier = _earlier_stage_at_slot(slot_dir, earlier_stages)
                     if earlier is not None:
                         lease_token, dev, ino = earlier
+                        del earlier_stages[lease_token]
                         outcome = "acquired"
                 if outcome == "occupied" and self._reclaim_if_stale(
                     slot_dir,
@@ -2097,23 +2264,17 @@ class HostAdmissionGate:
                     )
                     return committed_lease
             except BaseException:
-                if committed_lease is not None:
-                    self.release(committed_lease)
-                elif rename_attempted:
+                # The caller never receives a lease for a slot this call may hold, so a
+                # release that fails here is kept on the gate and retried later.
+                orphan = committed_lease
+                if orphan is None and rename_attempted:
+                    orphan = self._stage_lease(slot_id, slot_dir, token, label, stage_stat)
+                if orphan is not None:
+                    released = False
                     with contextlib.suppress(OSError):
-                        self.release(
-                            HostAdmissionLease(
-                                namespace=self.namespace,
-                                slot_id=slot_id,
-                                slot_dir=slot_dir,
-                                token=token,
-                                label=label,
-                                limit=self.limit,
-                                acquired_at=time.time(),
-                                dev=stage_stat.st_dev if stage_stat.st_ino != 0 else None,
-                                ino=stage_stat.st_ino if stage_stat.st_ino != 0 else None,
-                            )
-                        )
+                        released = self.release(orphan)
+                    if not released:
+                        self.defer_release(orphan)
                 raise
             finally:
                 if not stage_consumed:
@@ -2247,8 +2408,9 @@ def list_host_admission_slots(
     admission gate, so inspection cannot change launch behavior. Hidden
     ``.slot-*`` quarantine tombstones are ignored. A ``slot-*`` entry the gate
     cannot read safely (a symlink, a non-directory, an unexpected entry, or an
-    unreadable lease) is listed with status ``unreadable``, because it blocks
-    its slot until an operator removes it.
+    unreadable or torn lease) is listed with status ``unreadable``: it blocks its
+    slot until an operator removes it or, for a torn record, until the gate
+    reclaims it after ``BAD_LEASE_RECORD_GRACE_S``.
     """
     root = _anchor_path_nofollow(root_dir or default_host_admission_root())
     safe_namespace = _safe_segment(namespace)

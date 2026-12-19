@@ -1943,6 +1943,173 @@ def test_live_slot_holder_survives_wall_clock_step(
         gate.release(lease)
 
 
+def _start_ticks_required() -> int:
+    ticks = current_process_identity().start_ticks
+    if ticks is None:
+        pytest.skip("needs Linux start ticks")
+    return ticks
+
+
+def test_live_slot_holder_seen_from_another_time_namespace_is_not_reclaimed(
+    tmp_path: Path,
+) -> None:
+    """Review D1: start ticks are compared only within one time namespace.
+
+    A reader whose boottime offset is larger sees the holder's start ticks shifted
+    later, which would look like a reused PID. The slot records its owner's time
+    namespace; a reader in another one judges the owner, and the child it spawned,
+    unknown.
+    """
+    ticks = _start_ticks_required()
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.1
+    )
+    lease = asyncio.run(gate.acquire(label="live", pool_id="p"))
+    gate.record_child(lease, child_pid=os.getpid(), external_id=None, backend="local")
+    payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+    assert payload["owner_timens"] == current_process_identity().timens
+    # What a holder in a time namespace 1000 s behind this one records.
+    payload.update(
+        owner_timens="time:[1]",
+        owner_start_ticks=ticks - 100_000,
+        child_start_ticks=ticks - 100_000,
+    )
+    lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+    try:
+        [snapshot] = list_host_admission_slots(root_dir=slots_root)
+        assert snapshot.status == "unknown"
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="contender", pool_id="p2"))
+        # Read in its own time namespace, the same record is a reused PID.
+        payload["owner_timens"] = current_process_identity().timens
+        lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+        [snapshot] = list_host_admission_slots(root_dir=slots_root)
+        assert snapshot.status == "stale"
+    finally:
+        gate.release(lease)
+
+
+_SLOT_HOLDER_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, os, sys, time
+    from pathlib import Path
+    from metaproc.runpool.host_admission import HostAdmissionGate
+    gate = HostAdmissionGate(root_dir=Path(sys.argv[1]), limit=1, acquire_timeout_s=5.0)
+    lease = asyncio.run(gate.acquire(label="holder", pool_id="a"))
+    gate.record_child(lease, child_pid=os.getpid(), external_id=None, backend="local")
+    print("HELD", flush=True)
+    time.sleep(60)
+    """
+)
+
+_SLOT_READER_SCRIPT = textwrap.dedent(
+    """
+    import asyncio, sys
+    from pathlib import Path
+    from metaproc.runpool.host_admission import HostAdmissionGate, list_host_admission_slots
+    root = Path(sys.argv[1])
+    print(" ".join(s.status for s in list_host_admission_slots(root_dir=root)))
+    gate = HostAdmissionGate(root_dir=root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.3)
+    try:
+        lease = asyncio.run(gate.acquire(label="reader", pool_id="b"))
+        print("admitted")
+        gate.release(lease)
+    except TimeoutError:
+        print("timeout")
+    """
+)
+
+
+def test_reader_in_another_time_namespace_never_takes_a_live_slot(tmp_path: Path) -> None:
+    """Review D1 as reported: a real time namespace with a larger boottime offset."""
+    unshare = shutil.which("unshare")
+    if unshare is None or not sys.platform.startswith("linux"):
+        pytest.skip("needs unshare on Linux")
+    prefix = [unshare, "--time", "--boottime", "100000", "--monotonic", "100000"]
+    if os.geteuid() != 0:
+        prefix = [unshare, "--user", "--map-root-user", *prefix[1:]]
+    probe = subprocess.run([*prefix, "true"], capture_output=True, check=False, timeout=30)
+    if probe.returncode != 0:
+        pytest.skip("unshare cannot create a time namespace here")
+    slots_root = tmp_path / "slots"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _SLOT_HOLDER_SCRIPT, str(slots_root)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "HELD"
+        result = subprocess.run(
+            [*prefix, sys.executable, "-c", _SLOT_READER_SCRIPT, str(slots_root)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split() == ["unknown", "timeout"], result.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def _guard_namespace(tmp_path: Path) -> tuple[Path, Path]:
+    namespace_dir = tmp_path / "slots" / "ns"
+    namespace_dir.mkdir(parents=True)
+    return namespace_dir, namespace_dir / "slot-0"
+
+
+def test_live_guard_survives_a_boot_time_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review D5: a guard records start ticks, so a btime step keeps its writer alive."""
+    import psutil._pslinux as pslinux  # noqa: PLC0415 -- Linux-only psutil backend
+
+    _start_ticks_required()
+    namespace_dir, slot_dir = _guard_namespace(tmp_path)
+    guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-live-guard")
+    guard = json.loads(guard_path.read_text(encoding="utf-8"))
+    ident = current_process_identity()
+    assert (guard["machine_id"], guard["timens"], guard["start_ticks"]) == (
+        ident.machine_id,
+        ident.timens,
+        ident.start_ticks,
+    )
+    real_btime = pslinux.boot_time()
+    monkeypatch.setattr(pslinux, "boot_time", lambda: real_btime + 5.0)
+    blocked, block_all = ha._scan_slot_reclaim_guards(namespace_dir)
+    assert blocked == {"tok-live-guard"}
+    assert block_all is False
+    assert guard_path.is_file()
+
+
+def test_guard_from_an_earlier_boot_is_removed(tmp_path: Path) -> None:
+    """Review D5: a guard written in an earlier boot of this machine is proven dead."""
+    _uuid_boot_id_required()
+    namespace_dir, slot_dir = _guard_namespace(tmp_path)
+    guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-old-boot")
+    guard = json.loads(guard_path.read_text(encoding="utf-8"))
+    guard["boot_id"] = _EARLIER_BOOT
+    guard_path.write_text(json.dumps(guard), encoding="utf-8")
+    blocked, block_all = ha._scan_slot_reclaim_guards(namespace_dir)
+    assert (blocked, block_all) == (set(), False)
+    assert not guard_path.exists()
+
+
+def test_guard_from_another_time_namespace_keeps_blocking(tmp_path: Path) -> None:
+    """Review D1 for guards: a live writer in another time namespace is unknown."""
+    ticks = _start_ticks_required()
+    namespace_dir, slot_dir = _guard_namespace(tmp_path)
+    guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-other-timens")
+    guard = json.loads(guard_path.read_text(encoding="utf-8"))
+    guard.update(timens="time:[1]", start_ticks=ticks - 100_000)
+    guard_path.write_text(json.dumps(guard), encoding="utf-8")
+    blocked, _block_all = ha._scan_slot_reclaim_guards(namespace_dir)
+    assert blocked == {"tok-other-timens"}
+    assert guard_path.is_file()
+
+
 def test_slot_left_by_an_earlier_boot_of_this_machine_is_reclaimed(tmp_path: Path) -> None:
     """After a reboot, slots held when the host went down are reclaimed, as on main."""
     _uuid_boot_id_required()
@@ -2246,6 +2413,99 @@ def test_lost_commit_reply_with_unreadable_lease_frees_the_slot_and_raises(
     assert gate.release(retry) is True
 
 
+def test_fault_outlasting_the_cleanup_is_released_by_the_next_acquire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review D2: the cleanup's failed release is kept on the gate and retried.
+
+    The commit's reply is lost and the lease stays unreadable through the cleanup, so
+    the slot still names this process when acquire() raises. The next acquire() on the
+    same gate releases it first, so the slot is not stranded for the process's life.
+    """
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5
+    )
+    slot_dir = gate.namespace_dir / "slot-0"
+    real_rename = os.rename
+    real_open = os.open
+    lost = False
+    eio_left = 2
+
+    def lose_first_reply(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal lost
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == slot_dir and not lost:
+            lost = True
+            raise FileNotFoundError("simulated lost NFS RENAME reply")
+
+    def eio_twice(path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None) -> int:
+        nonlocal eio_left
+        if lost and eio_left and path == "lease.json" and dir_fd is not None:
+            eio_left -= 1
+            raise OSError(errno.EIO, "simulated EIO", path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.rename", lose_first_reply)
+    monkeypatch.setattr("os.open", eio_twice)
+    with pytest.raises(OSError, match="simulated EIO"):
+        asyncio.run(gate.acquire(label="nfs", pool_id="pnfs"))
+    monkeypatch.undo()
+
+    # The cleanup could not read the slot, so it still holds this process's stage.
+    assert slot_dir.is_dir()
+    assert gate.pending_release_count == 1
+    [snapshot] = list_host_admission_slots(root_dir=tmp_path / "slots")
+    assert snapshot.status == "alive"
+
+    with caplog.at_level(logging.INFO, logger=ha.__name__):
+        retry = asyncio.run(gate.acquire(label="retry", pool_id="pnfs"))
+    assert "on retry" in caplog.text
+    assert gate.pending_release_count == 0
+    assert retry.slot_id == 0
+    assert gate.release(retry) is True
+    assert not slot_dir.exists()
+
+
+def test_retry_pending_releases_keeps_what_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review D2: a release that keeps failing stays pending; RunPool shutdown retries it."""
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
+    )
+    lease = asyncio.run(gate.acquire(label="held", pool_id="p"))
+    gate.defer_release(lease)
+    monkeypatch.setattr(HostAdmissionGate, "release", lambda _self, _lease: False)
+    assert gate.retry_pending_releases() is False
+    assert gate.pending_release_count == 1
+    monkeypatch.undo()
+    assert gate.retry_pending_releases() is True
+    assert gate.pending_release_count == 0
+    assert not lease.slot_dir.exists()
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+def test_reconciliation_that_stays_inconclusive_raises(tmp_path: Path) -> None:
+    """Review D2: three inconclusive looks at our own inode raise instead of guessing."""
+    slot_dir = tmp_path / "slot-0"
+    slot_dir.mkdir()
+    (slot_dir / "lease.json").write_bytes(b"{torn")
+    stage_stat = os.lstat(slot_dir)
+    with pytest.raises(OSError, match="could not confirm whether host admission slot"):
+        ha._reconcile_lost_slot_rename(slot_dir, "a" * 32, stage_stat)
+    # A slot that holds another inode is not ours, and an absent one was never committed.
+    other = tmp_path / "other"
+    other.mkdir()
+    assert ha._reconcile_lost_slot_rename(slot_dir, "a" * 32, os.lstat(other)) is None
+    assert ha._reconcile_lost_slot_rename(tmp_path / "absent", "a" * 32, stage_stat) is None
+
+
 @pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
 @pytest.mark.parametrize(
     ("record", "detail"),
@@ -2255,16 +2515,36 @@ def test_lost_commit_reply_with_unreadable_lease_frees_the_slot_and_raises(
         pytest.param(b'{"schema": "metaproc.runpool.host-ad', "invalid", id="truncated-lease"),
         pytest.param(b"[1, 2, 3]", "invalid", id="json-array-lease"),
         pytest.param(b"[" * 200_000, "invalid", id="deeply-nested-lease"),
+        # Review D3: the shapes C5 left stuck.
+        pytest.param(
+            {"lease.jsonk3x9q2m7p1z0a.partial": b'{"schema": "metaproc.run'},
+            "unfinished",
+            id="released-writer-killed-after-creating-its-temp-file",
+        ),
+        pytest.param(
+            {".lease.json.tmp.0123456789abcdef": b""},
+            "unfinished",
+            id="only-this-versions-temp-file",
+        ),
+        pytest.param(
+            b'{"owner_host": "x", "owner_pid": 2147483647, "child_pid": 2147483647}',
+            "no valid token",
+            id="object-without-token",
+        ),
+        pytest.param(b"{}", "no valid token", id="empty-object"),
     ],
 )
 def test_slot_with_a_bad_record_is_reclaimed_after_the_grace_period(
-    tmp_path: Path, record: bytes | None, detail: str
+    tmp_path: Path, record: bytes | dict[str, bytes] | None, detail: str
 ) -> None:
     slots_root = tmp_path / "slots"
     namespace_dir = slots_root / "local-agents"
     slot_dir = namespace_dir / "slot-0"
     slot_dir.mkdir(parents=True)
-    if record is not None:
+    if isinstance(record, dict):
+        for name, content in record.items():
+            (slot_dir / name).write_bytes(content)
+    elif record is not None:
         (slot_dir / "lease.json").write_bytes(record)
     gate = HostAdmissionGate(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
@@ -2353,6 +2633,62 @@ def test_young_torn_guard_keeps_blocking_and_is_reported_once(
     assert str(torn_guard) in reports[0].getMessage()
 
 
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+def test_guard_in_another_format_keeps_blocking_after_the_retention_period(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review D9: only an empty, non-JSON or non-object guard is torn and expires."""
+    namespace_dir = tmp_path / "slots" / "local-agents"
+    token = "e9" * 12
+    tombstone = _aged_valid_tombstone(namespace_dir, token)
+    future_guard = namespace_dir / f".slot-0.guard-{'9f' * 12}"
+    future_guard.write_text(
+        json.dumps({"version": 3, "kind": "reclaim_guard", "target_token": token}),
+        encoding="utf-8",
+    )
+    _age_path(future_guard, _OLD_S)
+    with caplog.at_level(logging.WARNING, logger="metaproc.runpool.host_admission"):
+        for _ in range(2):
+            ha._prune_expired_slot_sidecars(
+                namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time()
+            )
+    assert future_guard.is_file()
+    assert tombstone.is_dir()
+    reports = [r for r in caplog.records if "unrecognized format" in r.getMessage()]
+    assert len(reports) == 1
+    assert str(future_guard) in reports[0].getMessage()
+
+
+@pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"", id="torn-before-its-data-reached-disk"),
+        pytest.param(b'{"version": 2, "kind": "reclaim', id="truncated"),
+        pytest.param(None, id="valid-guard"),
+    ],
+)
+def test_expired_guard_temp_file_is_pruned_whatever_it_holds(
+    tmp_path: Path, content: bytes | None
+) -> None:
+    """Review D8: a ``.clean-`` guard temp file older than the retention period goes."""
+    namespace_dir = tmp_path / "slots" / "local-agents"
+    namespace_dir.mkdir(parents=True)
+    slot_dir = namespace_dir / "slot-0"
+    old_tmp = namespace_dir / f".slot-0.clean-{'0a' * 12}"
+    young_tmp = namespace_dir / f".slot-0.clean-{'0b' * 12}"
+    if content is None:
+        guard = ha._publish_slot_reclaim_guard(slot_dir, "f0" * 12)
+        content = guard.read_bytes()
+        guard.unlink()
+    old_tmp.write_bytes(content)
+    young_tmp.write_bytes(content)
+    _age_path(old_tmp, _OLD_S)
+    ha._prune_expired_slot_sidecars(namespace_dir, SLOT_QUARANTINE_RETENTION_S, now_s=time.time())
+    assert not old_tmp.exists()
+    assert young_tmp.is_file()
+
+
 def test_release_reports_failure_and_a_retry_frees_the_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2424,6 +2760,42 @@ _CONTENTION_WORKER = textwrap.dedent(
 )
 
 
+def _max_live_holders(events: list[tuple[int, str, int, int]], killed: set[int]) -> int:
+    """Replay a sorted ``(ts, "E"|"X", pid, slot)`` hold log; fail on a double hold.
+
+    A killed worker's last hold has no ``X``: it ends when the worker dies, which is
+    before anyone can reclaim its slot. Only that final hold ends by death; the killed
+    worker's earlier holds end at their own ``X`` like everyone else's.
+    """
+    final_hold = {pid: ts for ts, kind, pid, _slot in events if kind == "E" and pid in killed}
+    hold_started: dict[int, int] = {}
+    holders: dict[int, set[int]] = {}
+    max_live = 0
+    for ts, kind, pid, slot in events:
+        slot_holders = holders.setdefault(slot, set())
+        if kind == "E":
+            dead = {h for h in slot_holders if final_hold.get(h) == hold_started.get(h)}
+            slot_holders.difference_update(dead)
+            assert not slot_holders, f"slot-{slot} held twice"
+            slot_holders.add(pid)
+            hold_started[pid] = ts
+            max_live = max(max_live, sum(len(h) for h in holders.values()))
+        else:
+            slot_holders.discard(pid)
+    return max_live
+
+
+def test_hold_log_checker_sees_a_double_hold_by_a_worker_killed_later() -> None:
+    """Review D6: worker 100 overlaps worker 200 on slot 0, then is killed in a later hold."""
+    overlap = [(1, "E", 100, 0), (2, "E", 200, 0), (3, "X", 100, 0), (4, "X", 200, 0)]
+    killed_later = [(5, "E", 100, 1)]
+    with pytest.raises(AssertionError, match="slot-0 held twice"):
+        _max_live_holders(overlap + killed_later, {100})
+    # The final hold of a killed worker ends at its death.
+    died_holding = [(1, "E", 100, 0), (2, "E", 200, 0), (3, "X", 200, 0)]
+    assert _max_live_holders(died_holding, {100}) == 1
+
+
 @pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX multi-process run")
 @pytest.mark.timeout(120)
 def test_multi_process_contention_never_exceeds_the_limit(tmp_path: Path) -> None:
@@ -2461,18 +2833,7 @@ def test_multi_process_contention_never_exceeds_the_limit(tmp_path: Path) -> Non
         (int(ts), kind, int(pid), int(slot))
         for ts, kind, pid, slot in (line.split() for line in log_path.read_text().splitlines())
     )
-    holders: dict[int, set[int]] = {}
-    max_live = 0
-    for _ts, kind, pid, slot in events:
-        slot_holders = holders.setdefault(slot, set())
-        if kind == "E":
-            # A killed holder's hold ends when it dies, before anyone reclaims its slot.
-            slot_holders.difference_update(killed)
-            assert not slot_holders, f"slot-{slot} held twice"
-            slot_holders.add(pid)
-            max_live = max(max_live, sum(len(h - killed) for h in holders.values()))
-        else:
-            slot_holders.discard(pid)
+    max_live = _max_live_holders(events, killed)
     assert sum(1 for e in events if e[1] == "E") == (workers - killers) * cycles + killers * (
         cycles // 2 + 1
     )

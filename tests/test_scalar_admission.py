@@ -36,6 +36,41 @@ def _held(root: Path, namespace: str) -> int:
     return len([s for s in slots if s.status == "alive"])
 
 
+class TestFailedReleaseIsRetried:
+    def test_the_next_scalar_admission_retries_a_failed_release(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review D7: a failed scalar release does not hold the slot for the whole run."""
+        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+
+        real_release = HostAdmissionGate.release
+        failures_left = 1
+
+        def flaky_release(gate: HostAdmissionGate, lease: Any) -> bool:
+            nonlocal failures_left
+            if failures_left:
+                failures_left -= 1
+                return False
+            return real_release(gate, lease)
+
+        monkeypatch.setattr(HostAdmissionGate, "release", flaky_release)
+
+        async def launch() -> str:
+            async with admitted_launch(
+                enabled=True, limit=2, label="run/step", pool_id="p1", root_dir=tmp_path
+            ) as lease:
+                assert lease is not None
+                return lease.namespace
+
+        namespace = asyncio.run(launch())
+        assert _held(tmp_path, namespace) == 1
+        assert len(scalar_admission._deferred_scalar_gates) == 1
+
+        asyncio.run(launch())
+        assert _held(tmp_path, namespace) == 0
+        assert scalar_admission._deferred_scalar_gates == []
+
+
 class TestSlotIsHeld:
     def test_a_launch_occupies_a_host_slot_for_its_duration(self, tmp_path: Path) -> None:
         async def run() -> None:
