@@ -36,6 +36,11 @@ _EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
 _THIS_MACHINE = "0123456789abcdef0123456789abcdef"
 _OTHER_MACHINE = "fedcba9876543210fedcba9876543210"
 _OTHER_PIDNS = "pid:[4026500000]"
+# The kernel's initial PID namespace (PROC_PID_INIT_INO), the host's own.
+_INITIAL_PIDNS = "pid:[4026531836]"
+# A container's PID namespace. Containers started from one image share a machine id,
+# and a container recreated after a reboot can get the same namespace inode number.
+_CONTAINER_PIDNS = "pid:[4026532312]"
 _OTHER_TIMENS = "time:[4026500001]"
 _SCOPE_KEYS = ("host", "machine_id", "boot_id", "pidns", "timens")
 
@@ -54,10 +59,15 @@ def step_wall_clock(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
 
 @pytest.fixture
 def fixed_machine_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin this machine's host name, boot id and machine id so the rules are platform independent."""
+    """Pin this machine's host name, boot id, machine id and, on Linux, the host's PID namespace.
+
+    That keeps the rules platform independent, including inside a container.
+    """
     monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
     monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
     monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(pl, "local_pidns", lambda: _INITIAL_PIDNS)
 
 
 def _identity_kwargs() -> dict[str, object]:
@@ -182,6 +192,42 @@ def test_record_from_an_earlier_boot_of_this_machine_is_proven_dead() -> None:
     assert probe(host="other-host.example") is None
     # The current boot in another PID namespace: unknown.
     assert probe(boot_id=_THIS_BOOT, pidns=_OTHER_PIDNS) is None
+
+
+@linux_only
+@pytest.mark.parametrize("reader_pidns", [_CONTAINER_PIDNS, _INITIAL_PIDNS])
+def test_container_record_never_proves_an_earlier_boot(
+    monkeypatch: pytest.MonkeyPatch, reader_pidns: str
+) -> None:
+    """Containers from one image share a machine id and can show one namespace number.
+
+    Strif review M1: with the same host name, machine id and PID namespace inode, a live
+    container's lock looked like a leftover of an earlier boot. Only a record and a
+    reader both in the initial PID namespace prove an earlier boot; anything else is
+    unknown, so a container's slot or lock needs an operator after a reboot.
+    """
+    monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
+    monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
+    monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
+    monkeypatch.setattr(pl, "local_pidns", lambda: reader_pidns)
+    record: dict[str, object] = {
+        "pid": os.getpid(),
+        "host": _THIS_HOST,
+        "machine_id": _THIS_MACHINE,
+        "boot_id": _EARLIER_BOOT,
+        "pidns": _CONTAINER_PIDNS,
+        "timens": pl.local_timens(),
+    }
+    assert not is_previous_boot_of_local_machine(
+        host=_THIS_HOST, machine_id=_THIS_MACHINE, boot_id=_EARLIER_BOOT, pidns=_CONTAINER_PIDNS
+    )
+    assert owner_scope(**_scope_kwargs(record)) == "unknown"  # pyright: ignore[reportArgumentType]
+    assert probe_process_liveness(**record) is None  # pyright: ignore[reportArgumentType]
+    # The same record from the host's own PID namespace, read there, is an earlier boot.
+    monkeypatch.setattr(pl, "local_pidns", lambda: _INITIAL_PIDNS)
+    assert is_previous_boot_of_local_machine(
+        host=_THIS_HOST, machine_id=_THIS_MACHINE, boot_id=_EARLIER_BOOT, pidns=_INITIAL_PIDNS
+    )
 
 
 def test_previous_boot_rule_ignores_clock_derived_fallback_boot_ids(

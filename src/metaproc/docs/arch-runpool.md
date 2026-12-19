@@ -464,7 +464,8 @@ strif’s `dir_lock` applies to the owners of its locks:
   macOS, so a wall-clock step never makes a live holder look dead.
 - **Earlier boot.** An owner is dead without a probe when its record names this host
   name, which must not be generic (`localhost` and its variants), this machine id, and
-  this PID namespace, with a boot-session id other than the current one.
+  this PID namespace, which on Linux must be the initial one (`pid:[4026531836]`, the
+  host’s own), with a boot-session id other than the current one.
   So a slot that a host process held when the machine went down is reclaimed after a
   reboot.
 - Anything else is **unknown**, and an unknown owner is never reclaimed automatically.
@@ -487,12 +488,21 @@ The rule has limits:
   child is recorded, so its age cannot tell a live holder from a dead boot.
 - It assumes that the boot-session id is the kernel’s. A container shown a private boot
   id that shares the host’s PID namespace would look like an earlier boot; one with its
-  own PID namespace, the usual case, is safe, because the rule requires the same PID
+  own PID namespace, the usual case, is safe, because the rule requires the initial PID
   namespace.
+- Containers never prove an earlier boot.
+  Containers started from one image share a machine id, and a container recreated after
+  a reboot can get the same PID namespace number, so the host name would be the only
+  evidence left, and a live container could lose its slot or lock to another.
+  An owner in any PID namespace but the initial one, such as a container or a WSL2
+  distribution, therefore stays unknown after a reboot.
 - These owners stay unknown after a reboot and need manual cleanup: one on another host;
-  one in a container, whose PID namespace is new after a restart; one on a machine with
-  a generic host name, without a machine id, or whose machine id changed; and one on a
-  platform without an exact boot-session id.
+  one in a container or a WSL2 distribution; one on a machine with a generic host name,
+  without a machine id, or whose machine id changed; and one on a platform without an
+  exact boot-session id.
+  For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup.
+  An orchestrator lease needs none: an owner the reader cannot judge loses its lease
+  once its heartbeat has expired.
   An owner in another time namespace than the reader, or seen through a `/proc` mounted
   from another PID namespace, is unknown too.
 - A slot held by a metaproc v0.7.0 process records no scope fields.

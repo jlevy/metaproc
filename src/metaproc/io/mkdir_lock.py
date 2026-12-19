@@ -59,8 +59,10 @@ Contrast with the alternatives:
    delayed waiter can never evict an innocent successor.
 5. **Single-reclaimer deterministic quarantine**: when a lock is provably dead
    on the local scope (strictly matching ``host``, ``machine_id``, ``boot_id``,
-   ``pidns``, and ``timens``, or recorded during an earlier boot of this machine) or explicitly opted into ``stale_after`` / ``is_stale`` reclaim (measured
-   via filesystem server timestamps immune to cross-host wall-clock skew),
+   ``pidns``, and ``timens``, or recorded during an earlier boot of this machine
+   from the host's own PID namespace) or explicitly opted into ``stale_after`` /
+   ``is_stale`` reclaim (measured via filesystem server timestamps immune to
+   cross-host wall-clock skew),
    contenders elect a single reclaimer via ``os.mkdir(.<name>.stale-<id>)``,
    mark it non-empty with ``.quarantined``, re-verify ``(st_dev, st_ino)``, and
    move ``lock_path`` to ``.<name>.stale-<id>/dir``.

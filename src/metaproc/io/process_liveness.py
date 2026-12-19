@@ -13,8 +13,9 @@ so locks, orchestrator leases, and host slots judge one owner the same way:
   namespace. Anything else is unknown, never dead.
 - **Earlier boot.** A record is proven dead without probing its PID only when its
   host name equals this host's and is not generic, its machine id is known and
-  equal, its PID namespace matches as above, and both boot ids are exact
-  boot-session UUIDs that differ. Any other boot mismatch is unknown.
+  equal, its PID namespace matches as above and on Linux is the initial one (the
+  host's own, never a container's or a WSL2 distribution's), and both boot ids are
+  exact boot-session UUIDs that differ. Any other boot mismatch is unknown.
 
 Process identity never depends on the current wall clock. On Linux a record
 carries ``start_ticks``, the process start time in clock ticks since boot from
@@ -60,6 +61,11 @@ _LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _LINUX_MACHINE_ID_PATHS = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
 _LINUX_MACHINE_ID_RE = re.compile(rb"^[0-9a-f]{32}$")
 _LINUX_PIDNS_PATH = "/proc/self/ns/pid"
+# The kernel's initial PID namespace (PROC_PID_INIT_INO), the host's own. Only records
+# written and read there can prove an earlier boot on Linux: containers started from one
+# image share a machine id, and a container recreated after a reboot can show the same
+# namespace inode number, so a container's host name would be the only proof left.
+_LINUX_INITIAL_PIDNS = "pid:[4026531836]"
 _LINUX_TIMENS_PATH = "/proc/self/ns/time"
 _LINUX_SELF_STATUS_PATH = "/proc/self/status"
 # The recorded machine id: an application-specific keyed hash of the platform's machine
@@ -377,15 +383,18 @@ def is_previous_boot_of_local_machine(
     True only when the recorded host name equals this host's and is not generic
     (``localhost`` and its variants, which unrelated machines share), the recorded
     machine id is known and equals this machine's, the recorded PID namespace matches
-    this process's as in the current-boot scope, and both boot ids are boot-session
-    UUIDs that differ. ``boot:<int>`` fallback ids are derived from the wall clock, so
-    a mismatch between them proves nothing. This is strif ``dir_lock``'s earlier-boot
-    rule.
+    this process's as in the current-boot scope and, on Linux, both are the initial
+    PID namespace, and both boot ids are boot-session UUIDs that differ.
+    ``boot:<int>`` fallback ids are derived from the wall clock, so a mismatch between
+    them proves nothing. This is strif ``dir_lock``'s earlier-boot rule.
 
-    The rule assumes that machines sharing a run, lock, or slot directory do not share
-    both a host name and a machine id (images cloned without regenerating
-    ``/etc/machine-id``), and that the boot id is the kernel's: a container shown a
-    private boot id in the host's PID namespace would look like an earlier boot.
+    Containers started from one image share a machine id, and a container recreated
+    after a reboot can show the same PID namespace inode, so a record from any PID
+    namespace but the initial one is unknown across a reboot. The rule also assumes
+    that machines sharing a run, lock, or slot directory do not share both a host name
+    and a machine id (images cloned without regenerating ``/etc/machine-id``), and that
+    the boot id is the kernel's: a container shown a private boot id in the host's PID
+    namespace would look like an earlier boot.
     """
     if not host or host != local_host() or host.lower() in _GENERIC_HOST_NAMES:
         return False
@@ -393,6 +402,8 @@ def is_previous_boot_of_local_machine(
     if machine_id is None or current_machine is None or machine_id != current_machine:
         return False
     if not _pidns_in_scope(pidns, local_pidns()):
+        return False
+    if _is_linux() and pidns != _LINUX_INITIAL_PIDNS:
         return False
     current_boot = local_boot_id()
     if boot_id is None or current_boot is None:

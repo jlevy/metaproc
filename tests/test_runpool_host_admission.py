@@ -835,9 +835,19 @@ def test_live_slot_holder_survives_wall_clock_step(
         gate.release(lease)
 
 
+_INITIAL_PIDNS = "pid:[4026531836]"
+_CONTAINER_PIDNS = "pid:[4026532312]"
+
+
+def _host_pid_namespace_required() -> None:
+    if sys.platform.startswith("linux") and current_process_identity().pidns != _INITIAL_PIDNS:
+        pytest.skip("an earlier boot is proven only from the host's own PID namespace")
+
+
 def test_slot_left_by_an_earlier_boot_of_this_machine_is_reclaimed(tmp_path: Path) -> None:
     """After a reboot, slots held when the host went down are reclaimed, as on main."""
     _uuid_boot_id_required()
+    _host_pid_namespace_required()
     slots_root = tmp_path / "slots"
     gate = HostAdmissionGate(
         root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.3
@@ -861,6 +871,42 @@ def test_slot_left_by_an_earlier_boot_of_this_machine_is_reclaimed(tmp_path: Pat
         assert after.token != lease.token
     finally:
         gate.release(after)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_container_slot_from_an_earlier_boot_is_not_reclaimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strif review M1: a container's slot is unknown after a reboot, never stale.
+
+    Containers started from one image share a host name only if told to, but always a
+    machine id, and a container recreated after a reboot can show the same PID namespace
+    inode. So a slot whose record and reader share a container's namespace number is
+    not proven to be from an earlier boot: it waits for an operator.
+    """
+    from metaproc.io import process_liveness as pl  # noqa: PLC0415 -- simulate a container
+
+    _uuid_boot_id_required()
+    monkeypatch.setattr(pl, "local_pidns", lambda: _CONTAINER_PIDNS)
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.1
+    )
+    lease = asyncio.run(gate.acquire(label="container", pool_id="old"))
+    payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+    assert payload["owner_pidns"] == _CONTAINER_PIDNS
+    payload["owner_boot_id"] = _EARLIER_BOOT
+    lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+    day_ago = time.time() - 86_400
+    os.utime(lease.slot_dir, (day_ago, day_ago))
+    try:
+        [snapshot] = list_host_admission_slots(root_dir=slots_root)
+        assert snapshot.status == "unknown"
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="blocked", pool_id="new"))
+        assert json.loads(lease.lease_file.read_text(encoding="utf-8"))["token"] == lease.token
+    finally:
+        gate.release(lease)
 
 
 def test_slot_from_another_pid_namespace_of_this_boot_is_listed_unknown(tmp_path: Path) -> None:
