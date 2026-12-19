@@ -2,9 +2,10 @@
 
 Item claims across concurrent workers are serialized by strif's directory mutex
 (``.claim.lock``) using fail-closed scoped dead-owner liveness reclamation
-(``reclaim_dead=True``). Crashed local workers on the same host/boot/PID
-namespace are reclaimed automatically; remote-host locks are never evicted by
-age so live workers cannot suffer split-brain under slow shared-filesystem I/O.
+(``reclaim_dead=True``). Crashed workers on this machine and in the same PID and
+time namespace are reclaimed automatically, in this boot or an earlier one;
+remote-host locks are never evicted by age so live workers cannot suffer
+split-brain under slow shared-filesystem I/O.
 If a remote Spot worker VM is preempted while inside :func:`claim_item`,
 surviving workers fail closed with :exc:`ClaimLockTimeoutError` until an operator
 confirms the holder VM is terminal and calls

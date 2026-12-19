@@ -23,6 +23,7 @@ seconds spent waiting, so ungoverned launches can be counted from the event log.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
@@ -67,13 +68,15 @@ async def admitted_launch(
     """Hold a host admission slot around one scalar-path launch.
 
     Yields the lease, or ``None`` when admission is disabled or unavailable. Release is
-    attempted on exit regardless of launch outcome. Release I/O failure can leave the
-    lease in place until later stale reclamation.
+    attempted on exit regardless of launch outcome. A release that fails is retried at
+    the next scalar admission in this process, so a long ``run-process`` orchestrator
+    does not hold the slot for the rest of the run.
     """
     if not enabled or limit <= 0:
         yield None
         return
 
+    _retry_deferred_scalar_releases()
     gate = HostAdmissionGate(
         root_dir=root_dir,
         namespace=namespace,
@@ -124,7 +127,26 @@ async def admitted_launch(
     try:
         yield lease
     finally:
-        # release() logs its own failures and returns False; there is no later
-        # launch in this scope to retry on, and the slot frees once this process exits.
-        if lease is not None:
-            gate.release(lease)
+        # release() logs its own failures and returns False. The gate keeps the lease
+        # and the next scalar admission retries it.
+        if lease is not None and not gate.release(lease):
+            gate.defer_release(lease)
+        if gate.pending_release_count:
+            with _deferred_scalar_gates_lock:
+                _deferred_scalar_gates.append(gate)
+
+
+# Gates of finished scalar admissions that still hold leases they could not release.
+_deferred_scalar_gates: list[HostAdmissionGate] = []
+_deferred_scalar_gates_lock = threading.Lock()
+
+
+def _retry_deferred_scalar_releases() -> None:
+    """Retry the releases that earlier scalar admissions in this process left behind."""
+    with _deferred_scalar_gates_lock:
+        gates = list(_deferred_scalar_gates)
+        _deferred_scalar_gates.clear()
+    remaining = [gate for gate in gates if not gate.retry_pending_releases()]
+    if remaining:
+        with _deferred_scalar_gates_lock:
+            _deferred_scalar_gates.extend(remaining)

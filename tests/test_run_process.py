@@ -1698,6 +1698,29 @@ class TestProcessStatusFile:
         assert "test-process" in content
         assert "running" in content
 
+    def test_status_write_is_muted_once_the_lease_is_lost(self, tmp_path: Path) -> None:
+        """Review E9 on #137: the writer itself refuses once a successor owns the run."""
+        lease_lost = asyncio.Event()
+        path = _write_process_status(
+            tmp_path,
+            "test",
+            {"step-a": {"state": "running"}},
+            "2026-04-09T00:00:00",
+            lease_lost_event=lease_lost,
+        )
+        successor = "process: successor\n"
+        path.write_text(successor, encoding="utf-8")
+        lease_lost.set()
+        muted = _write_process_status(
+            tmp_path,
+            "test",
+            {"step-a": {"state": "cancelled"}},
+            "2026-04-09T00:00:00",
+            lease_lost_event=lease_lost,
+        )
+        assert muted == path
+        assert path.read_text(encoding="utf-8") == successor
+
     def test_all_completed_status(self, tmp_path: Path) -> None:
         step_states = {
             "step-a": {"state": "completed"},

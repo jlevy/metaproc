@@ -926,10 +926,17 @@ def _write_process_status(
     selected_scope_steps: tuple[tuple[str, ...], ...] = (),
     selected_scope_mode: str | None = None,
     clear_selected_scope_step: bool = False,
+    lease_lost_event: asyncio.Event | None = None,
 ) -> Path:
-    """Write derived process-status.yaml to {run_dir}/.state/."""
+    """Write derived process-status.yaml to {run_dir}/.state/.
+
+    When *lease_lost_event* is set, another orchestrator owns the run and this file,
+    so nothing is written, whatever path led here (see `RunExecutionContext`).
+    """
     state_dir = run_dir / STATE_DIR
     target = state_dir / "process-status.yaml"
+    if lease_lost_event is not None and lease_lost_event.is_set():
+        return target
 
     data: dict[str, Any] = {
         "process": process_name,
@@ -6511,6 +6518,7 @@ async def _orchestrate(
         selected_scope_step=status_selection,
         selected_scope_steps=batch_paths,
         selected_scope_mode=status_mode,
+        lease_lost_event=execution_context.lease_lost_event,
     )
 
     blocked_steps: set[str] = set()
@@ -6533,6 +6541,7 @@ async def _orchestrate(
             selected_scope_step=status_selection,
             selected_scope_steps=batch_paths,
             selected_scope_mode=status_mode,
+            lease_lost_event=execution_context.lease_lost_event,
         )
 
         step_start = time.monotonic()
@@ -6582,6 +6591,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
             failed_members = [m for m, ok in chain_results.items() if not ok]
             for member_id in failed_members:
@@ -6730,6 +6740,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
             out.progress(f"  Step '{step_id}': FAILED ({fmt_timedelta(elapsed)}): {exc}")
             return step_id, False
@@ -6923,6 +6934,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
             raise
         events.level_complete(_level_idx, time.monotonic() - level_start_t)
@@ -6945,6 +6957,7 @@ async def _orchestrate(
                         selected_scope_step=status_selection,
                         selected_scope_steps=batch_paths,
                         selected_scope_mode=status_mode,
+                        lease_lost_event=execution_context.lease_lost_event,
                     )
                     detail = step_states[step_id].get("error")
                     detail_text = f" Error: {detail}." if detail else ""
@@ -6974,6 +6987,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
 
     # Final status
@@ -6991,6 +7005,7 @@ async def _orchestrate(
             and set(step_map) == {step.id for step in spec.steps}
             and all(step_states[step_id].get("state") == "completed" for step_id in step_map)
         ),
+        lease_lost_event=execution_context.lease_lost_event,
     )
 
     completed_count = sum(1 for s in step_states.values() if s.get("state") == "completed")

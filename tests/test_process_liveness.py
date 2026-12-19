@@ -24,6 +24,7 @@ def test_linux_unknown_pidns_on_both_sides_returns_none_without_probing_pid(
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(pl, "local_boot_id", lambda: "boot-uuid-linux")
+    monkeypatch.setattr(pl, "local_machine_id", lambda: None)
     monkeypatch.setattr(pl, "local_pidns", lambda: None)
     monkeypatch.setattr(pl, "is_local_pid_alive", fail_if_probed)
 

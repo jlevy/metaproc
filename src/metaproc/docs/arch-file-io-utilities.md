@@ -173,11 +173,11 @@ destination is briefly absent, and `status.yaml`, `process-status.yaml`,
 Metaproc’s cross-process locks are strif’s `mkdir_lock`, imported from `strif` at each
 call site; metaproc does not wrap them.
 An acquire stages `<lock>/lock_info.json` (format `mkdir_lock/v1.0`, naming the holder’s
-host, PID and token) in a sibling `.<name>.locktmp/` directory and publishes it to the
-lock path with one `os.rename`. A release or a dead-owner reclaim moves the lock aside
-first, so a normal release leaves nothing behind.
-The
-[strif reference](https://github.com/jlevy/strif/blob/4c49134fa4c8c9c06b35545555cc46a202f2b300/docs/mkdir-lock-reference.md)
+token, host, PID, boot and a keyed hash of its machine ID) in a sibling
+`.<name>.locktmp/` directory and publishes it to the lock path with one `os.rename`. A
+release or a dead-owner reclaim moves the lock aside first, so a normal release leaves
+nothing behind. The
+[strif reference](https://github.com/jlevy/strif/blob/9d196a0d20dcf629292f413aeb412ee1809c0fda/docs/mkdir-lock-reference.md)
 specifies the format, the protocol, the liveness rules and operator recovery.
 
 | Lock | Location | Parent created on demand |
@@ -190,9 +190,12 @@ specifies the format, the protocol, the liveness rules and operator recovery.
 | Resume checkpoint | `<run>/.state/retry_later.yaml.lock` | no: a removed run is skipped |
 | Gemini workspace settings | `<workspace>/.gemini/.metaproc-settings.lock` | no: created just before |
 
-A holder proven dead on the same host, boot and PID namespace is reclaimed
-automatically. Anything else fails closed: a waiter times out with `LockTimeoutError`,
-whose message and `holder_token` name the holder.
+A holder proven dead on this machine (the same host name and machine ID) and in the same
+PID and time namespace is reclaimed automatically, whether it died in this boot or,
+where the machine ID and exact boot IDs show it, an earlier one; metaproc’s lease and
+host-slot records use the same rule.
+Anything else fails closed: a waiter times out with `LockTimeoutError`, whose message
+and `holder_token` name the holder.
 When a `with mkdir_lock(...)` block exits normally but the lock was released or
 reclaimed by another process meanwhile, the block raises `LockLostError`, since the
 critical section may not have been exclusive; a release that fails raises `OSError`. The
@@ -327,7 +330,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif) and its
-  [directory lock reference](https://github.com/jlevy/strif/blob/4c49134fa4c8c9c06b35545555cc46a202f2b300/docs/mkdir-lock-reference.md)
+  [directory lock reference](https://github.com/jlevy/strif/blob/9d196a0d20dcf629292f413aeb412ee1809c0fda/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

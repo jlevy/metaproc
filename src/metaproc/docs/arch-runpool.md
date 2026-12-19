@@ -433,14 +433,19 @@ A surviving child is protected only when its identity was recorded.
 Next to the slots, the namespace directory holds short-lived sidecars, all named after
 their slot: `.slot-<id>.stage-<token>` (a slot being published),
 `.slot-<id>.stale-<token>` (a released or quarantined slot), `.slot-<id>.clean-<id>` (a
-sidecar being deleted), and `.slot-<id>.guard-<id>` (a file that protects a tombstone
-while a reclaimer or a releaser still needs it).
+sidecar being deleted, or a guard being written), and `.slot-<id>.guard-<id>` (a file
+that protects a tombstone while a reclaimer or a releaser still needs it).
 Tombstones are kept for `max(300, acquire_timeout + 300)` seconds, so a delayed actor
 still finds them, and are then pruned by later acquisitions.
-A guard whose process is proven dead is removed.
-A guard that cannot be parsed blocks pruning until it is older than the retention
-period, then it is removed; one that cannot be read blocks pruning until an operator
-deletes it. Each case is logged once per process.
+A `.clean-` file older than that is removed whatever it holds, since nothing reads a
+guard before its rename.
+A guard whose process is proven dead is removed, and one whose process cannot be judged
+(another host or PID namespace) keeps protecting its tombstone.
+A torn guard (empty, not JSON, or not a JSON object) blocks pruning until it is older
+than the retention period, then it is removed.
+One that cannot be read, or that is a JSON object in a format this version does not
+read, blocks pruning until an operator deletes it.
+Each torn, unreadable, or unrecognized guard is logged once per process.
 Because POSIX `rename(non_empty_dir, empty_dir)` replaces an empty target directory, do
 not mix pre-v2 bare-`mkdir` launchers concurrently with v2 launchers against the same
 host-slot namespace during an upgrade.
@@ -472,18 +477,60 @@ whose resolved limit differs.
 
 No daemon is required; a later acquisition reclaims a slot once its owner and its
 recorded child are proven dead.
-A process is proven dead when it is gone, or its PID now names a different process, on
-this host, boot, and PID namespace, or when its slot was recorded during an earlier boot
-of this machine (same host name and machine id, a different boot-session id), so slots
-held when the host went down are reclaimed after a reboot.
-Process identity is the start time in clock ticks since boot on Linux and the kernel’s
-stored start time on macOS, so a wall-clock step never makes a live holder look dead.
-A slot whose directory is empty, or whose `lease.json` is empty or not a JSON object, is
-reclaimed once it is 10 minutes old: this version never publishes such a record, so it
-was left by a writer that died, for example by power loss before the data reached disk.
-A slot whose owner cannot be proven dead (another host, or another PID namespace of the
-current boot), or whose record cannot be read (an I/O or permission error, a symlink, an
-unexpected entry), is never reclaimed automatically.
+Host slots, orchestrator leases, and directory locks judge an owner by one rule, the one
+strif’s `dir_lock` applies to the owners of its locks:
+
+- **Current boot.** An owner is probed by PID and start time only when its record names
+  this host name, machine id, boot-session id, Linux PID namespace, and Linux time
+  namespace, and `/proc` belongs to the reader’s own PID namespace.
+  It is dead when its PID is gone or now names a process that started later.
+  Process identity is the start time in clock ticks since boot on Linux, which is
+  comparable only within one time namespace, and the kernel’s stored start time on
+  macOS, so a wall-clock step never makes a live holder look dead.
+- **Earlier boot.** An owner is dead without a probe when its record names this host
+  name, which must not be generic (`localhost` and its variants), this machine id, and
+  this PID namespace, with a boot-session id other than the current one.
+  So a slot that a host process held when the machine went down is reclaimed after a
+  reboot.
+- Anything else is **unknown**, and an unknown owner is never reclaimed automatically.
+
+The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
+UUID (macOS), never the identifier itself.
+It is derived exactly as strif’s `mkdir_lock` derives its `machine_id`, so both record
+the same value on one machine.
+
+The rule has limits:
+
+- It assumes that machines sharing a slot directory (a home directory on a shared mount,
+  or `METAPROC_AUTH_POOL_LOCK_DIR`) never share both a host name and a machine id.
+  Machines cloned from one image without regenerating `/etc/machine-id` break it: each
+  would take the other’s live slots and locks for leftovers of an earlier boot.
+  Give each clone its own machine id (`systemd-machine-id-setup`) or host name.
+  The orchestrator lease does not rely on this: it takes over a lease from an earlier
+  boot only once the lease’s heartbeat has also expired.
+  A slot has no heartbeat, since its record is written only at acquisition and when a
+  child is recorded, so its age cannot tell a live holder from a dead boot.
+- It assumes that the boot-session id is the kernel’s. A container shown a private boot
+  id that shares the host’s PID namespace would look like an earlier boot; one with its
+  own PID namespace, the usual case, is safe, because the rule requires the same PID
+  namespace.
+- These owners stay unknown after a reboot and need manual cleanup: one on another host;
+  one in a container, whose PID namespace is new after a restart; one on a machine with
+  a generic host name, without a machine id, or whose machine id changed; and one on a
+  platform without an exact boot-session id.
+  An owner in another time namespace than the reader, or seen through a `/proc` mounted
+  from another PID namespace, is unknown too.
+- A slot held by a metaproc v0.7.0 process records no scope fields.
+  It is probed by PID and wall-clock start time, as v0.7.0 did, so a clock step during
+  an upgrade can still make its holder look dead.
+
+A slot whose directory is empty or holds only an unfinished lease temp file, or whose
+`lease.json` is empty, not a JSON object, or without a token, is reclaimed once it is 10
+minutes old: this version never publishes such a record, so it was left by a writer that
+died, for example by power loss before the data reached disk, or a v0.7.0 launcher
+killed while writing its lease.
+A slot whose owner cannot be proven dead, or whose record cannot be read (an I/O or
+permission error, a symlink, an unexpected entry), is never reclaimed automatically.
 `metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator
 reference (Clearing Stuck Host Slots) describes how to remove it.
 Process-tree inspection is supporting evidence only; the slot directory is the
@@ -517,7 +564,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable mutex is strif’s `mkdir_lock` (`mkdir_lock/v1.0`: a directory holding
 `lock_info.json`, with fail-closed dead-owner reclaim; see the
-[strif reference](https://github.com/jlevy/strif/blob/4c49134fa4c8c9c06b35545555cc46a202f2b300/docs/mkdir-lock-reference.md)).
+[strif reference](https://github.com/jlevy/strif/blob/9d196a0d20dcf629292f413aeb412ee1809c0fda/docs/mkdir-lock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

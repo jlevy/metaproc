@@ -1448,11 +1448,14 @@ is eliminated.
 - Fail-closed scoped dead-owner liveness reclamation clears locks left by crashed local
   dispatches, and by dispatches that were running when this machine rebooted, without
   evicting live long-running dispatches by age.
+  The rule, and the cases it cannot prove after a reboot, are those of host slots
+  (`metaproc help arch-runpool`, Host Coordination).
   A lock whose holder cannot be proven dead is never reclaimed: one left by a dispatch
-  that crashed on another host (the shared `METAPROC_AUTH_POOL_LOCK_DIR` setup) or in
-  another PID namespace of the current boot blocks that label until it is removed by
-  hand. The timeout error names the lock directory; confirm the holder process is gone,
-  then delete it.
+  that crashed on another host (the shared `METAPROC_AUTH_POOL_LOCK_DIR` setup), in
+  another PID namespace (a container, even after it restarts with the machine), or on a
+  machine without a machine id or with a generic host name blocks that label until it is
+  removed by hand. The timeout error names the lock directory; confirm the holder process
+  is gone, then delete it.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).

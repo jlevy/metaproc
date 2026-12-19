@@ -2,35 +2,50 @@
 
 Never uses ``os.kill(pid, 0)`` (on Windows, CPython maps signal ``0`` to
 ``CTRL_C_EVENT``). Instead, probes local process liveness strictly through
-``psutil`` after verifying that the recorded owner belongs to the local host,
-boot session, and Linux PID namespace.
+``psutil`` after verifying that the recorded owner belongs to the local scope.
+
+The rule is the one strif's ``dir_lock`` applies to lock owners (``mkdir_lock/v1.0``),
+so locks, orchestrator leases, and host slots judge one owner the same way:
+
+- **Current boot.** A record is judged by PID and start time only when its host
+  name, machine id, boot id, Linux PID namespace, and Linux time namespace all
+  equal this process's, and ``/proc`` belongs to this process's own PID
+  namespace. Anything else is unknown, never dead.
+- **Earlier boot.** A record is proven dead without probing its PID only when its
+  host name equals this host's and is not generic, its machine id is known and
+  equal, its PID namespace matches as above, and both boot ids are exact
+  boot-session UUIDs that differ. Any other boot mismatch is unknown.
 
 Process identity never depends on the current wall clock. On Linux a record
 carries ``start_ticks``, the process start time in clock ticks since boot from
-``/proc/<pid>/stat``, which a clock step cannot change. On macOS the start time
-is the kernel's stored value rather than psutil's clock-adjusted one. Wall-clock
-``create_time`` comparison remains only as the fallback for records and
-platforms that have no clock-independent value.
+``/proc/<pid>/stat``, which a clock step cannot change but which is shown relative
+to the reader's time namespace, so ticks are compared only within one. On macOS
+the start time is the kernel's stored value rather than psutil's clock-adjusted
+one. Wall-clock ``create_time`` comparison remains only as the fallback for
+records and platforms that have no clock-independent value.
 
-A record from an earlier boot of this machine (same host name and machine id,
-a different boot-session UUID) belongs to a process that no longer exists, so it
-is proven dead. Records from another host, another PID namespace of this boot,
-or an unprovable scope stay unknown and are never treated as dead.
+The machine id is never recorded raw (``machine-id(5)`` asks applications not to
+expose it): records hold the first 32 hex digits of HMAC-SHA256 keyed by the
+platform identifier, the same derivation as strif's ``dir_lock``.
+
+Records written by metaproc v0.7.0 carry none of the scope fields. Callers probe
+them leniently (``require_*=False``), as v0.7.0 did, by PID and wall-clock start time.
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
+import hmac
 import math
 import os
 import platform
 import re
 import struct
 import sys
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 
@@ -43,8 +58,20 @@ _GENERIC_HOST_NAMES = frozenset(
 )
 _LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _LINUX_MACHINE_ID_PATHS = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
-_LINUX_MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_LINUX_MACHINE_ID_RE = re.compile(rb"^[0-9a-f]{32}$")
 _LINUX_PIDNS_PATH = "/proc/self/ns/pid"
+_LINUX_TIMENS_PATH = "/proc/self/ns/time"
+_LINUX_SELF_STATUS_PATH = "/proc/self/status"
+# The recorded machine id: an application-specific keyed hash of the platform's machine
+# identifier, never the identifier itself (the construction of systemd's
+# sd_id128_get_machine_app_specific). The key and message are strif's `dir_lock` ones, so
+# a lease, a slot, and a strif lock written on one machine record the same value.
+_MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
+_MACHINE_ID_HEX_CHARS = 32
+_WIN_MACHINE_GUID_KEY = r"SOFTWARE\Microsoft\Cryptography"
+
+OwnerScope = Literal["local", "earlier_boot", "unknown"]
+"""Where a recorded owner ran, as far as this process can tell (see :func:`owner_scope`)."""
 # struct proc_bsdinfo from <sys/proc_info.h>: PROC_PIDTBSDINFO, 136 bytes on arm64 and
 # x86_64, with pbi_status at offset 4 and pbi_start_tvsec/pbi_start_tvusec at 120.
 _MACOS_PROC_PIDTBSDINFO = 3
@@ -63,6 +90,7 @@ class ProcessIdentity:
     create_time: float | None
     machine_id: str | None = None
     start_ticks: int | None = None
+    timens: str | None = None
 
 
 def local_host() -> str:
@@ -139,8 +167,11 @@ def local_boot_id() -> str | None:
     return _cached_boot_id()
 
 
-def _detect_macos_host_uuid() -> str | None:
-    """Read the hardware host UUID with ``gethostuuid(3)``, or ``None``."""
+def _detect_macos_host_uuid() -> bytes | None:
+    """Read the hardware UUID (``IOPlatformUUID``) with ``gethostuuid(3)``, or ``None``.
+
+    Returned as strif does: the uppercase hyphenated UUID, ASCII-encoded.
+    """
     ctypes = _import_ctypes()
     if ctypes is None:
         return None
@@ -158,35 +189,79 @@ def _detect_macos_host_uuid() -> str | None:
         return None
     if raw == bytes(16):
         return None
-    return str(uuid.UUID(bytes=raw))
+    h = raw.hex().upper()
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}".encode("ascii")
 
 
-def _detect_machine_id() -> str | None:
-    """Return a stable per-machine identifier that survives reboots, or ``None``."""
+def _platform_machine_id() -> bytes | None:
+    """Return this machine's platform identifier as read, stripped, or ``None``.
+
+    Linux reads ``/etc/machine-id``, else ``/var/lib/dbus/machine-id``, and skips an
+    uninitialized (empty, ``uninitialized``, or all-zero) value; macOS reads the
+    hardware UUID (``gethostuuid()``) as an uppercase hyphenated UUID; Windows reads
+    ``MachineGuid``. Other platforms return ``None``. These bytes are only ever used as
+    an HMAC key (:func:`hash_machine_id`) and are never recorded.
+    """
     if sys.platform.startswith("linux"):
         for path in _LINUX_MACHINE_ID_PATHS:
             try:
-                value = path.read_text(encoding="utf-8").strip().lower()
+                value = path.read_bytes().strip()
             except OSError:
                 continue
-            if _LINUX_MACHINE_ID_RE.fullmatch(value):
+            if _LINUX_MACHINE_ID_RE.fullmatch(value) and value.strip(b"0"):
                 return value
         return None
     if sys.platform == "darwin":
         return _detect_macos_host_uuid()
+    if sys.platform == "win32":
+        return _detect_windows_machine_guid()
     return None
+
+
+def _detect_windows_machine_guid() -> bytes | None:
+    """Read ``MachineGuid`` from the 64-bit registry view, UTF-8 encoded, or ``None``.
+
+    metaproc does not support Windows; this keeps the derivation identical to strif's on
+    every platform, so the two record the same machine id.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg  # noqa: PLC0415 -- Windows-only module
+
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_MACHINE_GUID_KEY, 0, access) as key:
+            value, _kind = winreg.QueryValueEx(key, "MachineGuid")
+    except ImportError, OSError:
+        return None
+    if isinstance(value, str) and (stripped := value.strip()):
+        return stripped.encode("utf-8")
+    return None
+
+
+def hash_machine_id(platform_id: bytes) -> str:
+    """Return the recorded machine id for a platform identifier.
+
+    The first 32 hex digits of HMAC-SHA256 keyed by *platform_id* over
+    ``strif.mkdir_lock/v1.0 machine_id``: equal identifiers give equal values, and the
+    value does not reveal the identifier.
+    """
+    digest = hmac.digest(platform_id, _MACHINE_ID_HMAC_MESSAGE, hashlib.sha256)
+    return digest.hex()[:_MACHINE_ID_HEX_CHARS]
 
 
 @functools.lru_cache(maxsize=1)
 def _cached_machine_id() -> str | None:
-    return _detect_machine_id()
+    platform_id = _platform_machine_id()
+    return hash_machine_id(platform_id) if platform_id else None
 
 
 def local_machine_id() -> str | None:
-    """Return this machine's stable identifier (cached once per process).
+    """Return this machine's recorded machine id (cached once per process).
 
-    Linux reads ``/etc/machine-id`` (or the D-Bus copy); macOS reads the hardware
-    host UUID. Other platforms, and machines without one, return ``None``.
+    A keyed hash of ``/etc/machine-id`` (or the D-Bus copy) on Linux and of the
+    hardware UUID on macOS (``MachineGuid`` on Windows; see :func:`hash_machine_id`).
+    Other platforms, and machines without an initialized identifier, return ``None``.
     """
     return _cached_machine_id()
 
@@ -214,41 +289,117 @@ def boot_ids_match(recorded: str | None, current: str | None) -> bool:
     return False
 
 
-def is_previous_boot_of_local_machine(
-    *,
-    host: str | None,
-    machine_id: str | None,
-    boot_id: str | None,
-) -> bool:
-    """Return whether a record proves its process ran in an earlier boot of this machine.
+def _is_linux() -> bool:
+    return sys.platform.startswith("linux")
 
-    True only when the recorded host name equals this host's, the recorded machine
-    id equals this machine's (two machines that both have none compare by host name
-    alone), and both boot ids are boot-session UUIDs that differ. Every process of an
-    earlier boot has exited, whatever its PID namespace. ``boot:<int>`` fallback ids
-    are derived from the wall clock, so a mismatch between them proves nothing.
-    Generic host names (``localhost`` and its variants) never qualify, as in strif's
-    ``dir_lock``: unrelated machines share them.
+
+def _nstgid_lists_only(status: str, pid: int) -> bool | None:
+    """Return whether the ``NStgid:`` line of a ``/proc/self/status`` text lists exactly *pid*.
+
+    ``None`` when the line is missing (kernels before 4.1).
     """
-    current_boot = local_boot_id()
-    if not host or host != local_host() or host.lower() in _GENERIC_HOST_NAMES:
+    for line in status.splitlines():
+        if line.startswith("NStgid:"):
+            return line.split()[1:] == [str(pid)]
+    return None
+
+
+def procfs_is_own_pidns() -> bool:
+    """Return whether ``/proc`` was mounted from this process's own PID namespace.
+
+    After ``unshare --pid --fork`` without ``--mount-proc``, or under a bind-mounted
+    host ``/proc``, procfs numbers the processes of another namespace, so
+    ``/proc/<pid>`` (and psutil) describes an unrelated process. ``NStgid:`` in
+    ``/proc/self/status`` lists this process's PID in every namespace from the procfs's
+    own down to ours, so a single entry equal to ``os.getpid()`` means procfs is ours.
+    Kernels without ``NStgid`` fall back to ``readlink("/proc/self")``. Always ``True``
+    off Linux.
+    """
+    if not _is_linux():
+        return True
+    pid = os.getpid()
+    try:
+        with open(_LINUX_SELF_STATUS_PATH, encoding="utf-8", errors="replace") as handle:
+            status = handle.read(1 << 16)
+        own = _nstgid_lists_only(status, pid)
+        return own if own is not None else os.readlink("/proc/self") == str(pid)
+    except OSError:
         return False
-    if machine_id != local_machine_id():
-        return False
-    if boot_id is None or current_boot is None:
-        return False
-    if boot_id.startswith(_BOOT_FALLBACK_PREFIX) or current_boot.startswith(_BOOT_FALLBACK_PREFIX):
-        return False
-    return boot_id != current_boot
 
 
 def local_pidns() -> str | None:
-    """Return the Linux PID namespace symlink target, or ``None`` off Linux."""
+    """Return the Linux PID namespace symlink target, or ``None``.
+
+    ``None`` off Linux, and on Linux when ``/proc`` belongs to another PID namespace
+    (:func:`procfs_is_own_pidns`), since its process table then cannot be used.
+    """
+    if _is_linux() and not procfs_is_own_pidns():
+        return None
     try:
         value = os.readlink(_LINUX_PIDNS_PATH)
     except OSError:
         return None
     return value or None
+
+
+def local_timens() -> str | None:
+    """Return the Linux time namespace symlink target, or ``None``.
+
+    ``None`` off Linux and on kernels without time namespaces (before 5.6). Start
+    ticks in ``/proc/<pid>/stat`` are shown relative to the reader's time namespace,
+    so they are comparable only within one.
+    """
+    if not _is_linux():
+        return None
+    try:
+        value = os.readlink(_LINUX_TIMENS_PATH)
+    except OSError:
+        return None
+    return value or None
+
+
+def _pidns_in_scope(recorded: str | None, current: str | None) -> bool:
+    """Linux needs both PID namespaces known and equal; elsewhere both are ``None``."""
+    if _is_linux():
+        return recorded is not None and current is not None and recorded == current
+    return recorded == current
+
+
+def is_previous_boot_of_local_machine(
+    *,
+    host: str | None,
+    machine_id: str | None,
+    boot_id: str | None,
+    pidns: str | None,
+) -> bool:
+    """Return whether a record proves its process ran in an earlier boot of this machine.
+
+    True only when the recorded host name equals this host's and is not generic
+    (``localhost`` and its variants, which unrelated machines share), the recorded
+    machine id is known and equals this machine's, the recorded PID namespace matches
+    this process's as in the current-boot scope, and both boot ids are boot-session
+    UUIDs that differ. ``boot:<int>`` fallback ids are derived from the wall clock, so
+    a mismatch between them proves nothing. This is strif ``dir_lock``'s earlier-boot
+    rule.
+
+    The rule assumes that machines sharing a run, lock, or slot directory do not share
+    both a host name and a machine id (images cloned without regenerating
+    ``/etc/machine-id``), and that the boot id is the kernel's: a container shown a
+    private boot id in the host's PID namespace would look like an earlier boot.
+    """
+    if not host or host != local_host() or host.lower() in _GENERIC_HOST_NAMES:
+        return False
+    current_machine = local_machine_id()
+    if machine_id is None or current_machine is None or machine_id != current_machine:
+        return False
+    if not _pidns_in_scope(pidns, local_pidns()):
+        return False
+    current_boot = local_boot_id()
+    if boot_id is None or current_boot is None:
+        return False
+    if boot_id.startswith(_BOOT_FALLBACK_PREFIX) or current_boot.startswith(_BOOT_FALLBACK_PREFIX):
+        return False
+    return boot_id != current_boot
 
 
 def parse_pid(value: object) -> int | None:
@@ -308,9 +459,11 @@ def _parse_linux_start_ticks(raw: str) -> int | None:
 def process_start_ticks(pid: int | None) -> int | None:
     """Return a process's start time in clock ticks since boot (Linux only), or ``None``.
 
-    The value comes from ``/proc/<pid>/stat`` and never changes for the life of the
-    process, unlike ``psutil.Process.create_time()``, which adds the current
-    ``btime`` and so moves when the wall clock is stepped.
+    The value comes from ``/proc/<pid>/stat``. Within one time namespace it never
+    changes for the life of the process, unlike ``psutil.Process.create_time()``,
+    which adds the current ``btime`` and so moves when the wall clock is stepped. It
+    is shown relative to the reader's time namespace (a boottime offset shifts it), so
+    values read in different time namespaces are not comparable (:func:`local_timens`).
     """
     if pid is None or isinstance(pid, bool) or pid <= 0:
         return None
@@ -387,16 +540,29 @@ def process_create_time(pid: int | None) -> float | None:
 
 
 def current_process_identity() -> ProcessIdentity:
-    """Capture the current process's scoped ownership identity."""
+    """Capture the current process's scoped ownership identity.
+
+    Where ``/proc`` belongs to another PID namespace (:func:`procfs_is_own_pidns`), the
+    PID namespace and start identity read from it would describe another process, so
+    they are recorded as ``None`` and every reader treats the owner as unknown.
+    """
     pid = os.getpid()
+    pidns: str | None = None
+    create_time: float | None = None
+    start_ticks: int | None = None
+    if procfs_is_own_pidns():
+        pidns = local_pidns()
+        create_time = process_create_time(pid)
+        start_ticks = process_start_ticks(pid)
     return ProcessIdentity(
         host=local_host(),
         boot_id=local_boot_id(),
-        pidns=local_pidns(),
+        pidns=pidns,
         pid=pid,
-        create_time=process_create_time(pid),
+        create_time=create_time,
         machine_id=local_machine_id(),
-        start_ticks=process_start_ticks(pid),
+        start_ticks=start_ticks,
+        timens=local_timens(),
     )
 
 
@@ -405,16 +571,22 @@ def process_identity_matches(
     *,
     create_time: object = None,
     start_ticks: object = None,
+    require_evidence: bool = False,
 ) -> bool | None:
     """Compare a recorded start identity with the process that now holds *pid*.
 
-    Returns ``True`` when the identity matches (or nothing was recorded to compare),
-    ``False`` when a later process has reused *pid*, and ``None`` when the record
-    cannot belong to any process that held *pid*: a recorded start later than the
-    live process's start, which only a corrupt record can produce.
+    Returns ``True`` when the identity matches, ``False`` when a later process has
+    reused *pid* (the recorded start is earlier than the live process's), and
+    ``None`` when the record cannot belong to any process that held *pid*: a recorded
+    start later than the live process's start, which only a corrupt or foreign record
+    can produce.
 
-    ``start_ticks`` is compared exactly when both sides have it. Otherwise
-    ``create_time`` is compared within :data:`PROCESS_CREATE_TIME_TOLERANCE_S`.
+    ``start_ticks`` is compared exactly when both sides have it; callers pass it only
+    when it was recorded in this process's time namespace. Otherwise ``create_time``
+    is compared with a tolerance of :data:`PROCESS_CREATE_TIME_TOLERANCE_S` in each
+    direction. When nothing can be compared (no recorded start, or the live start
+    cannot be read), the result is ``True``, or ``None`` with *require_evidence*, for
+    callers that may act only on a verified identity, such as ``metaproc kill``.
     """
     expected_ticks = parse_start_ticks(start_ticks)
     if expected_ticks is not None:
@@ -426,12 +598,14 @@ def process_identity_matches(
     expected_create_time = parse_float(create_time)
     if expected_create_time is not None:
         actual_create_time = process_create_time(pid)
-        if (
-            actual_create_time is not None
-            and abs(actual_create_time - expected_create_time) > PROCESS_CREATE_TIME_TOLERANCE_S
-        ):
-            return False
-    return True
+        if actual_create_time is not None:
+            delta = actual_create_time - expected_create_time
+            if delta > PROCESS_CREATE_TIME_TOLERANCE_S:
+                return False
+            if delta < -PROCESS_CREATE_TIME_TOLERANCE_S:
+                return None
+            return True
+    return None if require_evidence else True
 
 
 def probe_local_pid(
@@ -473,6 +647,65 @@ def is_local_pid_alive(
     return probe_local_pid(pid, create_time=create_time, start_ticks=start_ticks) is not False
 
 
+def owner_scope(
+    *,
+    host: str | None,
+    machine_id: str | None = None,
+    boot_id: str | None = None,
+    pidns: str | None = None,
+    timens: str | None = None,
+    require_host: bool = True,
+    require_boot_id: bool = True,
+    require_pidns: bool = True,
+) -> OwnerScope:
+    """Return where a recorded owner ran, as far as this process can tell.
+
+    - ``"local"``: this host, machine, boot, PID namespace, and time namespace, with
+      ``/proc`` belonging to this process's PID namespace, so the owner's PID and start
+      time can be probed here.
+    - ``"earlier_boot"``: an earlier boot of this machine
+      (:func:`is_previous_boot_of_local_machine`); the owner cannot still be running.
+    - ``"unknown"``: anything else, including a foreign ``/proc``.
+
+    Strict scope (the default) needs every field recorded: a missing or different
+    host, machine id, boot id, PID namespace, or time namespace is unknown (machine
+    id and time namespace may both be ``None`` where the platform has none). Records
+    written by metaproc v0.7.0 carry no scope fields; callers probe them with
+    ``require_boot_id=False, require_pidns=False`` (and, for slots,
+    ``require_host=False``), which compares only the fields that were recorded.
+    """
+    if host:
+        if host != local_host():
+            return "unknown"
+    elif require_host:
+        return "unknown"
+
+    if _is_linux() and not procfs_is_own_pidns():
+        return "unknown"
+
+    if (machine_id is not None or require_boot_id) and machine_id != local_machine_id():
+        return "unknown"
+
+    current_pidns = local_pidns()
+    if pidns is not None or require_pidns:
+        if not _pidns_in_scope(pidns, current_pidns):
+            return "unknown"
+
+    current_boot = local_boot_id()
+    if boot_id is not None:
+        if not boot_ids_match(boot_id, current_boot):
+            earlier = is_previous_boot_of_local_machine(
+                host=host, machine_id=machine_id, boot_id=boot_id, pidns=pidns
+            )
+            return "earlier_boot" if earlier else "unknown"
+    elif require_boot_id:
+        return "unknown"
+
+    if (timens is not None or require_pidns) and timens != local_timens():
+        return "unknown"
+    return "local"
+
+
 def probe_process_liveness(
     *,
     pid: object,
@@ -482,52 +715,51 @@ def probe_process_liveness(
     create_time: float | None = None,
     machine_id: str | None = None,
     start_ticks: object = None,
+    timens: str | None = None,
     require_host: bool = True,
     require_boot_id: bool = True,
     require_pidns: bool = True,
+    earlier_boot_proves_dead: bool = True,
 ) -> bool | None:
     """Probe whether a recorded process is alive within the local scope.
 
-    By default, strict scope checks fail closed (returning ``None``) whenever
-    *host*, *boot_id* (when :func:`local_boot_id` is available), or *pidns*
-    (when :func:`local_pidns` is available on Linux) is missing or does not
-    match the local scope. Callers reading legacy v1 records that predate
-    boot/pidns metadata may pass ``require_boot_id=False, require_pidns=False``.
+    The scope rules are those of :func:`owner_scope`. Within the local scope the PID is
+    probed with the recorded start identity; ``start_ticks`` is used only when the
+    record's time namespace was compared (strict scope, or a recorded *timens*),
+    otherwise ``create_time``.
 
     Returns:
         - ``True`` when the process matches local scope and is alive (or fails
           closed on ``AccessDenied``).
         - ``False`` when the process is proven dead: it matches local scope and is
           gone or its PID was reused, or the record comes from an earlier boot of
-          this machine (:func:`is_previous_boot_of_local_machine`).
-        - ``None`` ("unknown", never "dead") when host, boot session, or PID
-          namespace is missing (under strict scope) or mismatches local scope
-          without proving an earlier boot, or when *pid* is not a positive
-          integer.
+          this machine (unless *earlier_boot_proves_dead* is ``False``, for callers
+          that want other evidence first, such as a stale lease heartbeat).
+        - ``None`` ("unknown", never "dead") when the scope is unknown, when the
+          recorded start is later than the live process's, or when *pid* is not a
+          positive integer.
     """
-    if host:
-        if host != local_host():
-            return None
-    elif require_host:
-        return None
-
-    current_boot = local_boot_id()
-    if boot_id is not None:
-        if not boot_ids_match(boot_id, current_boot):
-            if is_previous_boot_of_local_machine(host=host, machine_id=machine_id, boot_id=boot_id):
-                return False
-            return None
-    elif require_boot_id and current_boot is not None:
-        return None
-
-    current_pidns = local_pidns()
-    if pidns is not None:
-        if current_pidns is None or pidns != current_pidns:
-            return None
-    elif require_pidns and (sys.platform.startswith("linux") or current_pidns is not None):
+    scope = owner_scope(
+        host=host,
+        machine_id=machine_id,
+        boot_id=boot_id,
+        pidns=pidns,
+        timens=timens,
+        require_host=require_host,
+        require_boot_id=require_boot_id,
+        require_pidns=require_pidns,
+    )
+    if scope == "earlier_boot":
+        return False if earlier_boot_proves_dead else None
+    if scope == "unknown":
         return None
 
     parsed_pid = parse_pid(pid) if isinstance(pid, int) else None
     if parsed_pid is None:
         return None
-    return probe_local_pid(parsed_pid, create_time=create_time, start_ticks=start_ticks)
+    ticks_comparable = require_pidns or timens is not None
+    return probe_local_pid(
+        parsed_pid,
+        create_time=create_time,
+        start_ticks=start_ticks if ticks_comparable else None,
+    )

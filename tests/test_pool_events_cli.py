@@ -217,6 +217,7 @@ def test_pool_host_slots_lists_disk_backed_leases(tmp_path: Path) -> None:
                 "limit": 8,
                 "label": "ticker=TEST",
                 "pool_id": "pool-test",
+                "token": "0123456789abcdef0123456789abcdef",
                 "owner_pid": current_pid,
                 "owner_create_time": psutil.Process(current_pid).create_time(),
                 "child_pid": None,
@@ -236,6 +237,18 @@ def test_pool_host_slots_lists_disk_backed_leases(tmp_path: Path) -> None:
     assert data[0]["label"] == "ticker=TEST"
     assert data[0]["status"] == "alive"
     assert data[0]["owner_alive"] is True
+
+
+def test_pool_host_slots_says_which_unreadable_slots_are_reclaimed(tmp_path: Path) -> None:
+    """Review D4: the hint matches the gate, which reclaims torn records after a grace."""
+    (tmp_path / "local-agents" / "slot-0").mkdir(parents=True)
+
+    result = runner.invoke(app, ["pool", "host-slots", "--root-dir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "status=unreadable" in result.output
+    assert "never reclaimed" not in result.output
+    assert "unless the record is empty or torn (reclaimed after 10m)" in result.output
 
 
 def test_pool_events_summarizes_pressure_swap_levels(tmp_path: Path) -> None:

@@ -28,7 +28,7 @@ from strif import (
 from metaproc.adapters import gemini_cli
 from metaproc.commands import resume_daemon
 from metaproc.dispatch import credential_pool, slot_coordinator
-from metaproc.io import claimed_items, orchestrator_lease, overrides
+from metaproc.io import claimed_items, orchestrator_lease, overrides, process_liveness
 from tests.crashed_lock_holder import crash_lock_holder
 
 
@@ -52,6 +52,22 @@ def test_held_lock_names_its_holder_and_release_leaves_parent_empty(tmp_path: Pa
         assert record["owner"]["pid"] == os.getpid()
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_lock_owner_scope_matches_metaprocs_lease_and_slot_owner_scope(tmp_path: Path) -> None:
+    """strif's lock and metaproc's lease and slot records judge one liveness scope."""
+    lock_path = tmp_path / "resource.lock"
+    ident = process_liveness.current_process_identity()
+
+    with mkdir_lock(lock_path):
+        owner = json.loads((lock_path / LOCK_INFO_FILE_NAME).read_text(encoding="utf-8"))["owner"]
+
+    assert owner["host"] == ident.host
+    assert owner["machine_id"] == ident.machine_id
+    assert owner["boot_id"] == ident.boot_id
+    assert owner["pidns"] == ident.pidns
+    assert owner["timens"] == ident.timens
+    assert owner["start_ticks"] == ident.start_ticks
 
 
 def test_missing_parent_fails_unless_make_parents(tmp_path: Path) -> None:
