@@ -504,7 +504,9 @@ def test_live_holder_seen_from_another_time_namespace_is_not_reclaimed(
     live_ticks = ml._process_identity_times(os.getpid())[1]
     if live_ticks is None:
         pytest.skip("no start ticks on this platform")
-    record.update(pid=os.getpid(), start_ticks=live_ticks - 100_000, timens="time:[1]")
+    # A strictly earlier start, as a reader with a smaller boot-time offset sees it. Kept
+    # non-negative: a CI runner may start the tests minutes after it boots.
+    record.update(pid=os.getpid(), start_ticks=live_ticks // 2, timens="time:[1]")
     _write_owner_record(lock_path, record)
     assert ml._probe_owner_liveness(record) is None
     with pytest.raises(LockTimeoutError):

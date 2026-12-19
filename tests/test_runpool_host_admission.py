@@ -1969,11 +1969,13 @@ def test_live_slot_holder_seen_from_another_time_namespace_is_not_reclaimed(
     gate.record_child(lease, child_pid=os.getpid(), external_id=None, backend="local")
     payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
     assert payload["owner_timens"] == current_process_identity().timens
-    # What a holder in a time namespace 1000 s behind this one records.
+    # What a holder in a time namespace with a smaller boot-time offset records: a
+    # strictly earlier start, kept non-negative because a CI runner may start the tests
+    # minutes after it boots.
     payload.update(
         owner_timens="time:[1]",
-        owner_start_ticks=ticks - 100_000,
-        child_start_ticks=ticks - 100_000,
+        owner_start_ticks=ticks // 2,
+        child_start_ticks=ticks // 2,
     )
     lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
     try:
@@ -2104,7 +2106,7 @@ def test_guard_from_another_time_namespace_keeps_blocking(tmp_path: Path) -> Non
     namespace_dir, slot_dir = _guard_namespace(tmp_path)
     guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-other-timens")
     guard = json.loads(guard_path.read_text(encoding="utf-8"))
-    guard.update(timens="time:[1]", start_ticks=ticks - 100_000)
+    guard.update(timens="time:[1]", start_ticks=ticks // 2)
     guard_path.write_text(json.dumps(guard), encoding="utf-8")
     blocked, _block_all = ha._scan_slot_reclaim_guards(namespace_dir)
     assert blocked == {"tok-other-timens"}
