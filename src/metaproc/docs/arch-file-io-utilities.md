@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: File I/O Utilities (`metaproc.io`)
 
-**Date:** 2026-07-26 (last updated 2026-12-14) **Status:** Approved
+**Date:** 2026-07-26 (last updated 2026-12-19) **Status:** Approved
 
 `metaproc.io` is the curated public import surface for downstream callers and shared
 internal use. Every helper documented here is importable directly from `metaproc.io`:
@@ -63,9 +63,8 @@ renderer are local implementations.
 | `TemplateRenderError` | `metaproc.io.templating` | Error raised for missing or unused strict template values |
 
 Typed envelope helpers (`load_frontmatter_typed`, `load_yaml_typed`), scoped process
-liveness (`metaproc.io.process_liveness`), directory-backed locking
-(`metaproc.io.mkdir_lock`), and state-file helpers in `metaproc.io.state_io`,
-`metaproc.io.dispatch_manifest`, `metaproc.io.claimed_items`,
+liveness (`metaproc.io.process_liveness`), and state-file helpers in
+`metaproc.io.state_io`, `metaproc.io.dispatch_manifest`, `metaproc.io.claimed_items`,
 `metaproc.io.orchestrator_lease`, `metaproc.io.overrides` stay on their submodules.
 Callers that need those specialized contracts import them directly from their owning
 module.
@@ -88,7 +87,7 @@ module.
 | Write a credential or any owner-only file | `metaproc.io.write_secret_text(path, text)` |
 | Copy a file or tree into a published location | `metaproc.io.copyfile_atomic` / `copytree_atomic` |
 | Private scratch file with no published destination | `metaproc.io.temp_output_file()` |
-| Create-only claim (lock, lease, slot) | `metaproc.io.mkdir_lock.acquire_mkdir_lock` |
+| Exclusive cross-process lock | `strif.mkdir_lock` (see [Directory Locks](#directory-locks)) |
 | Scoped cross-host process liveness probe | `metaproc.io.process_liveness.probe_process_liveness` |
 | Iterate JSONL records as dicts (plain or compressed) | `metaproc.io.iter_jsonl_objects(path)` |
 | Iterate JSONL with line numbers (plain or compressed) | `metaproc.io.iter_jsonl_records(path)` |
@@ -111,7 +110,7 @@ helper expresses each one here.
 | Contract | What a reader may observe | Helper |
 | --- | --- | --- |
 | **Publish, replacement allowed** | No file, the old contents, or the complete new contents | `atomic_write_text`, `atomic_write_bytes`, `atomic_output_file`, `write_yaml_file`, `fmf_write`, `write_secret_text` |
-| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new entry appears in one step | `mkdir_lock.acquire_mkdir_lock` for exclusive directory locks (stages `owner.json`, commits via 1-syscall `os.rename`); no general single-file helper is exported here |
+| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new entry appears in one step | `strif.mkdir_lock` / `strif.acquire_mkdir_lock` for exclusive directory locks (stages `lock_info.json`, publishes it with one `os.rename`); no general single-file helper is exported here |
 | **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `path.open("x")` for files |
 | **Append** | Records accumulate; concurrent writers do not race on the file position | `path.open("a")` |
 | **Live stream** | Output as the producer writes it, incomplete by design | `path.open("w")` handed to a subprocess or a tailing reader |
@@ -126,16 +125,6 @@ Exclusive creation is a separate contract: `open("x")` prevents overwriting an e
 file, but exposes the new name before its contents are written.
 It is suitable for claims whose readers already handle incomplete initialization, not
 for publishing a completed document atomically.
-
-**Directory lock cutover note (`mkdir_lock`):** `acquire_mkdir_lock` stages a populated
-directory containing `owner.json` and commits it to `lock_path` via a single `os.rename`
-syscall.
-Because POSIX `rename(non_empty_dir, empty_dir)` atomically replaces an existing
-**empty** directory, this protocol requires exclusive ownership of `lock_path` and is
-**not rolling-upgrade compatible** with pre-v2 processes that still acquire locks via
-bare `os.mkdir(lock_path)`. Drain or cut over workers together when upgrading
-shared-filesystem deployments (such as NFS or Filestore) rather than running pre-v2 and
-v2 `metaproc` binaries concurrently against the same lock directories.
 
 Routing an append or a live stream through replacement **weakens** it.
 An append forced through replace-the-whole-file has to read and rewrite the file, which
@@ -178,6 +167,59 @@ Do not pass `backup_suffix` for anything a reader polls.
 Strif moves the old destination to the backup before installing the new one, so the
 destination is briefly absent, and `status.yaml`, `process-status.yaml`,
 `runpool-status.yaml`, the orchestrator lease and the kill sentinel are all polled.
+
+## Directory Locks
+
+Metaproc’s cross-process locks are strif’s `mkdir_lock`, imported from `strif` at each
+call site; metaproc does not wrap them.
+An acquire stages `<lock>/lock_info.json` (format `mkdir_lock/v1.0`, naming the holder’s
+host, PID and token) in a sibling `.<name>.locktmp/` directory and publishes it to the
+lock path with one `os.rename`. A release or a dead-owner reclaim moves the lock aside
+first, so a normal release leaves nothing behind.
+The
+[strif reference](https://github.com/jlevy/strif/blob/4c49134fa4c8c9c06b35545555cc46a202f2b300/docs/mkdir-lock-reference.md)
+specifies the format, the protocol, the liveness rules and operator recovery.
+
+| Lock | Location | Parent created on demand |
+| --- | --- | --- |
+| Local credential pool | `.credentials.lock` beside `~/.metaproc/credentials.json` | yes |
+| Vehicle B label | `~/.metaproc/auth-pool/locks/<adapter>/<label>.lock`, or under `METAPROC_AUTH_POOL_LOCK_DIR` | yes |
+| Run overrides | `<run>/.state/.overrides.lock` | yes |
+| Orchestrator lease mutation | `<run>/.state/orchestrator-lease.lock` | yes |
+| Fan-out claims | `<run>/.state/steps/<step>/.claim.lock` | yes |
+| Resume checkpoint | `<run>/.state/retry_later.yaml.lock` | no: a removed run is skipped |
+| Gemini workspace settings | `<workspace>/.gemini/.metaproc-settings.lock` | no: created just before |
+
+A holder proven dead on the same host, boot and PID namespace is reclaimed
+automatically. Anything else fails closed: a waiter times out with `LockTimeoutError`,
+whose message and `holder_token` name the holder.
+When a `with mkdir_lock(...)` block exits normally but the lock was released or
+reclaimed by another process meanwhile, the block raises `LockLostError`, since the
+critical section may not have been exclusive; a release that fails raises `OSError`. The
+Vehicle B label lock and the resume daemon release outside a `with` block and log both
+cases instead, so teardown and the daemon’s next scan still run.
+
+**Recovering a lock whose holder cannot be proven dead** (a holder on another host, a
+preempted VM, a restarted container): confirm that the holder process named in
+`<lock>/lock_info.json` or in the timeout message is gone, then call
+`strif.release_mkdir_lock(lock_path, token="<token>")`. A wrong or stale token releases
+nothing.
+Never `rm -r` a lock directory: an empty directory at a lock path is replaced by
+the next acquirer, and a directory that changed hands after you looked is a successor’s
+lock.
+
+**Upgrading from v0.7.0 is not rolling.** Metaproc v0.7.0 and earlier hold a lock as a
+bare empty directory, and the two formats do not exclude each other: on POSIX an
+upgraded process takes a live v0.7.0 holder’s empty directory at once, and a v0.7.0
+process waiting on a new-format lock older than 60 seconds cannot remove it and
+busy-spins, even past its own timeout.
+Stop every Metaproc process that shares any location above (orchestrators, workers and
+`metaproc resume-daemon`, on every host that mounts the directory), then upgrade them
+together. An empty lock directory left by v0.7.0 needs no cleanup: the next acquire
+replaces it. A lock directory holding anything other than a valid `lock_info.json` is
+never reclaimed or pruned automatically; while no Metaproc process is running, remove it
+together with any `.<name>.locktmp/`, `.<name>.stage-*`, `.<name>.stale-*`,
+`.<name>.clean-*` or `.<name>.guard-*` entries beside it.
 
 ## Compressed Artifacts
 
@@ -284,7 +326,8 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/compression.py`
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
-- [`strif`](https://github.com/jlevy/strif)
+- [`strif`](https://github.com/jlevy/strif) and its
+  [directory lock reference](https://github.com/jlevy/strif/blob/4c49134fa4c8c9c06b35545555cc46a202f2b300/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

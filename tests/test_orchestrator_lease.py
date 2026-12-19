@@ -20,11 +20,17 @@ from unittest.mock import patch
 
 import psutil
 import pytest
-from strif import atomic_output_file
+from strif import (
+    LOCK_INFO_FILE_NAME,
+    LockLostError,
+    MkdirLock,
+    acquire_mkdir_lock,
+    atomic_output_file,
+    release_mkdir_lock,
+)
 
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
-from metaproc.io.mkdir_lock import OWNER_FILE_NAME, release_mkdir_lock
 from metaproc.io.orchestrator_lease import (
     STALE_THRESHOLD_S,
     LeaseHeartbeat,
@@ -43,11 +49,14 @@ from metaproc.io.orchestrator_lease import (
 )
 from metaproc.io.process_liveness import local_boot_id, local_pidns
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
+from tests.crashed_lock_holder import crash_lock_holder
 
 
-def _write_owner_dir(lock_path: Path, payload: dict[str, object]) -> None:
-    lock_path.mkdir(parents=True, exist_ok=True)
-    (lock_path / OWNER_FILE_NAME).write_text(json.dumps(payload), encoding="utf-8")
+def _held_token(lock_path: Path) -> str:
+    """Return the token of the acquisition holding *lock_path*, as an operator reads it."""
+    token = json.loads((lock_path / LOCK_INFO_FILE_NAME).read_text(encoding="utf-8"))["token"]
+    assert isinstance(token, str)
+    return token
 
 
 class TestAcquireLease:
@@ -196,45 +205,28 @@ class TestAcquireLease:
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
-            assert (lock_path / OWNER_FILE_NAME).is_file()
+            assert (lock_path / LOCK_INFO_FILE_NAME).is_file()
             assert not lock_path.with_name(f"{lock_path.name}.owner.yaml").exists()
 
         assert not lock_path.exists()
 
-    def test_lease_write_lock_does_not_release_foreign_owner(self, tmp_path: Path) -> None:
+    def test_lease_write_lock_does_not_release_successor_and_reports_loss(
+        self, tmp_path: Path
+    ) -> None:
         lock_path = _lease_lock_path(tmp_path)
 
-        with _LeaseWriteLock(tmp_path):
-            _write_owner_dir(
-                lock_path,
-                {
-                    "version": 1,
-                    "host": platform.node(),
-                    "boot_id": local_boot_id(),
-                    "pidns": local_pidns(),
-                    "pid": os.getpid(),
-                    "token": "foreign-owner",
-                },
-            )
+        successors: list[MkdirLock] = []
+        with pytest.raises(LockLostError), _LeaseWriteLock(tmp_path):
+            # An operator releases this acquisition and another holder takes the lock.
+            assert release_mkdir_lock(lock_path, token=_held_token(lock_path)) is True
+            successors.append(acquire_mkdir_lock(lock_path, timeout=0))
 
         assert lock_path.is_dir()
-        assert release_mkdir_lock(lock_path) is True
+        assert [successor.release() for successor in successors] == [True]
 
     def test_lease_write_lock_reclaims_dead_same_host_owner(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        _write_owner_dir(
-            lock_path,
-            {
-                "version": 1,
-                "host": platform.node(),
-                "boot_id": local_boot_id(),
-                "pidns": local_pidns(),
-                "pid": 2147483647,
-                "token": "dead-owner",
-            },
-        )
+        crash_lock_holder(lock_path)
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
@@ -245,33 +237,22 @@ class TestAcquireLease:
         self, tmp_path: Path
     ) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        _write_owner_dir(
-            lock_path,
-            {
-                "version": 1,
-                "host": platform.node(),
-                "boot_id": local_boot_id(),
-                "pidns": local_pidns(),
-                "pid": os.getpid(),
-                "create_time": psutil.Process(os.getpid()).create_time(),
-                "token": "live-owner",
-            },
-        )
+        holder = acquire_mkdir_lock(lock_path, make_parents=True)
         old = time.time() - 3600
         os.utime(lock_path, (old, old))
 
-        with (
-            patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
-            patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
-            pytest.raises(CLIError, match="Timed out waiting for lease lock"),
-        ):
-            with _LeaseWriteLock(tmp_path):
-                pass
+        try:
+            with (
+                patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
+                patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
+                pytest.raises(CLIError, match="Timed out waiting for lease lock"),
+            ):
+                with _LeaseWriteLock(tmp_path):
+                    pass
 
-        assert lock_path.is_dir()
-        assert release_mkdir_lock(lock_path) is True
+            assert lock_path.is_dir()
+        finally:
+            assert holder.release() is True
 
 
 class TestUpdateHeartbeat:
@@ -520,20 +501,7 @@ class TestLeaseHeartbeat:
         self, tmp_path: Path
     ) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        _write_owner_dir(
-            lock_path,
-            {
-                "version": 1,
-                "host": platform.node(),
-                "boot_id": local_boot_id(),
-                "pidns": local_pidns(),
-                "pid": os.getpid(),
-                "create_time": psutil.Process(os.getpid()).create_time(),
-                "token": "visible-holder-tok",
-            },
-        )
+        holder = acquire_mkdir_lock(lock_path, make_parents=True)
         try:
             with (
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
@@ -544,10 +512,10 @@ class TestLeaseHeartbeat:
                     pass
             msg = str(exc_info.value)
             assert f"pid={os.getpid()}" in msg
-            assert f"host={platform.node()}" in msg
-            assert "token=visible-holder-tok" in msg
+            assert f"host={platform.node()!r}" in msg
+            assert f"token={holder.token}" in msg
         finally:
-            assert release_mkdir_lock(lock_path) is True
+            assert holder.release() is True
 
     def test_v2_lease_missing_boot_id_or_pidns_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

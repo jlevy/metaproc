@@ -875,7 +875,7 @@ hydration). Labels are operator-chosen (`laptop`, `home`, `work`, …) and must 
   stale-label/new-blob mismatch.
 - **`--backend local`** (default on laptop): single file at
   `~/.metaproc/credentials.json` (0600, parent 0700). etag is `<mtime_ns>:<size>`. All
-  writes via `strif.atomic_output_file`; CAS window guarded by `metaproc.io.mkdir_lock`
+  writes via `strif.atomic_output_file`; CAS window guarded by `strif.mkdir_lock`
   (NFS-safe). Unlike GCP, the local backend keeps the full lease holder string in state
   for debugging.
 

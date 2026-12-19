@@ -14,7 +14,7 @@ Coverage:
 - teardown releases the lock so the next V-B acquire on the same
   label proceeds.
 - A second V-B acquire while the first lease is still held times out
-  with a clear MkdirLockTimeoutError.
+  with a clear LockTimeoutError.
 - Materialize-failure releases the lock so the label isn't stuck
   blocked on a half-bootstrapped lease.
 - Different V-B labels do not block each other (lock is per-label).
@@ -22,7 +22,7 @@ Coverage:
 
 from __future__ import annotations
 
-import json
+import logging
 import os
 import platform
 import time
@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from strif import LockTimeoutError, acquire_mkdir_lock, release_mkdir_lock
 
 from metaproc.adapters.base import AuthFailureClassification
 from metaproc.dispatch.credential_pool import (
@@ -46,13 +47,7 @@ from metaproc.dispatch.slot_coordinator import (
     SlotCoordinator,
     vehicle_b_label_lock_path,
 )
-from metaproc.io.mkdir_lock import (
-    OWNER_FILE_NAME,
-    MkdirLockTimeoutError,
-    acquire_mkdir_lock,
-    release_mkdir_lock,
-)
-from metaproc.io.process_liveness import local_boot_id, local_pidns
+from tests.crashed_lock_holder import crash_lock_holder
 
 
 @dataclass
@@ -315,7 +310,7 @@ class TestVehicleBLockBlocksParallel:
         self, coord: tuple[SlotCoordinator, _InMemoryPool, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Two items on the same V-B label, first lease still in flight:
-        # second acquire times out with a MkdirLockTimeoutError.
+        # second acquire times out with a LockTimeoutError.
         monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_TIMEOUT_S", "0")
 
         c, _pool, runs_dir = coord
@@ -331,7 +326,7 @@ class TestVehicleBLockBlocksParallel:
         )
         assert l1 is not None
         try:
-            with pytest.raises(MkdirLockTimeoutError, match="V-B safe-mode"):
+            with pytest.raises(LockTimeoutError, match="V-B safe-mode"):
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -406,7 +401,9 @@ class TestVehicleBLockReleasedOnMaterializeFailure:
 
 class TestVehicleBLockHardening:
     def test_displaced_lease_teardown_cannot_release_successor_lock(
-        self, coord: tuple[SlotCoordinator, _InMemoryPool, Path]
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         c, _pool, runs_dir = coord
         strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
@@ -423,12 +420,15 @@ class TestVehicleBLockHardening:
         assert lease1.label_lock_path is not None
         assert lease1.label_lock_lease is not None
 
-        # Simulate eviction and replacement by another holder on the same lock path.
-        assert release_mkdir_lock(lease1.label_lock_path) is True
+        # An operator releases the lock by token and another holder takes it.
+        token = lease1.label_lock_lease.token
+        assert release_mkdir_lock(lease1.label_lock_path, token=token) is True
         successor = acquire_mkdir_lock(lease1.label_lock_path, timeout=0.1)
         try:
-            c.teardown(lease1, failure=None)
+            with caplog.at_level(logging.WARNING, logger="metaproc.dispatch.slot_coordinator"):
+                c.teardown(lease1, failure=None)
             assert lease1.label_lock_path.is_dir(), "teardown deleted successor's V-B lock"
+            assert any("no longer held at release" in r.getMessage() for r in caplog.records)
         finally:
             assert successor.release() is True
 
@@ -455,7 +455,7 @@ class TestVehicleBLockHardening:
             # Backdate lock dir by 30 minutes (> old 600s stale_after): live holder must stay locked.
             old = time.time() - 1800
             os.utime(lease1.label_lock_path, (old, old))
-            with pytest.raises(MkdirLockTimeoutError, match="V-B safe-mode"):
+            with pytest.raises(LockTimeoutError, match="V-B safe-mode"):
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -470,21 +470,7 @@ class TestVehicleBLockHardening:
 
         # Dead same-host owner IS reclaimed immediately under fail-closed reclaim_dead=True.
         lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
-        lock_path.mkdir(parents=True)
-        (lock_path / OWNER_FILE_NAME).write_text(
-            json.dumps(
-                {
-                    "version": 2,
-                    "token": "dead-vb-owner",
-                    "host": platform.node(),
-                    "boot_id": local_boot_id(),
-                    "pidns": local_pidns(),
-                    "pid": 2147483647,
-                    "create_time": 1.0,
-                }
-            ),
-            encoding="utf-8",
-        )
+        crash_lock_holder(lock_path)
         lease2 = c.acquire_slot(
             "claude-code-cli",
             runs_dir=runs_dir,
@@ -517,7 +503,7 @@ class TestVehicleBLockHardening:
         )
         assert lease1 is not None
         try:
-            with pytest.raises(MkdirLockTimeoutError) as exc_info:
+            with pytest.raises(LockTimeoutError) as exc_info:
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -530,7 +516,7 @@ class TestVehicleBLockHardening:
             msg = str(exc_info.value)
             assert "V-B safe-mode:" in msg
             assert f"pid={os.getpid()}" in msg
-            assert f"host={platform.node()}" in msg
+            assert f"host={platform.node()!r}" in msg
             assert "token=" in msg
         finally:
             c.teardown(lease1, failure=None)

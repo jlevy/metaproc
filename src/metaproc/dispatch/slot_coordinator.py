@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
-from strif import atomic_output_file
+from strif import LockTimeoutError, MkdirLock, acquire_mkdir_lock, atomic_output_file
 
 from metaproc.adapters.base import (
     AuthCapableCliAdapter,
@@ -74,12 +74,6 @@ from metaproc.dispatch.credential_pool import (
 )
 from metaproc.dispatch.credential_pool import Vehicle as _Vehicle
 from metaproc.io import SECRET_FILE_MODE
-from metaproc.io.mkdir_lock import (
-    MkdirLockLease,
-    MkdirLockTimeoutError,
-    acquire_mkdir_lock,
-    release_mkdir_lock,
-)
 from metaproc.paths import native_session_logs_destination
 
 if TYPE_CHECKING:
@@ -139,7 +133,7 @@ class SlotLease:
     # label across attempts on this host. teardown releases the lock via the
     # token-bound lease handle. None for V-A leases (no refresh writeback path).
     label_lock_path: Path | None = None
-    label_lock_lease: MkdirLockLease | None = None
+    label_lock_lease: MkdirLock | None = None
     # Schema-v2 join keys.
     run_id: str = ""
     step_id: str = ""
@@ -224,7 +218,7 @@ def _vehicle_b_lock_timeout_s() -> float:
     return 300.0
 
 
-def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLockLease:
+def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLock:
     """Acquire the Vehicle B per-label lock via the shared mkdir-lock helper.
 
     Polls until acquired or the timeout elapses. ``mkdir_lock`` is fail-closed
@@ -238,40 +232,39 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLockLease:
     """
     timeout_s = _vehicle_b_lock_timeout_s()
     try:
-        return acquire_mkdir_lock(
-            lock_path,
-            timeout=timeout_s,
-        )
-    except MkdirLockTimeoutError as exc:
+        return acquire_mkdir_lock(lock_path, timeout=timeout_s, make_parents=True)
+    except LockTimeoutError as exc:
         msg = (
-            f"V-B safe-mode: {exc}. The "
-            f"adapter and label combination is fan-out-saturated; either "
-            f"wait, dispatch with a different label, or inspect and remove "
-            f"the lock directory if you confirm no live process holds it."
+            f"V-B safe-mode: {exc}. The adapter and label combination is "
+            f"fan-out-saturated; wait, or dispatch with a different label."
         )
-        raise MkdirLockTimeoutError(msg) from exc
+        raise LockTimeoutError(msg, lock_path=exc.lock_path, holder_token=exc.holder_token) from exc
 
 
-def _release_vehicle_b_label_lock(
-    lock_lease: MkdirLockLease | None,
-    lock_path: Path | None = None,
-) -> None:
+def _release_vehicle_b_label_lock(lock_lease: MkdirLock) -> None:
     """Release the V-B per-label lock via its token-bound lease handle.
 
-    Idempotent — missing-or-already-released (or superseded by another holder)
-    is treated as a safe no-op. Errors are logged at warning level.
+    Runs from teardown and from the acquire error path, so it never raises: a
+    release error is logged (the lock may still be held, and stays held until this
+    process exits), and so is a lock found already released or reclaimed by another
+    process, since two attempts may then have shared the refresh window.
     """
-    target_path = lock_lease.lock_path if lock_lease is not None else lock_path
     try:
-        if lock_lease is not None:
-            lock_lease.release()
-        elif lock_path is not None:
-            release_mkdir_lock(lock_path)
+        released = lock_lease.release()
     except OSError:
         log.warning(
-            "V-B safe-mode: failed to release per-label lock %s",
-            target_path,
+            "V-B safe-mode: failed to release per-label lock %s (token %s)",
+            lock_lease.lock_path,
+            lock_lease.token,
             exc_info=True,
+        )
+        return
+    if not released:
+        log.warning(
+            "V-B safe-mode: per-label lock %s (token %s) was no longer held at release; "
+            "another process released or reclaimed it",
+            lock_lease.lock_path,
+            lock_lease.token,
         )
 
 
@@ -406,7 +399,7 @@ class SlotCoordinator:
             # refresh window. V-A leases have no refresh writeback path,
             # so no lock.
             label_lock_path: Path | None = None
-            label_lock_lease: MkdirLockLease | None = None
+            label_lock_lease: MkdirLock | None = None
             if selection.vehicle is _Vehicle.LOGIN_CREDENTIALS:
                 label_lock_path = vehicle_b_label_lock_path(selection.adapter, selection.label)
                 label_lock_lease = _acquire_vehicle_b_label_lock(label_lock_path)
@@ -452,8 +445,8 @@ class SlotCoordinator:
                 # release the V-B lock so the label isn't stuck blocked.
                 if counter_acquired:
                     self._active_counter.release(selection.adapter, selection.label)
-                if label_lock_lease is not None or label_lock_path is not None:
-                    _release_vehicle_b_label_lock(label_lock_lease, label_lock_path)
+                if label_lock_lease is not None:
+                    _release_vehicle_b_label_lock(label_lock_lease)
                 raise
 
     # ── Slot teardown ───────────────────────────────────────────
@@ -534,8 +527,8 @@ class SlotCoordinator:
                     lease.slot_dir,
                     exc_info=True,
                 )
-            if lease.label_lock_lease is not None or lease.label_lock_path is not None:
-                _release_vehicle_b_label_lock(lease.label_lock_lease, lease.label_lock_path)
+            if lease.label_lock_lease is not None:
+                _release_vehicle_b_label_lock(lease.label_lock_lease)
             self._active_counter.release(lease.adapter, lease.label)
         return flushed_blob
 

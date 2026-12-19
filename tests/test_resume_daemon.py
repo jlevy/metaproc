@@ -12,6 +12,7 @@ import time as _time
 from pathlib import Path
 
 import pytest
+from strif import mkdir_lock
 from typer.testing import CliRunner
 
 from metaproc.cli import app
@@ -25,7 +26,6 @@ from metaproc.dispatch.retry_later import (
     write_checkpoint,
 )
 from metaproc.dispatch.slot_coordinator import StartupFailureCircuit
-from metaproc.io.mkdir_lock import mkdir_lock
 
 # ── P2c.3 retry_later checkpoint writer/reader ─────────────────
 

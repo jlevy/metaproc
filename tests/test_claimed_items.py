@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import os
-import platform
 import time
 from pathlib import Path
 
 import pytest
+from strif import mkdir_lock
 
 from metaproc.io.claimed_items import (
     CLAIM_LOCK_DIR,
@@ -18,9 +17,8 @@ from metaproc.io.claimed_items import (
     collect_claimed_items,
     read_claimed_items,
 )
-from metaproc.io.mkdir_lock import OWNER_FILE_NAME, mkdir_lock
-from metaproc.io.process_liveness import local_boot_id, local_pidns
 from metaproc.paths import step_state_dir
+from tests.crashed_lock_holder import crash_lock_holder
 
 
 class TestClaimedItems:
@@ -66,23 +64,10 @@ class TestStepClaimLock:
 
     def test_dead_local_lock_is_reclaimed(self, tmp_path: Path) -> None:
         lock_path = self._lock_path(tmp_path, "generate-record")
-        lock_path.mkdir(parents=True, exist_ok=True)
-        (lock_path / OWNER_FILE_NAME).write_text(
-            json.dumps(
-                {
-                    "version": 2,
-                    "token": "dead-claim-holder",
-                    "host": platform.node(),
-                    "boot_id": local_boot_id(),
-                    "pidns": local_pidns(),
-                    "pid": 2147483647,
-                    "create_time": 1.0,
-                }
-            ),
-            encoding="utf-8",
-        )
+        crash_lock_holder(lock_path)
 
         assert claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL") is True
+        assert not lock_path.exists()
 
     def test_held_lock_raises_timeout_even_when_backdated(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -91,7 +76,7 @@ class TestStepClaimLock:
         monkeypatch.setattr("metaproc.io.claimed_items.CLAIM_LOCK_POLL_S", 0.01)
         lock_path = self._lock_path(tmp_path, "generate-record")
 
-        with mkdir_lock(lock_path):
+        with mkdir_lock(lock_path, make_parents=True):
             old = time.time() - 3600
             os.utime(lock_path, (old, old))
             with pytest.raises(ClaimLockTimeoutError):

@@ -32,6 +32,32 @@ development series.
   An item whose digests differ re-runs, and the rest are reused.
   Items completed by an earlier release keep key-based reuse until they run again.
 
+### Changed
+
+- **Directory locks now come from strif, and upgrading from v0.7.0 is not rolling.**
+  Metaproc’s own lock module, `metaproc.io.mkdir_lock`, is removed; import `mkdir_lock`,
+  `acquire_mkdir_lock`, `release_mkdir_lock`, `MkdirLock` and `LockTimeoutError` from
+  `strif` (4.0 or later) instead.
+  A held lock is now a directory holding `lock_info.json` (format `mkdir_lock/v1.0`)
+  that names its holder’s host, PID and token, where v0.7.0 held a bare empty directory.
+  The two formats do not exclude each other: an upgraded process takes a live v0.7.0
+  lock at once, and a v0.7.0 process waiting on a new lock older than 60 seconds
+  busy-spins past its own timeout.
+  Stop every Metaproc process that shares a run directory, `~/.metaproc/auth-pool/locks`
+  (or `METAPROC_AUTH_POOL_LOCK_DIR`), the local credential pool’s directory or a Gemini
+  workspace `.gemini/` directory, then upgrade them together.
+  Empty lock directories left by v0.7.0 need no cleanup.
+  A lock whose holder cannot be proven dead, such as one held on another host or by a
+  preempted VM, is released with `strif.release_mkdir_lock(lock_path, token=...)` using
+  the token from the timeout error or `<lock>/lock_info.json`. Deployments that ran
+  unreleased development builds may also have `owner.json` or `.owner/` inside lock
+  directories, and `.<name>.stage-*`, `.<name>.stale-*`, `.<name>.clean-*` or
+  `.<name>.guard-*` entries beside them; strif never reclaims or prunes these, so remove
+  them while no Metaproc process is running.
+  A `with` block whose lock another process released or reclaimed now fails with
+  `LockLostError` on exit instead of continuing silently.
+  See [Directory Locks](src/metaproc/docs/arch-file-io-utilities.md#directory-locks).
+
 ### Fixed
 
 - **A declared `for_each.retry` now retries transient code-handler failures.** A mapped

@@ -32,7 +32,7 @@ dependencies = [
     "pyyaml>=6.0.3",
     "frontmatter-format>=0.5.1,<0.6",
     "jsonschema>=4.26.0",
-    "strif>=3.1.0",
+    "strif>=4.0.0rc1",
     "prettyfmt>=0.4.1",
     "psutil>=7.2.2",
     "pathspec>=1.0.4",
@@ -130,6 +130,14 @@ source = "uv-dynamic-versioning"
 vcs = "git"
 style = "pep440"
 bump = true
+
+# TEMPORARY: strif 4.0.0rc1 (the release that adds `strif.dir_lock`) is not on PyPI yet,
+# so uv builds strif from this exact commit. Switch to strif==4.0.0rc1 from PyPI before
+# merge: delete this table, add the package-scoped `strif` entry to `uv.toml`
+# `[exclude-newer-package]`, and relock. Until then the installed-wheel smoke test in
+# `make build` cannot resolve strif from PyPI, which keeps this pin from shipping.
+[tool.uv.sources]
+strif = { git = "https://github.com/jlevy/strif", rev = "4c49134fa4c8c9c06b35545555cc46a202f2b300" }
 
 # ---- Ruff ----
 
