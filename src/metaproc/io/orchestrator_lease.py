@@ -15,7 +15,6 @@ continuing in split-brain.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import secrets
@@ -30,6 +29,7 @@ from frontmatter_format import read_yaml_file, to_yaml_string
 from strif import atomic_write_text
 
 from metaproc.errors import CLIError
+from metaproc.io._lock_fs import probe_fs_now
 from metaproc.io.mkdir_lock import (
     MkdirLockLease,
     MkdirLockTimeoutError,
@@ -51,7 +51,6 @@ HEARTBEAT_INTERVAL_S = 30
 STALE_THRESHOLD_S = 120  # 4x heartbeat — generous for NFS latency
 LEASE_LOCK_TIMEOUT_S = 5.0
 LEASE_LOCK_RETRY_S = 0.05
-LEASE_LOCK_STALE_S: float | None = None
 
 _owned_lease_tokens: dict[Path, str] = {}
 _owned_lease_tokens_lock = threading.Lock()
@@ -259,9 +258,13 @@ def _can_take_over(
         return True, f"owner PID {lease.get('owner_pid')} is dead on this host"
 
     fs_now: float | None = None
-    if lock_path is not None:
-        with contextlib.suppress(OSError):
-            fs_now = lock_path.stat().st_mtime
+    probe_dir = (
+        lease_path.parent
+        if lease_path is not None
+        else (lock_path.parent if lock_path is not None else None)
+    )
+    if probe_dir is not None:
+        fs_now = probe_fs_now(probe_dir)
 
     if _is_lease_stale(lease, lease_path=lease_path, fs_now=fs_now):
         return True, "heartbeat expired"
@@ -336,7 +339,6 @@ class _LeaseWriteLock:
                 self._path,
                 timeout=LEASE_LOCK_TIMEOUT_S,
                 poll_interval=LEASE_LOCK_RETRY_S,
-                stale_after=LEASE_LOCK_STALE_S,
             )
         except MkdirLockTimeoutError as exc:
             msg = f"Timed out waiting for lease lock {self._path}: {exc}"

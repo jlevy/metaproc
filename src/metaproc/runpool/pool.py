@@ -550,6 +550,8 @@ class RunPool:
             if self._config.host_admission_enabled and self._backend_name == "local"
             else None
         )
+        # Leases whose release failed; retried on later launches and at shutdown.
+        self._unreleased_host_leases: list[HostAdmissionLease] = []
         active_host_limit = (
             configured_host_limit
             if self._config.host_admission_enabled and self._backend_name == "local"
@@ -1438,6 +1440,7 @@ class RunPool:
                 self._monitor_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._monitor_task
+            self._retry_unreleased_host_slots()
 
             if not self._code_tasks and not self._submission_tasks:
                 self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -1647,6 +1650,7 @@ class RunPool:
         if self._host_admission is None:
             return None
         gate = self._host_admission
+        self._retry_unreleased_host_slots()
 
         def record_wait() -> None:
             if self._event_logger is not None:
@@ -1706,10 +1710,30 @@ class RunPool:
         return lease
 
     def _release_host_slot(self, lease: HostAdmissionLease | None) -> None:
-        """Release host-wide launch admission when configured."""
+        """Release host-wide launch admission when configured.
+
+        A lease whose release fails is kept and retried on later launches and at
+        shutdown; ``host_slot_released`` is recorded only once a release succeeds.
+        """
         if self._host_admission is None or lease is None:
             return
-        self._host_admission.release(lease)
+        if not self._host_admission.release(lease):
+            self._unreleased_host_leases.append(lease)
+            return
+        self._record_host_slot_released(lease)
+
+    def _retry_unreleased_host_slots(self) -> None:
+        """Retry releasing host slots whose earlier release failed."""
+        if self._host_admission is None or not self._unreleased_host_leases:
+            return
+        pending, self._unreleased_host_leases = self._unreleased_host_leases, []
+        for lease in pending:
+            if self._host_admission.release(lease):
+                self._record_host_slot_released(lease)
+            else:
+                self._unreleased_host_leases.append(lease)
+
+    def _record_host_slot_released(self, lease: HostAdmissionLease) -> None:
         if self._event_logger is not None:
             try:
                 self._event_logger.host_slot_released(

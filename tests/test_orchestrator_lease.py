@@ -24,9 +24,8 @@ from strif import atomic_output_file
 
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
-from metaproc.io.mkdir_lock import OWNER_DIR_NAME, OWNER_RECORD_NAME, release_mkdir_lock
+from metaproc.io.mkdir_lock import OWNER_FILE_NAME, release_mkdir_lock
 from metaproc.io.orchestrator_lease import (
-    LEASE_LOCK_STALE_S,
     STALE_THRESHOLD_S,
     LeaseHeartbeat,
     OrchestratorLeaseLostError,
@@ -47,9 +46,8 @@ from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
 
 
 def _write_owner_dir(lock_path: Path, payload: dict[str, object]) -> None:
-    owner_dir = lock_path / OWNER_DIR_NAME
-    owner_dir.mkdir(parents=True, exist_ok=True)
-    (owner_dir / OWNER_RECORD_NAME).write_text(json.dumps(payload), encoding="utf-8")
+    lock_path.mkdir(parents=True, exist_ok=True)
+    (lock_path / OWNER_FILE_NAME).write_text(json.dumps(payload), encoding="utf-8")
 
 
 class TestAcquireLease:
@@ -198,7 +196,7 @@ class TestAcquireLease:
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
-            assert (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).is_file()
+            assert (lock_path / OWNER_FILE_NAME).is_file()
             assert not lock_path.with_name(f"{lock_path.name}.owner.yaml").exists()
 
         assert not lock_path.exists()
@@ -521,7 +519,6 @@ class TestLeaseHeartbeat:
     def test_lease_write_lock_fail_closed_and_timeout_preserves_holder_metadata(
         self, tmp_path: Path
     ) -> None:
-        assert LEASE_LOCK_STALE_S is None
         lock_path = _lease_lock_path(tmp_path)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path.mkdir()

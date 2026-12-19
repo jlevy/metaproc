@@ -124,8 +124,7 @@ async def admitted_launch(
     try:
         yield lease
     finally:
+        # release() logs its own failures and returns False; there is no later
+        # launch in this scope to retry on, and the slot frees once this process exits.
         if lease is not None:
-            try:
-                gate.release(lease)
-            except OSError as exc:
-                logger.warning("could not release host admission slot for %s: %s", label, exc)
+            gate.release(lease)

@@ -270,16 +270,13 @@ def parse_pid(value: object) -> int | None:
 
 
 def parse_float(value: object) -> float | None:
-    """Parse a finite float value, rejecting booleans, NaN, and infinities."""
+    """Parse a finite float value, rejecting booleans, NaN, infinities, and overflow."""
     if value is None or isinstance(value, bool):
         return None
-    parsed: float
-    if isinstance(value, int | float):
-        parsed = float(value)
-    elif isinstance(value, str):
+    if isinstance(value, int | float | str):
         try:
             parsed = float(value)
-        except ValueError:
+        except ValueError, OverflowError:
             return None
     else:
         return None
@@ -527,7 +524,7 @@ def probe_process_liveness(
     if pidns is not None:
         if current_pidns is None or pidns != current_pidns:
             return None
-    elif require_pidns and current_pidns is not None:
+    elif require_pidns and (sys.platform.startswith("linux") or current_pidns is not None):
         return None
 
     parsed_pid = parse_pid(pid) if isinstance(pid, int) else None

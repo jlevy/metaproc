@@ -47,10 +47,10 @@ from metaproc.dispatch.slot_coordinator import (
     vehicle_b_label_lock_path,
 )
 from metaproc.io.mkdir_lock import (
-    OWNER_DIR_NAME,
-    OWNER_RECORD_NAME,
+    OWNER_FILE_NAME,
     MkdirLockTimeoutError,
     acquire_mkdir_lock,
+    release_mkdir_lock,
 )
 from metaproc.io.process_liveness import local_boot_id, local_pidns
 
@@ -424,9 +424,8 @@ class TestVehicleBLockHardening:
         assert lease1.label_lock_lease is not None
 
         # Simulate eviction and replacement by another holder on the same lock path.
-        successor = acquire_mkdir_lock(
-            lease1.label_lock_path, timeout=0.1, is_stale=lambda _p: True
-        )
+        assert release_mkdir_lock(lease1.label_lock_path) is True
+        successor = acquire_mkdir_lock(lease1.label_lock_path, timeout=0.1)
         try:
             c.teardown(lease1, failure=None)
             assert lease1.label_lock_path.is_dir(), "teardown deleted successor's V-B lock"
@@ -469,13 +468,13 @@ class TestVehicleBLockHardening:
         finally:
             c.teardown(lease1, failure=None)
 
-        # Dead same-host owner IS reclaimed immediately despite stale_after=None.
+        # Dead same-host owner IS reclaimed immediately under fail-closed reclaim_dead=True.
         lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
-        (lock_path / OWNER_DIR_NAME).mkdir(parents=True)
-        (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).write_text(
+        lock_path.mkdir(parents=True)
+        (lock_path / OWNER_FILE_NAME).write_text(
             json.dumps(
                 {
-                    "version": 1,
+                    "version": 2,
                     "token": "dead-vb-owner",
                     "host": platform.node(),
                     "boot_id": local_boot_id(),

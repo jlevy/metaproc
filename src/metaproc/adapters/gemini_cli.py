@@ -401,7 +401,7 @@ def _materialize_workspace_settings(
     if settings_dir.is_symlink():
         raise ValueError("Gemini workspace settings directory must not be a symlink")
     settings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with mkdir_lock(settings_dir / ".metaproc-settings.lock", stale_after=None):
+    with mkdir_lock(settings_dir / ".metaproc-settings.lock"):
         if settings_path.is_symlink():
             raise ValueError("Gemini workspace settings file must not be a symlink")
         if settings_path.exists():

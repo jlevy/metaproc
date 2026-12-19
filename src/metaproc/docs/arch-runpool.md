@@ -416,14 +416,34 @@ launch instead. The default namespace is shared by local agent profiles:
 ~/.metaproc/runpool/host-slots/local-agents/slot-N/
 ```
 
-Each slot is acquired by atomic directory creation and contains a lease with the owner
-PID, label, pool id, limit, and timestamps.
-Pool-owned admission also records the launched child identity; the outer scalar path
-records only the owner.
-Stale reclamation checks the recorded process identities and uses a grace period for
-incomplete leases. A surviving child is protected only when its identity was recorded.
-The stale check and removal are separate operations, so concurrent reclamation is not
-protected by the atomic slot-creation primitive.
+Each slot is staged with a complete `lease.json` (recording the owner PID, host/boot/PID
+namespace scope, label, pool id, limit, and timestamps) and published atomically to
+`slot-<id>` in one `os.rename` syscall.
+Pool-owned admission also records the launched child identity inside `lease.json` via a
+pinned directory descriptor; the outer scalar path records only the owner.
+Stale reclamation checks the recorded host/boot/PID-namespace-scoped process identities
+(with a grace period before reclaiming a dead owner’s lease whose child PID has not yet
+been recorded) and quarantines proven-dead slots in one syscall via
+`os.rename(slot_dir, .slot-<id>.stale-<token>)` so concurrent reclaimers or late
+releases cannot evict a successor.
+Release takes the same path: the owner renames its own slot to
+`.slot-<id>.stale-<token>` before removing it.
+A surviving child is protected only when its identity was recorded.
+
+Next to the slots, the namespace directory holds short-lived sidecars, all named after
+their slot: `.slot-<id>.stage-<token>` (a slot being published),
+`.slot-<id>.stale-<token>` (a released or quarantined slot), `.slot-<id>.clean-<id>` (a
+sidecar being deleted), and `.slot-<id>.guard-<id>` (a file that protects a tombstone
+while a reclaimer or a releaser still needs it).
+Tombstones are kept for `max(300, acquire_timeout + 300)` seconds, so a delayed actor
+still finds them, and are then pruned by later acquisitions.
+A guard whose process is proven dead is removed.
+A guard that cannot be parsed blocks pruning until it is older than the retention
+period, then it is removed; one that cannot be read blocks pruning until an operator
+deletes it. Each case is logged once per process.
+Because POSIX `rename(non_empty_dir, empty_dir)` replaces an empty target directory, do
+not mix pre-v2 bare-`mkdir` launchers concurrently with v2 launchers against the same
+host-slot namespace during an upgrade.
 
 A pool configured to fail open, which is how `run-process` configures its run-owned
 pool, and the outer scalar path both wait 60 seconds and then launch without a lease:
@@ -458,8 +478,12 @@ of this machine (same host name and machine id, a different boot-session id), so
 held when the host went down are reclaimed after a reboot.
 Process identity is the start time in clock ticks since boot on Linux and the kernel’s
 stored start time on macOS, so a wall-clock step never makes a live holder look dead.
-A slot whose owner cannot be proven dead (another host, another PID namespace of the
-current boot, or a record the gate cannot read) is never reclaimed automatically.
+A slot whose directory is empty, or whose `lease.json` is empty or not a JSON object, is
+reclaimed once it is 10 minutes old: this version never publishes such a record, so it
+was left by a writer that died, for example by power loss before the data reached disk.
+A slot whose owner cannot be proven dead (another host, or another PID namespace of the
+current boot), or whose record cannot be read (an I/O or permission error, a symlink, an
+unexpected entry), is never reclaimed automatically.
 `metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator
 reference (Clearing Stuck Host Slots) describes how to remove it.
 Process-tree inspection is supporting evidence only; the slot directory is the
@@ -471,28 +495,31 @@ needs, with the admission limitations above taken into account.
 
 ## Locking Primitive
 
-RunPool host coordination uses atomic directory creation as its locking primitive.
-A held slot is a directory, and lease metadata inside that directory describes the
-owner, child process, timestamps, and stale-reclaim evidence.
+RunPool host coordination uses atomic 1-syscall directory publication (`os.rename` of a
+populated staging directory onto the lock or slot path) as its locking primitive.
+A held slot is a directory containing `lease.json`, which describes the owner, child
+process, timestamps, and stale-reclaim evidence.
 
-Use the existing mkdir-based helpers and patterns for RunPool and RunPool-adjacent
+Use the existing directory-lock helpers and patterns for RunPool and RunPool-adjacent
 coordination. Do not introduce `flock(2)`, `fcntl.flock`, `fcntl.lockf`, `filelock`,
 `portalocker`, or other kernel-state file-locking libraries in this subsystem.
 
 This rule exists because the coordination surface must work on local disks and shared
 filesystems such as NFS, Filestore, and SMB:
 
-- `mkdir` is the visible state transition.
-  Either the directory exists or it does not, and the lease metadata remains inspectable
-  after process death.
+- Atomic directory publication is the visible state transition.
+  Either the populated directory exists or it does not, and the lease metadata remains
+  inspectable after process death.
 - Kernel-held advisory locks can disappear after client or process failure in ways the
   application cannot inspect, which makes stale-state recovery harder to reason about.
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `metaproc.io.mkdir_lock`. `host_admission.py` owns the RunPool
-slot lease format because it needs lease-content-aware stale checks using PID and
-process start-time evidence.
+The reusable helper is `metaproc.io.mkdir_lock` (an exclusive single-file directory
+mutex holding `owner.json` with fail-closed dead-owner quarantine).
+`host_admission.py` owns the RunPool slot lease format because it tracks both owner and
+launched child PIDs with process start-time evidence and an unrecorded-child grace
+period.
 
 ## Visibility Contract
 

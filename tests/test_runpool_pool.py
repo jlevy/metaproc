@@ -21,7 +21,7 @@ from metaproc.runpool.backend import HealthMetrics, LaunchHandle, PreparedLaunch
 from metaproc.runpool.event_models import HostAdmissionDeniedEvent
 from metaproc.runpool.event_reader import read_runpool_events
 from metaproc.runpool.events import EventLogger
-from metaproc.runpool.host_admission import HostAdmissionGate
+from metaproc.runpool.host_admission import HostAdmissionGate, HostAdmissionLease
 from metaproc.runpool.mock_backend import MockBackend
 from metaproc.runpool.pool import (
     ProcessConfig,
@@ -1349,6 +1349,61 @@ class TestRunPool:
         event_types = [event["event"] for event in events]
         assert "host_slot_acquired" in event_types
         assert "host_slot_released" in event_types
+
+    def test_failed_host_slot_release_is_retried_and_logged_only_on_success(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        released_events: list[int] = []
+
+        async def _run() -> None:
+            pool = RunPool(
+                RunPoolConfig(
+                    max_concurrency=1,
+                    initial_concurrency=1,
+                    min_concurrency=1,
+                    monitor_interval_s=0.05,
+                    pressure_check_interval_s=60.0,
+                    state_dir=tmp_path / "state",
+                    logs_dir=tmp_path / "logs",
+                    host_admission_enabled=True,
+                    host_admission_dir=tmp_path / "host-slots",
+                    host_admission_limit=1,
+                )
+            )
+            gate = pool._host_admission
+            assert gate is not None
+            real_release = gate.release
+            failures_left = 1
+
+            def flaky_release(lease: HostAdmissionLease) -> bool:
+                nonlocal failures_left
+                if failures_left:
+                    failures_left -= 1
+                    return False
+                return real_release(lease)
+
+            monkeypatch.setattr(gate, "release", flaky_release)
+            result = await pool.submit(
+                ProcessConfig(
+                    launch=PreparedLaunch(command=("echo", "hi")),
+                    label="flaky-release",
+                )
+            )
+            assert result.exit_code == 0
+            events_file = tmp_path / "logs" / "events.jsonl"
+            before = [json.loads(line)["event"] for line in events_file.read_text().splitlines()]
+            released_events.append(before.count("host_slot_released"))
+            assert len(pool._unreleased_host_leases) == 1
+            await pool.shutdown()
+            assert pool._unreleased_host_leases == []
+
+        asyncio.run(_run())
+
+        events_file = tmp_path / "logs" / "events.jsonl"
+        event_types = [json.loads(line)["event"] for line in events_file.read_text().splitlines()]
+        assert released_events == [0]
+        assert event_types.count("host_slot_released") == 1
+        assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
 
     def test_host_refusal_records_wait_then_failure_without_launch(self, tmp_path: Path) -> None:
         marker = tmp_path / "launched"

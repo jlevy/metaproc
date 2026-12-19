@@ -1,4 +1,14 @@
-"""Claimed-item registry helpers for cloud worker scaling."""
+"""Claimed-item registry helpers for cloud worker scaling.
+
+Item claims across concurrent workers are serialized by a directory mutex
+(``.claim.lock``) using fail-closed scoped dead-owner liveness reclamation
+(``reclaim_dead=True``). Crashed local workers on the same host/boot/PID
+namespace are reclaimed automatically; remote-host locks are never evicted by
+age so live workers cannot suffer split-brain under slow shared-filesystem I/O.
+If a remote Spot worker VM is preempted while inside :func:`claim_item`,
+surviving workers fail closed with :exc:`ClaimLockTimeoutError` until the lock
+directory is cleared after confirming the holder VM is terminal.
+"""
 
 from __future__ import annotations
 
@@ -17,7 +27,6 @@ from metaproc.paths import CLAIMED_ITEMS_FILE, step_state_dir
 CLAIM_LOCK_DIR = ".claim.lock"
 CLAIM_LOCK_TIMEOUT_S = 90.0
 CLAIM_LOCK_POLL_S = 0.05
-CLAIM_LOCK_STALE_S = 60.0
 
 
 ClaimLockTimeoutError = MkdirLockTimeoutError
@@ -97,17 +106,17 @@ def collect_claimed_items(
 
 @contextmanager
 def _step_claim_lock(run_dir: Path, step_id: str) -> Generator[None]:
-    """Serialize claim_item for a step via an NFS-safe mkdir lock.
+    """Serialize claim_item for a step via an NFS-safe directory mutex.
 
-    See :mod:`metaproc.io.mkdir_lock` for the shared-filesystem locking
-    primitive and rationale.
+    Uses fail-closed local-scope dead-owner reclamation (never age-based
+    eviction of remote-host locks). See :mod:`metaproc.io.mkdir_lock` for the
+    shared-filesystem locking primitive and rationale.
     """
     lock_path = step_state_dir(run_dir, step_id) / CLAIM_LOCK_DIR
     with mkdir_lock(
         lock_path,
         timeout=CLAIM_LOCK_TIMEOUT_S,
         poll_interval=CLAIM_LOCK_POLL_S,
-        stale_after=CLAIM_LOCK_STALE_S,
     ):
         yield
 
