@@ -18,9 +18,13 @@ Fail-closed reclaim policy:
     This module is a mutex, not a timed lease; timed takeovers belong in a
     separate fenced-lease abstraction that detects displacement before writing.
     With ``reclaim_dead=True`` (default), only holders strictly proven dead on
-    the local ``(host, boot_id, pidns, pid, start_ticks/create_time)`` scope, or
-    recorded by this host and PID namespace during an earlier boot, are quarantined in one syscall via ``os.rename(lock_path, .<name>.stale-<token>)``
-    while protected by a ``.<name>.guard-<24hex>`` hazard-pointer guard.
+    the local ``(host, machine_id, boot_id, pidns, timens, pid,
+    start_ticks/create_time)`` scope, or recorded by this machine (host name and a
+    known machine id) and PID namespace during an earlier boot, are quarantined in
+    one syscall via ``os.rename(lock_path, .<name>.stale-<token>)`` while protected
+    by a ``.<name>.guard-<24hex>`` hazard-pointer guard. ``machine_id`` is the
+    first 32 hex digits of HMAC-SHA256 keyed by the platform machine identifier,
+    never the identifier itself.
     All four sidecars (``.stage-``, ``.stale-``, ``.clean-``, ``.guard-``) share
     an equal 32-byte basename overhead so any acquirable lock name can also be
     released, quarantined, and pruned.
@@ -34,6 +38,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import functools
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -98,6 +104,15 @@ _GENERIC_HOST_NAMES = frozenset(
 )
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
+# The recorded machine id: an application-specific keyed hash of the platform machine
+# identifier (the construction of systemd's sd_id128_get_machine_app_specific). The
+# message is the cross-implementation constant, so every writer on one machine records
+# the same value.
+_MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
+_MACHINE_ID_HEX_CHARS = 32
+_LINUX_MACHINE_ID_PATHS = ("/etc/machine-id", "/var/lib/dbus/machine-id")
+_LINUX_MACHINE_ID_RE = re.compile(rb"^[0-9a-f]{32}$")
+_WIN_MACHINE_GUID_KEY = r"SOFTWARE\Microsoft\Cryptography"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 _RELEASE_LOCKS_GUARD = threading.Lock()
@@ -277,24 +292,125 @@ def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
     return False
 
 
-def _is_earlier_boot_of_this_host(host: str, recorded: str, current: str) -> bool:
-    """Return whether a record with this host's name and PID namespace is from an earlier boot.
+def _platform_machine_id() -> bytes | None:
+    """Return this machine's platform identifier as read, stripped, or ``None``.
 
-    Both boot ids must be exact kernel boot ids, not ``boot:<seconds>`` fallbacks,
-    which a clock step can change without a reboot. Generic host names
-    (``localhost`` and its variants) never qualify: unrelated machines share them.
+    ``/etc/machine-id`` (else ``/var/lib/dbus/machine-id``) on Linux, skipping an
+    uninitialized value; the hardware UUID (``IOPlatformUUID``, from ``gethostuuid()``)
+    as an uppercase hyphenated UUID on macOS; ``MachineGuid`` on Windows. These bytes
+    are only ever used as an HMAC key and are never recorded.
     """
-    if host.lower() in _GENERIC_HOST_NAMES:
+    if sys.platform.startswith("linux"):
+        for raw_path in _LINUX_MACHINE_ID_PATHS:
+            with contextlib.suppress(OSError):
+                value = Path(raw_path).read_bytes().strip()
+                if _LINUX_MACHINE_ID_RE.fullmatch(value) and value.strip(b"0"):
+                    return value
+        return None
+    if sys.platform == "darwin":
+        ctypes = _import_ctypes()
+        libc = _macos_libc()
+        if ctypes is None or libc is None:
+            return None
+        uuid_buf = ctypes.create_string_buffer(16)
+        wait = (ctypes.c_long * 2)(1, 0)  # struct timespec: wait at most one second
+        with contextlib.suppress(AttributeError, OSError):
+            if libc.gethostuuid(uuid_buf, wait) == 0 and any(uuid_buf.raw):
+                h = uuid_buf.raw.hex().upper()
+                return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}".encode("ascii")
+        return None
+    if sys.platform == "win32":
+        with contextlib.suppress(ImportError, OSError):
+            import winreg  # noqa: PLC0415 -- Windows-only module
+
+            access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_MACHINE_GUID_KEY, 0, access) as key:
+                value, _kind = winreg.QueryValueEx(key, "MachineGuid")
+            if isinstance(value, str) and (stripped := value.strip()):
+                return stripped.encode("utf-8")
+    return None
+
+
+def _hash_machine_id(platform_id: bytes) -> str:
+    """The recorded ``machine_id``: the first 32 hex digits of HMAC-SHA256 keyed by the
+    platform identifier over the fixed message."""
+    digest = hmac.digest(platform_id, _MACHINE_ID_HMAC_MESSAGE, hashlib.sha256)
+    return digest.hex()[:_MACHINE_ID_HEX_CHARS]
+
+
+@functools.lru_cache(maxsize=1)
+def _local_machine_id() -> str | None:
+    platform_id = _platform_machine_id()
+    return _hash_machine_id(platform_id) if platform_id else None
+
+
+def _is_earlier_boot_of_this_machine(
+    host: str, machine_id: str | None, recorded: str, current: str
+) -> bool:
+    """Return whether a record with this machine's name, machine id, and PID namespace is
+    from an earlier boot of this machine, so its owner cannot still be running.
+
+    The machine id must be known: a host name alone does not identify a machine. Both
+    boot ids must be exact kernel boot ids, not ``boot:<seconds>`` fallbacks, which a
+    clock step can change without a reboot. Generic host names (``localhost`` and its
+    variants) never qualify: unrelated machines share them.
+    """
+    if machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
         return False
     if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
         return False
     return recorded != current
 
 
-def _local_pidns() -> str | None:
+def _nstgid_names_only(status: str, pid: int) -> bool | None:
+    """Return whether the ``NStgid:`` line lists exactly *pid*, or ``None`` if missing."""
+    for line in status.splitlines():
+        if line.startswith("NStgid:"):
+            return line.split()[1:] == [str(pid)]
+    return None
+
+
+def _procfs_is_own_pidns() -> bool:
+    """Return whether ``/proc`` was mounted from this process's own PID namespace.
+
+    After ``unshare --pid --fork`` without a new ``/proc`` mount, ``/proc/<pid>``
+    describes processes of another namespace. ``NStgid:`` in ``/proc/self/status``
+    lists this process's PID in every namespace from the procfs's own down to ours,
+    so a single entry equal to ``os.getpid()`` means procfs is ours. Kernels without
+    ``NStgid`` fall back to ``readlink("/proc/self")``.
+    """
+    pid = os.getpid()
+    try:
+        fd = os.open("/proc/self/status", os.O_RDONLY | _O_CLOEXEC)
+        try:
+            status = os.read(fd, 1 << 16).decode("utf-8", errors="replace")
+        finally:
+            os.close(fd)
+        own = _nstgid_names_only(status, pid)
+        return own if own is not None else os.readlink("/proc/self") == str(pid)
+    except OSError:
+        return False
+
+
+def _local_pidns(*, procfs_known_own: bool = False) -> str | None:
+    """Return the Linux PID namespace id, or ``None`` elsewhere or with a foreign ``/proc``."""
     if sys.platform.startswith("linux"):
         with contextlib.suppress(OSError):
+            if not procfs_known_own and not _procfs_is_own_pidns():
+                return None
             return os.readlink("/proc/self/ns/pid") or None
+    return None
+
+
+def _local_timens() -> str | None:
+    """Return the Linux time namespace id, or ``None`` elsewhere.
+
+    ``start_ticks`` in ``/proc/<pid>/stat`` is relative to the reader's time namespace,
+    so tick counts are comparable only within one.
+    """
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(OSError):
+            return os.readlink("/proc/self/ns/time") or None
     return None
 
 
@@ -325,9 +441,14 @@ def _parse_linux_proc_stat(
     return True, ct, ticks
 
 
-def _platform_pid_info(pid: int) -> tuple[bool, float | None, int | None] | None:
+def _platform_pid_info(
+    pid: int, *, procfs_known_own: bool = False
+) -> tuple[bool, float | None, int | None] | None:
     """Query platform process state -> ``(alive, create_time_s, start_ticks)``, or ``None``."""
     if sys.platform.startswith("linux"):
+        if not procfs_known_own and not _procfs_is_own_pidns():
+            # ``/proc/<pid>`` would describe an unrelated process in another PID namespace.
+            return None
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError, ProcessLookupError:
@@ -399,8 +520,10 @@ def _platform_pid_info(pid: int) -> tuple[bool, float | None, int | None] | None
     return None
 
 
-def _process_identity_times(pid: int) -> tuple[float | None, int | None]:
-    info = _platform_pid_info(pid)
+def _process_identity_times(
+    pid: int, *, procfs_known_own: bool = False
+) -> tuple[float | None, int | None]:
+    info = _platform_pid_info(pid, procfs_known_own=procfs_known_own)
     return (info[1], info[2]) if (info is not None and info[0]) else (None, None)
 
 
@@ -435,14 +558,17 @@ def _probe_local_pid(
     alive, actual_ct, actual_ticks = info
     if not alive:
         return False
+    # A recorded start earlier than the live process's proves reuse; a later one cannot
+    # belong to any process that held this PID, so it is unknown, not dead.
     if expected_start_ticks is not None and actual_ticks is not None:
-        return actual_ticks == expected_start_ticks
-    if (
-        expected_create_time is not None
-        and actual_ct is not None
-        and abs(actual_ct - expected_create_time) > _CREATE_TIME_TOLERANCE_S
-    ):
-        return False
+        if expected_start_ticks == actual_ticks:
+            return True
+        return False if expected_start_ticks < actual_ticks else None
+    if expected_create_time is not None and actual_ct is not None:
+        if expected_create_time < actual_ct - _CREATE_TIME_TOLERANCE_S:
+            return False
+        if expected_create_time > actual_ct + _CREATE_TIME_TOLERANCE_S:
+            return None
     return True
 
 
@@ -472,19 +598,39 @@ def _parse_create_time(raw_ct: object) -> float | None:
     return None
 
 
+def _text_or_none(raw: object) -> str | None:
+    return raw if isinstance(raw, str) and raw else None
+
+
 def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
+    """Judge a recorded owner (or guard writer) by the scoped liveness rule.
+
+    ``False`` only when strictly proven dead: within the current ``(host, machine_id,
+    boot_id, pidns, timens)`` scope by PID and start identity, or because the record
+    names this machine (a known machine id) and PID namespace in an earlier boot. Any
+    missing, remote, or mismatched scope, or a ``/proc`` from another PID namespace, is
+    unknown (``None``).
+    """
     raw_host = owner.get("host")
     if not isinstance(raw_host, str) or not raw_host or raw_host != platform.node():
         return None
-    cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
-    rec_boot = raw_boot if isinstance(raw_boot, str) and raw_boot else None
+    if sys.platform.startswith("linux") and not _procfs_is_own_pidns():
+        return None
+    machine_id = _local_machine_id()
+    if _text_or_none(owner.get("machine_id")) != machine_id:
+        return None
+    cur_boot, rec_boot = _local_boot_id(), _text_or_none(owner.get("boot_id"))
     if not _pidns_matches_local(owner.get("pidns")):
         return None
     if cur_boot is None or rec_boot is None:
         return None
     if not _boot_ids_match(rec_boot, cur_boot):
-        # Every process of an earlier boot of this host has exited.
-        return False if _is_earlier_boot_of_this_host(raw_host, rec_boot, cur_boot) else None
+        # Every process of an earlier boot of this machine has exited.
+        earlier = _is_earlier_boot_of_this_machine(raw_host, machine_id, rec_boot, cur_boot)
+        return False if earlier else None
+    if _text_or_none(owner.get("timens")) != _local_timens():
+        # ``start_ticks`` is shown relative to the reader's time namespace.
+        return None
     raw_pid = owner.get("pid")
     if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
         return None
@@ -1139,24 +1285,41 @@ def _prune_verified_sidecar_dir(
     )
 
 
+def _owner_identity() -> dict[str, object]:
+    """Return this process's scoped identity, as owner records and guards record it.
+
+    With a ``/proc`` from another PID namespace, no PID namespace or start identity is
+    recorded, and every reader treats the record as unknown.
+    """
+    pid = os.getpid()
+    if sys.platform.startswith("linux") and not _procfs_is_own_pidns():
+        create_time, start_ticks, pidns = None, None, None
+    else:
+        create_time, start_ticks = _process_identity_times(pid, procfs_known_own=True)
+        pidns = _local_pidns(procfs_known_own=True)
+    return {
+        "host": platform.node(),
+        "machine_id": _local_machine_id(),
+        "boot_id": _local_boot_id(),
+        "pidns": pidns,
+        "timens": _local_timens(),
+        "pid": pid,
+        "create_time": create_time,
+        "start_ticks": start_ticks,
+    }
+
+
 def _publish_reclaim_guard(
     lock_path: Path, target_token: str, *, deadline: float | None = None
 ) -> Path:
     """Atomically publish a regular-file reclaim/release hazard-pointer guard."""
-    pid = os.getpid()
-    create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
         {
             "version": 2,
             "kind": "reclaim_guard",
             "lock_name": lock_path.name,
             "target_token": target_token,
-            "host": platform.node(),
-            "boot_id": _local_boot_id(),
-            "pidns": _local_pidns(),
-            "pid": pid,
-            "create_time": create_time,
-            "start_ticks": start_ticks,
+            **_owner_identity(),
         },
         sort_keys=True,
     ).encode("utf-8")
@@ -1427,19 +1590,12 @@ def _prune_expired_cleanup_guard_files(
 
 def _prepare_stage_dir(lock_path: Path, token: str) -> tuple[Path, os.stat_result]:
     stage_dir = lock_path.parent / f".{lock_path.name}{_STAGE_TAG}{token}"
-    pid = os.getpid()
-    create_time, start_ticks = _process_identity_times(pid)
     encoded = json.dumps(
         {
             "version": 2,
             "lock_name": lock_path.name,
             "token": token,
-            "host": platform.node(),
-            "boot_id": _local_boot_id(),
-            "pidns": _local_pidns(),
-            "pid": pid,
-            "create_time": create_time,
-            "start_ticks": start_ticks,
+            **_owner_identity(),
             "acquired_at": datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
         sort_keys=True,

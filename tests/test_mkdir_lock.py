@@ -46,7 +46,9 @@ def _dead_owner_record(token: str, *, lock_name: str | None = None) -> dict[str,
         "token": token,
         "host": platform.node(),
         "boot_id": ml._local_boot_id(),
+        "machine_id": ml._local_machine_id(),
         "pidns": ml._local_pidns(),
+        "timens": ml._local_timens(),
         "pid": 2147483647,
         "create_time": 1.0,
     }
@@ -74,7 +76,9 @@ def test_mkdir_lock_is_pure_stdlib_and_consumer_agnostic() -> None:
     non_stdlib = imported_roots - sys.stdlib_module_names
     assert not non_stdlib, f"non-stdlib imports found in mkdir_lock.py: {sorted(non_stdlib)}"
 
-    lower = source.lower()
+    # The machine-id HMAC message is the one cross-implementation constant: every writer
+    # on a machine derives the same `machine_id` from it.
+    lower = source.lower().replace('b"strif.mkdir_lock/v1.0 machine_id"', "")
     for forbidden in (
         "metaproc",
         "strif",
@@ -315,7 +319,9 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
             "token": "exited-child-tok",
             "host": platform.node(),
             "boot_id": ml._local_boot_id(),
+            "machine_id": ml._local_machine_id(),
             "pidns": ml._local_pidns(),
+            "timens": ml._local_timens(),
             "pid": child.pid,
             "create_time": child_ct,
         },
@@ -335,7 +341,9 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
             "token": "live-local-1",
             "host": platform.node(),
             "boot_id": ml._local_boot_id(),
+            "machine_id": ml._local_machine_id(),
             "pidns": ml._local_pidns(),
+            "timens": ml._local_timens(),
             "pid": os.getpid(),
             "create_time": my_create_time,
         },
@@ -354,7 +362,9 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
             "token": "recycled-pid-1",
             "host": platform.node(),
             "boot_id": ml._local_boot_id(),
+            "machine_id": ml._local_machine_id(),
             "pidns": ml._local_pidns(),
+            "timens": ml._local_timens(),
             "pid": os.getpid(),
             "create_time": my_create_time - 30.0,
         },
@@ -366,11 +376,13 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
     if sys.platform in {"darwin", "linux"}:
         assert ml._probe_local_pid(1) is True
 
-    # 7. Mismatched host or pidns, or a boot-id mismatch that does not prove an
-    # earlier boot of this host -> unknown (fail closed).
+    # 7. Mismatched host, machine id, pidns, or timens, or a boot-id mismatch that does
+    # not prove an earlier boot of this machine -> unknown (fail closed).
     for label, overrides in [
         ("remote-host", {"host": "other-host.example"}),
+        ("other-machine", {"machine_id": "f" * 32}),
         ("other-pidns", {"pidns": "pid:[9999999999]"}),
+        ("other-timens", {"timens": "time:[9999999999]"}),
         ("fallback-boot", {"boot_id": "boot:1700000000"}),
     ]:
         record = _dead_owner_record(f"scope-{label}")
@@ -385,11 +397,15 @@ _EARLIER_BOOT_ID = "11111111-2222-4333-8444-555555555555"
 _CURRENT_BOOT_ID = "22222222-3333-4444-8555-666666666666"
 
 
+_MACHINE_ID = "0123456789abcdef0123456789abcdef"
+
+
 def test_lock_held_when_the_host_went_down_is_reclaimed_after_a_reboot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("platform.node", lambda: "build-host")
     monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: _MACHINE_ID)
     lock_path = tmp_path / "rebooted.lock"
     record = _dead_owner_record("held-at-reboot")
     record["boot_id"] = _EARLIER_BOOT_ID
@@ -405,6 +421,8 @@ def test_lock_held_when_the_host_went_down_is_reclaimed_after_a_reboot(
         pytest.param("localhost", {}, id="generic-host-name"),
         pytest.param("build-host", {"pidns": "pid:[9999999999]"}, id="other-pid-namespace"),
         pytest.param("build-host", {"boot_id": "boot:1700000000"}, id="clock-derived-boot-id"),
+        pytest.param("build-host", {"machine_id": "f" * 32}, id="other-machine-id"),
+        pytest.param("build-host", {"machine_id": None}, id="no-machine-id-recorded"),
     ],
 )
 def test_boot_mismatch_that_does_not_prove_a_reboot_keeps_the_lock(
@@ -412,6 +430,7 @@ def test_boot_mismatch_that_does_not_prove_a_reboot_keeps_the_lock(
 ) -> None:
     monkeypatch.setattr("platform.node", lambda: host)
     monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: _MACHINE_ID)
     lock_path = tmp_path / "unknown-scope.lock"
     record = _dead_owner_record("unknown-scope")
     record["boot_id"] = _EARLIER_BOOT_ID
@@ -421,6 +440,95 @@ def test_boot_mismatch_that_does_not_prove_a_reboot_keeps_the_lock(
     with pytest.raises(LockTimeoutError):
         acquire_dir_lock(lock_path, timeout=0.0)
     assert release_dir_lock(lock_path) is True
+
+
+def test_machine_without_a_machine_id_never_proves_an_earlier_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review E2: a host name alone does not identify a machine, as in strif's rule."""
+    monkeypatch.setattr("platform.node", lambda: "build-host")
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: None)
+    lock_path = tmp_path / "no-machine-id.lock"
+    record = _dead_owner_record("no-machine-id")
+    record["boot_id"] = _EARLIER_BOOT_ID
+    assert record["machine_id"] is None
+    _write_owner_record(lock_path, record)
+
+    with pytest.raises(LockTimeoutError):
+        acquire_dir_lock(lock_path, timeout=0.0)
+    assert release_dir_lock(lock_path) is True
+
+
+def test_live_holder_seen_from_another_time_namespace_is_not_reclaimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review D1 and E3: start ticks are compared only within one time namespace.
+
+    A reader whose boottime offset is larger sees a live holder's start ticks shifted
+    later, which would look like a reused PID.
+    """
+    lock_path = tmp_path / "timens.lock"
+    record = _dead_owner_record("live-in-other-timens")
+    live_ticks = ml._process_identity_times(os.getpid())[1]
+    if live_ticks is None:
+        pytest.skip("no start ticks on this platform")
+    record.update(pid=os.getpid(), start_ticks=live_ticks - 100_000, timens="time:[1]")
+    _write_owner_record(lock_path, record)
+    assert ml._probe_owner_liveness(record) is None
+    with pytest.raises(LockTimeoutError):
+        acquire_dir_lock(lock_path, timeout=0.0)
+    # The same record read in its own time namespace would be a reused PID.
+    record["timens"] = ml._local_timens()
+    assert ml._probe_owner_liveness(record) is False
+    assert release_dir_lock(lock_path) is True
+
+
+def test_foreign_procfs_records_no_identity_and_judges_every_owner_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review E4: with a ``/proc`` from another PID namespace nothing is probed."""
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux procfs only")
+    record = _dead_owner_record("foreign-procfs")
+    monkeypatch.setattr(ml, "_procfs_is_own_pidns", lambda: False)
+    ident = ml._owner_identity()
+    assert (ident["pidns"], ident["create_time"], ident["start_ticks"]) == (None, None, None)
+    assert ml._local_pidns() is None
+    assert ml._probe_owner_liveness(record) is None
+    lock_path = tmp_path / "foreign.lock"
+    _write_owner_record(lock_path, record)
+    with pytest.raises(LockTimeoutError):
+        acquire_dir_lock(lock_path, timeout=0.0)
+    assert release_dir_lock(lock_path) is True
+
+
+def test_owner_and_guard_records_carry_the_shared_machine_id_and_timens(tmp_path: Path) -> None:
+    """Review E2/E7: locks record the machine id that leases and slots record."""
+    from metaproc.io import process_liveness as pl  # noqa: PLC0415 -- cross-module check
+
+    assert ml._hash_machine_id(b"0123456789abcdef0123456789abcdef") == (
+        "5a9a182042c56695cf713a69f79b8cd2"
+    )
+    assert ml._hash_machine_id(b"B5C3A1E2-7F4D-4E21-9A6B-3C8D2E1F0A9B") == (
+        "fd8f00f2013789e0b3f44fe997729a41"
+    )
+    assert ml._local_machine_id() == pl.local_machine_id()
+    assert ml._local_timens() == pl.local_timens()
+
+    lock_path = tmp_path / "fields.lock"
+    with dir_lock(lock_path):
+        rec = json.loads((lock_path / OWNER_FILE_NAME).read_text(encoding="utf-8"))
+        assert rec["machine_id"] == pl.local_machine_id()
+        assert rec["timens"] == pl.local_timens()
+        guard_path = ml._publish_reclaim_guard(lock_path, rec["token"])
+        try:
+            guard = json.loads(guard_path.read_text(encoding="utf-8"))
+            assert guard["machine_id"] == rec["machine_id"]
+            assert guard["timens"] == rec["timens"]
+            assert ml._probe_owner_liveness(guard) is True
+        finally:
+            guard_path.unlink()
 
 
 def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
@@ -479,12 +587,13 @@ def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(
             "token": "missing-pidns",
             "host": platform.node(),
             "boot_id": ml._local_boot_id(),
+            "machine_id": ml._local_machine_id(),
             "pidns": None,
             "pid": 2147483647,
             "create_time": 100.0,
         },
     )
-    monkeypatch.setattr(ml, "_local_pidns", lambda: "pid:[4026531836]")
+    monkeypatch.setattr(ml, "_local_pidns", lambda **_kw: "pid:[4026531836]")
     with pytest.raises(LockTimeoutError):
         acquire_dir_lock(lock_path, timeout=0.0)
     assert release_dir_lock(lock_path) is True
@@ -693,7 +802,7 @@ def test_windows_transient_permission_error_retries_acquire_release_and_cleanup(
         real_rmdir(path, dir_fd=dir_fd)
 
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(ml, "_process_identity_times", lambda _pid: (1000.0, None))
+    monkeypatch.setattr(ml, "_process_identity_times", lambda _pid, **_kw: (1000.0, None))
     monkeypatch.setattr("os.rename", flaky_rename)
     monkeypatch.setattr("os.rmdir", flaky_rmdir)
 
@@ -1060,8 +1169,10 @@ def test_linux_hidepid2_and_ntp_btime_step_immune(monkeypatch: pytest.MonkeyPatc
     # 5. NTP +5s btime shift does not evict live holder with matching start_ticks.
     proc_stat_box[0] = "4242 (daemon) S " + " ".join(["0"] * 18) + " 500 0 0"
     assert ml._probe_local_pid(4242, expected_create_time=1005.0, expected_start_ticks=500) is True
-    # Truly recycled PID with different start_ticks IS detected as dead.
-    assert ml._probe_local_pid(4242, expected_create_time=1010.0, expected_start_ticks=999) is False
+    # Truly recycled PID (recorded start earlier than the live one) IS detected as dead.
+    assert ml._probe_local_pid(4242, expected_create_time=1000.0, expected_start_ticks=400) is False
+    # A recorded start later than the live process's cannot belong to it: unknown, not dead.
+    assert ml._probe_local_pid(4242, expected_create_time=1010.0, expected_start_ticks=999) is None
 
 
 def test_release_and_quarantine_monotonicity_under_windows_retry_tombstone_and_concurrency(
@@ -1494,7 +1605,9 @@ def test_huge_json_numbers_double_close_and_windows_inspect_hardening(
         "token": "huge-ct",
         "host": platform.node(),
         "boot_id": ml._local_boot_id(),
+        "machine_id": ml._local_machine_id(),
         "pidns": ml._local_pidns(),
+        "timens": ml._local_timens(),
         "pid": os.getpid(),
         "create_time": 10**400,
     }
@@ -1821,7 +1934,9 @@ def test_c3_reclaim_guard_protects_mixed_timeout_paused_reclaimer_and_dead_malfo
                 "target_token": dead_tok,
                 "host": platform.node(),
                 "boot_id": ml._local_boot_id(),
+                "machine_id": ml._local_machine_id(),
                 "pidns": ml._local_pidns(),
+                "timens": ml._local_timens(),
                 "pid": 2147483647,
                 "create_time": 1.0,
             }
@@ -1856,7 +1971,7 @@ def test_c4_linux_both_unknown_pidns_returns_none_without_probing_pid(
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(ml, "_local_boot_id", lambda: "boot-uuid-linux")
-    monkeypatch.setattr(ml, "_local_pidns", lambda: None)
+    monkeypatch.setattr(ml, "_local_pidns", lambda **_kw: None)
     monkeypatch.setattr(ml, "_probe_local_pid", fail_if_called)
 
     owner: dict[str, object] = {
@@ -1873,6 +1988,7 @@ def test_c4_linux_both_unknown_pidns_returns_none_without_probing_pid(
 
     # Non-Linux platforms (no PID namespaces) still probe local PID when both pidns are None.
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(ml, "_local_machine_id", lambda: None)
     monkeypatch.setattr(ml, "_probe_local_pid", lambda _pid, **_kw: False)
     assert ml._probe_owner_liveness(owner) is False
 

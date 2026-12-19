@@ -19,7 +19,12 @@ from metaproc.io.claimed_items import (
     read_claimed_items,
 )
 from metaproc.io.mkdir_lock import OWNER_FILE_NAME, mkdir_lock
-from metaproc.io.process_liveness import local_boot_id, local_pidns
+from metaproc.io.process_liveness import (
+    local_boot_id,
+    local_machine_id,
+    local_pidns,
+    local_timens,
+)
 from metaproc.paths import step_state_dir
 
 
@@ -73,8 +78,10 @@ class TestStepClaimLock:
                     "version": 2,
                     "token": "dead-claim-holder",
                     "host": platform.node(),
+                    "machine_id": local_machine_id(),
                     "boot_id": local_boot_id(),
                     "pidns": local_pidns(),
+                    "timens": local_timens(),
                     "pid": 2147483647,
                     "create_time": 1.0,
                 }
