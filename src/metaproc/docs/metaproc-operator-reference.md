@@ -507,12 +507,19 @@ operator host.
 
 ### Clearing Stuck Host Slots
 
-A slot is reclaimed automatically once its owner and recorded child are proven dead,
-including after a reboot of this machine.
+A slot is reclaimed automatically once its owner and recorded child are proven dead.
+After a reboot that holds for a slot whose owner ran in the host’s own PID namespace on
+a machine with a machine id and a host name other than `localhost`. The full rule and
+its limits are in `metaproc help arch-runpool` under Host Coordination.
 `metaproc pool host-slots` shows the slots that are never reclaimed automatically:
 
-- `unknown`: the owner cannot be proven dead, because it ran on another host or in
-  another PID namespace (for example a container that has since restarted).
+- `unknown`: the owner cannot be proven dead.
+  It ran on another host or machine, in another PID namespace (for example a container
+  that has since restarted) or time namespace, or in an earlier boot that its record
+  cannot prove: a generic host name such as `localhost`, a missing or changed machine
+  id, or a platform without an exact boot-session id.
+  A malformed PID is unknown too, and every slot is unknown to a reader whose `/proc`
+  was mounted from another PID namespace.
 - `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the
   `--json` output says why.
 
@@ -522,6 +529,11 @@ Then stop every local launcher that uses the namespace, remove the slot director
 example `rm -r ~/.metaproc/runpool/host-slots/local-agents/slot-3`, and run
 `metaproc pool host-slots` again.
 Never remove a slot that is still `alive`.
+
+Machines that share a slot directory must not share both a host name and a machine id.
+Give machines cloned from one image their own `/etc/machine-id`
+(`systemd-machine-id-setup`) or their own host names; otherwise each takes the other’s
+live slots for leftovers of an earlier boot.
 
 ## Iterating on a Single Step
 
@@ -1462,12 +1474,16 @@ uv run metaproc kill <run-dir>
 - if a fan-out pool has initialized, it writes the pool kill sentinel and signals active
   worker subprocesses
 - if the run is still in an early code or bundle stage before the first pool exists, it
-  targets the same-host orchestrator lease owner and clears the lease after termination
+  targets the same-host orchestrator lease owner and clears the lease after termination.
+  It signals only a process whose start matches the lease’s recorded start: a PID that
+  now names a newer process is skipped and its lease cleared, and a recorded start it
+  cannot verify is reported as `unverified_owner` with nothing signaled
 
 Useful options:
 
 - `--drain` stops new pool launches and lets active workers finish
-- `--force` escalates to `SIGKILL`
+- `--force` escalates to `SIGKILL`, and also signals an `unverified_owner`; check the
+  process first
 - `--variant <name>` limits a pool stop to matching worker labels
 - `--format json` returns a machine-readable result
 

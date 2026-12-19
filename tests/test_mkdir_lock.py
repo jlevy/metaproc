@@ -33,7 +33,9 @@ from metaproc.io.process_liveness import (
     boot_ids_match,
     is_local_pid_alive,
     local_boot_id,
+    local_machine_id,
     local_pidns,
+    local_timens,
     probe_process_liveness,
 )
 
@@ -125,7 +127,9 @@ def test_two_waiters_stale_reclaim_never_admits_two_holders(
                 "token": "dead-token-0001",
                 "host": platform.node(),
                 "boot_id": local_boot_id(),
+                "machine_id": local_machine_id(),
                 "pidns": local_pidns(),
+                "timens": local_timens(),
                 "pid": 2147483647,
                 "create_time": 1.0,
             },
@@ -297,7 +301,9 @@ def test_scoped_liveness_dead_live_recycled_and_cross_scope(tmp_path: Path) -> N
             "token": "dead-local-1",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": local_pidns(),
+            "timens": local_timens(),
             "pid": 2147483647,
             "create_time": 1.0,
         },
@@ -314,7 +320,9 @@ def test_scoped_liveness_dead_live_recycled_and_cross_scope(tmp_path: Path) -> N
             "token": "live-local-1",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": local_pidns(),
+            "timens": local_timens(),
             "pid": os.getpid(),
             "create_time": my_create_time,
         },
@@ -334,7 +342,9 @@ def test_scoped_liveness_dead_live_recycled_and_cross_scope(tmp_path: Path) -> N
             "token": "recycled-pid-1",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": local_pidns(),
+            "timens": local_timens(),
             "pid": os.getpid(),
             "create_time": my_create_time - 30.0,
         },
@@ -342,11 +352,14 @@ def test_scoped_liveness_dead_live_recycled_and_cross_scope(tmp_path: Path) -> N
     lease = acquire_mkdir_lock(lock_path, timeout=0.0, stale_after=None)
     assert lease.release() is True
 
-    # 4. Mismatched host, boot_id, or pidns -> unknown (fail closed with stale_after=None).
+    # 4. Mismatched host, machine id, pidns, or timens, or a boot mismatch that does not
+    # prove an earlier boot of this machine -> unknown (fail closed with stale_after=None).
     for label, overrides in [
         ("remote-host", {"host": "other-host.example"}),
-        ("other-boot", {"boot_id": "different-boot-uuid"}),
+        ("other-machine", {"machine_id": "f" * 32}),
+        ("other-boot-unproven", {"boot_id": "different-boot-uuid", "machine_id": None}),
         ("other-pidns", {"pidns": "pid:[9999999999]"}),
+        ("other-timens", {"timens": "time:[9999999999]"}),
     ]:
         lock_path.mkdir()
         record: dict[str, object] = {
@@ -354,7 +367,9 @@ def test_scoped_liveness_dead_live_recycled_and_cross_scope(tmp_path: Path) -> N
             "token": f"scope-{label}",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": local_pidns(),
+            "timens": local_timens(),
             "pid": 2147483647,  # Would look dead if probed locally!
             "create_time": 1.0,
         }
@@ -399,7 +414,9 @@ def test_quarantine_retention_and_age_bounded_pruning(tmp_path: Path) -> None:
             "token": "deadtok1",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": local_pidns(),
+            "timens": local_timens(),
             "pid": 2147483647,
             "create_time": 1.0,
         },
@@ -840,6 +857,7 @@ def test_strict_scope_fails_closed_on_missing_boot_id_or_pidns(
             "token": "missing-pidns",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": None,
             "pid": 2147483647,
             "create_time": 100.0,
@@ -1054,7 +1072,9 @@ def test_orphaned_quarantine_wrapper_recovers_after_retention_during_contention(
             "token": "orphantok1",
             "host": platform.node(),
             "boot_id": local_boot_id(),
+            "machine_id": local_machine_id(),
             "pidns": local_pidns(),
+            "timens": local_timens(),
             "pid": 2147483647,
             "create_time": 1.0,
         },

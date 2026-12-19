@@ -42,7 +42,12 @@ from metaproc.io.orchestrator_lease import (
     release_lease,
     update_heartbeat,
 )
-from metaproc.io.process_liveness import local_boot_id, local_pidns
+from metaproc.io.process_liveness import (
+    local_boot_id,
+    local_machine_id,
+    local_pidns,
+    local_timens,
+)
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
 
 
@@ -138,7 +143,9 @@ class TestAcquireLease:
             "owner_type": "local",
             "owner_host": platform.node(),
             "owner_boot_id": local_boot_id(),
+            "owner_machine_id": local_machine_id(),
             "owner_pidns": local_pidns(),
+            "owner_timens": local_timens(),
             "owner_pid": os.getpid(),
             "owner_create_time": psutil.Process(os.getpid()).create_time(),
             "owner_token": "live-paused-owner",
@@ -213,7 +220,9 @@ class TestAcquireLease:
                     "version": 1,
                     "host": platform.node(),
                     "boot_id": local_boot_id(),
+                    "machine_id": local_machine_id(),
                     "pidns": local_pidns(),
+                    "timens": local_timens(),
                     "pid": os.getpid(),
                     "token": "foreign-owner",
                 },
@@ -232,7 +241,9 @@ class TestAcquireLease:
                 "version": 1,
                 "host": platform.node(),
                 "boot_id": local_boot_id(),
+                "machine_id": local_machine_id(),
                 "pidns": local_pidns(),
+                "timens": local_timens(),
                 "pid": 2147483647,
                 "token": "dead-owner",
             },
@@ -255,7 +266,9 @@ class TestAcquireLease:
                 "version": 1,
                 "host": platform.node(),
                 "boot_id": local_boot_id(),
+                "machine_id": local_machine_id(),
                 "pidns": local_pidns(),
+                "timens": local_timens(),
                 "pid": os.getpid(),
                 "create_time": psutil.Process(os.getpid()).create_time(),
                 "token": "live-owner",
@@ -531,7 +544,9 @@ class TestLeaseHeartbeat:
                 "version": 1,
                 "host": platform.node(),
                 "boot_id": local_boot_id(),
+                "machine_id": local_machine_id(),
                 "pidns": local_pidns(),
+                "timens": local_timens(),
                 "pid": os.getpid(),
                 "create_time": psutil.Process(os.getpid()).create_time(),
                 "token": "visible-holder-tok",
@@ -945,21 +960,39 @@ def test_kill_signals_a_live_orchestrator_after_a_wall_clock_step(
         owner.wait()
 
 
-def test_lease_from_an_earlier_boot_of_this_machine_is_taken_over(tmp_path: Path) -> None:
+def _skip_without_earlier_boot_rule() -> None:
     boot_id = local_boot_id()
     if boot_id is None or boot_id.startswith("boot:"):
         pytest.skip("needs a boot-session UUID (Linux or macOS)")
     if platform.node().lower().startswith("localhost"):
         pytest.skip("a generic host name never proves an earlier boot")
+    if local_machine_id() is None:
+        pytest.skip("an unknown machine id never proves an earlier boot")
+
+
+def _age_lease(lease_path: Path, lease: dict[str, Any], *, seconds: float) -> None:
+    """Rewrite *lease* with a heartbeat and file mtime *seconds* in the past."""
+    old = datetime.fromtimestamp(time.time() - seconds, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    lease["last_heartbeat_at"] = old
+    lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+    old_mtime = time.time() - seconds
+    os.utime(lease_path, (old_mtime, old_mtime))
+
+
+def test_lease_from_an_earlier_boot_of_this_machine_is_taken_over_once_its_heartbeat_expires(
+    tmp_path: Path,
+) -> None:
+    _skip_without_earlier_boot_rule()
     run_dir = tmp_path / "run"
     owner = _spawn_lease_owner(run_dir)
     try:
         lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
         lease = read_yaml_file(lease_path)
         # Written before a reboot: the recorded PID happens to be live now, which must
-        # not matter, because no process of an earlier boot survives it.
+        # not matter, because no process of an earlier boot survives it. Its heartbeat
+        # stopped when the machine went down.
         lease["owner_boot_id"] = _EARLIER_BOOT
-        lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+        _age_lease(lease_path, lease, seconds=STALE_THRESHOLD_S + 60)
         assert is_orchestrator_alive(run_dir) is False
         acquire_lease(run_dir)
         assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
@@ -967,6 +1000,164 @@ def test_lease_from_an_earlier_boot_of_this_machine_is_taken_over(tmp_path: Path
         release_lease(run_dir)
         owner.kill()
         owner.wait()
+
+
+def test_fresh_heartbeat_is_not_overridden_by_a_different_boot_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review E1: a cloned machine (same host name and machine id) is not an earlier boot."""
+    from metaproc.io import process_liveness as pl  # noqa: PLC0415 -- simulate another boot
+
+    _skip_without_earlier_boot_rule()
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+        # What a second machine cloned from the same image reads: the same host name and
+        # machine id, and its own kernel boot id. The owner's heartbeat is fresh.
+        monkeypatch.setattr(pl, "local_boot_id", lambda: _EARLIER_BOOT)
+        assert is_orchestrator_alive(run_dir) is True
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(run_dir)
+        assert read_yaml_file(lease_path)["owner_pid"] == owner.pid
+    finally:
+        monkeypatch.undo()
+        owner.kill()
+        owner.wait()
+
+
+def test_kill_does_not_signal_a_process_the_record_cannot_describe(tmp_path: Path) -> None:
+    """Review E5: a recorded start later than the live process's is not a verified owner."""
+    from metaproc.commands.kill import (  # noqa: PLC0415 -- focused command test
+        _kill_local_orchestrator,
+    )
+
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+        lease = read_yaml_file(lease_path)
+        if lease.get("owner_start_ticks") is not None:
+            lease["owner_start_ticks"] += 5_000_000
+        lease["owner_create_time"] += 50_000.0
+        lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+
+        result = _kill_local_orchestrator(run_dir, sig="SIGTERM", force=False)
+        assert result is not None
+        assert result["status"] == "unverified_owner", result
+        assert result["lease_cleared"] is False
+        time.sleep(0.3)
+        assert owner.poll() is None, result
+        assert lease_path.exists()
+
+        # `--force` is the operator's explicit override.
+        forced = _kill_local_orchestrator(run_dir, sig="SIGTERM", force=True)
+        assert forced is not None
+        assert forced["signal_sent"] == "SIGKILL"
+        assert owner.wait(timeout=10) is not None
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait()
+
+
+def test_stale_v1_lease_with_a_reused_pid_is_taken_over(tmp_path: Path) -> None:
+    """Review E6: a v0.7.0 lease records no start, so a stale heartbeat wins as in v0.7.0."""
+    lease_path = tmp_path / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+    lease_path.parent.mkdir(parents=True)
+    day_ago = datetime.fromtimestamp(time.time() - 86_400, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    lease_path.write_text(
+        to_yaml_string(
+            {  # the fields v0.7.0 writes
+                "owner_type": "local",
+                "owner_host": platform.node(),
+                "owner_pid": os.getppid(),  # a live process that is not the old orchestrator
+                "owner_token": "0123456789abcdef",
+                "started_at": day_ago,
+                "last_heartbeat_at": day_ago,
+                "command_summary": "run-process",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_orchestrator_alive(tmp_path) is False
+    acquire_lease(tmp_path)
+    assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
+    release_lease(tmp_path)
+
+
+def test_fresh_v1_lease_with_a_live_pid_still_blocks(tmp_path: Path) -> None:
+    """The v0.7.0 order: a fresh heartbeat and a live same-host PID hold the lease."""
+    lease_path = tmp_path / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+    lease_path.parent.mkdir(parents=True)
+    now = _now_iso()
+    lease_path.write_text(
+        to_yaml_string(
+            {
+                "owner_type": "local",
+                "owner_host": platform.node(),
+                "owner_pid": os.getppid(),
+                "owner_token": "0123456789abcdef",
+                "started_at": now,
+                "last_heartbeat_at": now,
+                "command_summary": "run-process",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_orchestrator_alive(tmp_path) is True
+    with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+        acquire_lease(tmp_path)
+
+
+_V070_LEASE = Path(__file__).parent / "fixtures" / "v0_7_0_records" / "orchestrator-lease.yaml"
+
+
+def _write_v070_lease(run_dir: Path, *, owner_pid: int, heartbeat_age_s: float) -> Path:
+    """Write the lease v0.7.0 wrote, for this host, *owner_pid*, and a heartbeat age."""
+    lease = read_yaml_file(_V070_LEASE)
+    assert "lease_schema" not in lease and "owner_boot_id" not in lease
+    stamp = datetime.fromtimestamp(time.time() - heartbeat_age_s, tz=UTC).strftime(
+        "%Y-%m-%dT%H:%M:%S"
+    )
+    lease.update(
+        owner_host=platform.node(), owner_pid=owner_pid, started_at=stamp, last_heartbeat_at=stamp
+    )
+    lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+    lease_path.parent.mkdir(parents=True, exist_ok=True)
+    lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+    return lease_path
+
+
+def _exited_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+@pytest.mark.parametrize(
+    ("owner", "heartbeat_age_s", "alive"),
+    [
+        ("live", 0.0, True),
+        ("exited", 0.0, False),
+        ("live", STALE_THRESHOLD_S + 60, False),
+        ("exited", STALE_THRESHOLD_S + 60, False),
+    ],
+)
+def test_v070_lease_fixture_is_judged_as_v070_judged_it(
+    tmp_path: Path, owner: str, heartbeat_age_s: float, alive: bool
+) -> None:
+    """Review E9: a lease captured from v0.7.0: fresh and live holds, anything else is taken."""
+    owner_pid = os.getppid() if owner == "live" else _exited_pid()
+    lease_path = _write_v070_lease(tmp_path, owner_pid=owner_pid, heartbeat_age_s=heartbeat_age_s)
+    assert is_orchestrator_alive(tmp_path) is alive
+    if alive:
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(tmp_path)
+    else:
+        acquire_lease(tmp_path)
+        assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
+        release_lease(tmp_path)
 
 
 @pytest.mark.parametrize("bad_pid", [True, False, 0, -7, "0", 3.5])

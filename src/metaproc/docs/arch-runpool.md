@@ -452,14 +452,53 @@ whose resolved limit differs.
 
 No daemon is required; a later acquisition reclaims a slot once its owner and its
 recorded child are proven dead.
-A process is proven dead when it is gone, or its PID now names a different process, on
-this host, boot, and PID namespace, or when its slot was recorded during an earlier boot
-of this machine (same host name and machine id, a different boot-session id), so slots
-held when the host went down are reclaimed after a reboot.
-Process identity is the start time in clock ticks since boot on Linux and the kernel’s
-stored start time on macOS, so a wall-clock step never makes a live holder look dead.
-A slot whose owner cannot be proven dead (another host, another PID namespace of the
-current boot, or a record the gate cannot read) is never reclaimed automatically.
+Host slots, orchestrator leases, and directory locks judge an owner by one rule, the one
+strif’s `dir_lock` applies to the owners of its locks:
+
+- **Current boot.** An owner is probed by PID and start time only when its record names
+  this host name, machine id, boot-session id, Linux PID namespace, and Linux time
+  namespace, and `/proc` belongs to the reader’s own PID namespace.
+  It is dead when its PID is gone or now names a process that started later.
+  Process identity is the start time in clock ticks since boot on Linux, which is
+  comparable only within one time namespace, and the kernel’s stored start time on
+  macOS, so a wall-clock step never makes a live holder look dead.
+- **Earlier boot.** An owner is dead without a probe when its record names this host
+  name, which must not be generic (`localhost` and its variants), this machine id, and
+  this PID namespace, with a boot-session id other than the current one.
+  So a slot that a host process held when the machine went down is reclaimed after a
+  reboot.
+- Anything else is **unknown**, and an unknown owner is never reclaimed automatically.
+
+The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
+UUID (macOS), never the identifier itself.
+
+The rule has limits:
+
+- It assumes that machines sharing a slot directory (a home directory on a shared mount,
+  or `METAPROC_AUTH_POOL_LOCK_DIR`) never share both a host name and a machine id.
+  Machines cloned from one image without regenerating `/etc/machine-id` break it: each
+  would take the other’s live slots and locks for leftovers of an earlier boot.
+  Give each clone its own machine id (`systemd-machine-id-setup`) or host name.
+  The orchestrator lease does not rely on this: it takes over a lease from an earlier
+  boot only once the lease’s heartbeat has also expired.
+  A slot has no heartbeat, since its record is written only at acquisition and when a
+  child is recorded, so its age cannot tell a live holder from a dead boot.
+- It assumes that the boot-session id is the kernel’s. A container shown a private boot
+  id that shares the host’s PID namespace would look like an earlier boot; one with its
+  own PID namespace, the usual case, is safe, because the rule requires the same PID
+  namespace.
+- These owners stay unknown after a reboot and need manual cleanup: one on another host;
+  one in a container, whose PID namespace is new after a restart; one on a machine with
+  a generic host name, without a machine id, or whose machine id changed; and one on a
+  platform without an exact boot-session id.
+  An owner in another time namespace than the reader, or seen through a `/proc` mounted
+  from another PID namespace, is unknown too.
+- A slot held by a metaproc v0.7.0 process records no scope fields.
+  It is probed by PID and wall-clock start time, as v0.7.0 did, so a clock step during
+  an upgrade can still make its holder look dead.
+
+A slot whose owner cannot be proven dead, or whose record the gate cannot read, is never
+reclaimed automatically.
 `metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator
 reference (Clearing Stuck Host Slots) describes how to remove it.
 Process-tree inspection is supporting evidence only; the slot directory is the
