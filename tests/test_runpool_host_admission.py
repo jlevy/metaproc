@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 import platform
 import shutil
@@ -26,6 +27,7 @@ from metaproc.io._lock_fs import (
 from metaproc.io.process_liveness import (
     ProcessIdentity,
     current_process_identity,
+    local_boot_id,
     parse_float,
 )
 from metaproc.runpool import host_admission as ha
@@ -279,7 +281,10 @@ def test_host_admission_refuses_symlinks_and_fails_closed_on_remote_scope(tmp_pa
         asyncio.run(gate.acquire(label="x", pool_id="p"))
     assert slot_symlink.is_symlink()
     assert keep.read_text(encoding="utf-8") == "do not delete"
-    assert list_host_admission_slots(root_dir=slots_root) == []
+    # The symlink blocks slot-0, so the operator view lists it instead of hiding it.
+    [listed_symlink] = list_host_admission_slots(root_dir=slots_root)
+    assert listed_symlink.status == "unreadable"
+    assert listed_symlink.unreadable_detail == "slot path is a symlink"
 
     # Foreign-host slot with a dead-looking PID fails closed (never reclaimed).
     slot_symlink.unlink()
@@ -303,7 +308,9 @@ def test_host_admission_refuses_symlinks_and_fails_closed_on_remote_scope(tmp_pa
     assert slot_dir.is_dir()
     listed = list_host_admission_slots(root_dir=slots_root)
     assert len(listed) == 1
-    assert listed[0].status == "alive"
+    # The gate cannot prove a remote owner dead, so the listing says so instead of "alive".
+    assert listed[0].status == "unknown"
+    assert listed[0].owner_alive is None
 
 
 def test_host_admission_prunes_expired_flat_sidecars(tmp_path: Path) -> None:
@@ -1815,3 +1822,153 @@ def test_d2_d3_d5_d6_e1_e2_slot_hardening(tmp_path: Path, monkeypatch: pytest.Mo
         assert lease_e.lease_file.is_file()
         gate.release(lease_e)
         assert not lease_e.slot_dir.exists()
+
+
+# --- Clock-independent identity, earlier boots, and fail-closed visibility ---
+
+_EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
+
+
+def _uuid_boot_id_required() -> None:
+    boot_id = local_boot_id()
+    if boot_id is None or boot_id.startswith("boot:"):
+        pytest.skip("needs a boot-session UUID (Linux or macOS)")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="simulates Linux btime")
+def test_live_slot_holder_survives_wall_clock_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clock step must not make a live owner and its live child look dead."""
+    import psutil._pslinux as pslinux  # noqa: PLC0415 -- Linux-only psutil backend
+
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
+    )
+    lease = asyncio.run(gate.acquire(label="live", pool_id="p"))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        gate.record_child(lease, child_pid=child.pid, external_id=None, backend="local")
+        payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+        assert payload["owner_start_ticks"] is not None
+        assert payload["child_start_ticks"] is not None
+
+        real_btime = pslinux.boot_time()
+        monkeypatch.setattr(pslinux, "boot_time", lambda: real_btime + 2.0)
+
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="contender", pool_id="p2"))
+        assert json.loads(lease.lease_file.read_text(encoding="utf-8"))["token"] == lease.token
+        [snapshot] = list_host_admission_slots(root_dir=slots_root)
+        assert snapshot.status == "alive"
+    finally:
+        child.kill()
+        child.wait()
+        gate.release(lease)
+
+
+def test_slot_left_by_an_earlier_boot_of_this_machine_is_reclaimed(tmp_path: Path) -> None:
+    """After a reboot, slots held when the host went down are reclaimed, as on main."""
+    _uuid_boot_id_required()
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.3
+    )
+    lease = asyncio.run(gate.acquire(label="crashed", pool_id="old"))
+    payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+    # The owner never released, and the host has rebooted since. Its PID is live now
+    # (this test process), which must not matter: no process of an earlier boot survives.
+    payload["owner_boot_id"] = _EARLIER_BOOT
+    lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+    day_ago = time.time() - 86_400
+    os.utime(lease.slot_dir, (day_ago, day_ago))
+
+    [snapshot] = list_host_admission_slots(root_dir=slots_root)
+    assert snapshot.status == "stale"
+    assert snapshot.owner_alive is False
+
+    after = asyncio.run(gate.acquire(label="after-reboot", pool_id="new"))
+    try:
+        assert after.slot_id == 0
+        assert after.token != lease.token
+    finally:
+        gate.release(after)
+
+
+def test_slot_from_another_pid_namespace_of_this_boot_is_listed_unknown(tmp_path: Path) -> None:
+    """An owner the gate cannot prove dead is never reclaimed and never reported alive."""
+    _uuid_boot_id_required()
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.1
+    )
+    lease = asyncio.run(gate.acquire(label="container", pool_id="old"))
+    payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+    payload["owner_pidns"] = "pid:[4026500000]"
+    lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+    day_ago = time.time() - 86_400
+    os.utime(lease.slot_dir, (day_ago, day_ago))
+    try:
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="blocked", pool_id="new"))
+        [snapshot] = list_host_admission_slots(root_dir=slots_root)
+        assert snapshot.status == "unknown"
+        assert snapshot.owner_alive is None
+        assert snapshot.as_dict()["status"] == "unknown"
+    finally:
+        gate.release(lease)
+
+
+@pytest.mark.parametrize(
+    "bad_pid", [None, "not-a-pid", float("nan"), 3.5, True, False, 0, -7, "0", "12"]
+)
+def test_malformed_owner_pid_is_unknown_in_local_scope(bad_pid: object) -> None:
+    """The same rule as for orchestrator leases: a PID that is not a positive int is unknown."""
+    ident = current_process_identity()
+    payload: dict[str, object] = {
+        "owner_host": ident.host,
+        "owner_machine_id": ident.machine_id,
+        "owner_boot_id": ident.boot_id,
+        "owner_pidns": ident.pidns,
+        "owner_pid": bad_pid,
+        "owner_create_time": None,
+    }
+    assert (
+        ha._slot_process_liveness(payload, pid_key="owner_pid", create_time_key="owner_create_time")
+        is None
+    )
+    # A malformed recorded child is unknown too; only a missing child means "none yet".
+    payload["owner_pid"] = os.getpid()
+    payload["child_pid"] = bad_pid
+    expected = False if bad_pid is None else None
+    assert (
+        ha._slot_process_liveness(payload, pid_key="child_pid", create_time_key="child_create_time")
+        is expected
+    )
+
+
+def test_int_or_none_rejects_non_integral_floats() -> None:
+    assert ha._int_or_none(3.5) is None
+    assert ha._int_or_none(3.0) == 3
+
+
+def test_unreadable_slot_is_listed_and_its_refusal_logged_once_per_acquire(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    slots_root = tmp_path / "slots"
+    slot_dir = slots_root / "local-agents" / "slot-0"
+    (slot_dir / "unexpected-subdir").mkdir(parents=True)
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2
+    )
+    with caplog.at_level(logging.WARNING, logger="metaproc.runpool.host_admission"):
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="blocked", pool_id="p"))
+    refusals = [r for r in caplog.records if "Refusing to reclaim" in r.getMessage()]
+    assert len(refusals) == 1
+
+    [snapshot] = list_host_admission_slots(root_dir=slots_root)
+    assert snapshot.status == "unreadable"
+    assert snapshot.unreadable_detail
+    assert slot_dir.is_dir()

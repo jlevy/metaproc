@@ -20,7 +20,6 @@ from metaproc.io.orchestrator_lease import (
     clear_orchestrator_lease,
 )
 from metaproc.io.process_liveness import (
-    PROCESS_CREATE_TIME_TOLERANCE_S,
     boot_ids_match,
     is_local_pid_alive,
     local_boot_id,
@@ -28,7 +27,8 @@ from metaproc.io.process_liveness import (
     local_pidns,
     parse_float,
     parse_pid,
-    process_create_time,
+    parse_start_ticks,
+    process_identity_matches,
 )
 from metaproc.output import OutputFormat
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
@@ -100,6 +100,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     raw_pidns = raw.get("owner_pidns")
     owner_pidns = raw_pidns if isinstance(raw_pidns, str) and raw_pidns else None
     owner_create_time = parse_float(raw.get("owner_create_time"))
+    owner_start_ticks = parse_start_ticks(raw.get("owner_start_ticks"))
     raw_schema = raw.get("lease_schema")
     is_v2 = (
         isinstance(raw_schema, int)
@@ -140,12 +141,15 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
             "message": "No local runpool exists, and the orchestrator lease has no PID.",
         }
 
-    # Refuse to signal a recycled PID whose process creation time no longer matches.
-    if owner_create_time is not None:
-        actual_create_time = process_create_time(owner_pid)
+    # Refuse to signal a recycled PID whose recorded start identity no longer matches.
+    # `start_ticks` does not move when the wall clock is stepped; `create_time` is only
+    # the fallback for leases without it.
+    if owner_create_time is not None or owner_start_ticks is not None:
         if (
-            actual_create_time is not None
-            and abs(actual_create_time - owner_create_time) > PROCESS_CREATE_TIME_TOLERANCE_S
+            process_identity_matches(
+                owner_pid, create_time=owner_create_time, start_ticks=owner_start_ticks
+            )
+            is False
         ):
             lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
             return {
@@ -164,7 +168,9 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     os_sig = signal_mod.SIGKILL if force else _parse_signal(effective_sig)
     status = _send_signal(owner_pid, os_sig)
     if status == "signaled":
-        status = _wait_for_exit(owner_pid, create_time=owner_create_time)
+        status = _wait_for_exit(
+            owner_pid, create_time=owner_create_time, start_ticks=owner_start_ticks
+        )
     lease_cleared = status in {"terminated", "already_exited"} and clear_orchestrator_lease(
         run_dir, owner_token=owner_token or None
     )
@@ -201,10 +207,12 @@ def _send_signal(pid: int, sig: signal_mod.Signals) -> str:
     return "signaled"
 
 
-def _wait_for_exit(pid: int, *, create_time: float | None = None) -> str:
+def _wait_for_exit(
+    pid: int, *, create_time: float | None = None, start_ticks: int | None = None
+) -> str:
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if not is_local_pid_alive(pid, create_time=create_time):
+        if not is_local_pid_alive(pid, create_time=create_time, start_ticks=start_ticks):
             return "terminated"
         time.sleep(0.2)
     return "still_running"

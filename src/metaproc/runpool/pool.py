@@ -1356,6 +1356,15 @@ class RunPool:
             exc.add_note(f"RunPool shutdown also failed: {cleanup_exc!r}")
             log.exception("RunPool shutdown failed while handling the caller's exception")
 
+    def suppress_status_writes(self) -> None:
+        """Stop writing ``runpool-status.yaml`` and ``scale-state.yaml`` from now on.
+
+        An orchestrator that loses its lease calls this before it cancels its own
+        tasks, so the cancellation unwind (``admit_code`` and submission ``finally``
+        blocks) cannot overwrite status files the successor orchestrator now owns.
+        """
+        self._suppress_status_writes = True
+
     async def shutdown(
         self,
         timeout_s: float | None = None,
@@ -1371,7 +1380,7 @@ class RunPool:
         orchestrator.
         """
         if not write_status:
-            self._suppress_status_writes = True
+            self.suppress_status_writes()
         if timeout_s is None:
             current_task = asyncio.current_task()
             timeout_s = 0.0 if current_task is not None and current_task.cancelling() else 30.0

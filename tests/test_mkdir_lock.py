@@ -366,11 +366,12 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
     if sys.platform in {"darwin", "linux"}:
         assert ml._probe_local_pid(1) is True
 
-    # 7. Mismatched host, boot_id, or pidns -> unknown (fail closed).
+    # 7. Mismatched host or pidns, or a boot-id mismatch that does not prove an
+    # earlier boot of this host -> unknown (fail closed).
     for label, overrides in [
         ("remote-host", {"host": "other-host.example"}),
-        ("other-boot", {"boot_id": "different-boot-uuid"}),
         ("other-pidns", {"pidns": "pid:[9999999999]"}),
+        ("fallback-boot", {"boot_id": "boot:1700000000"}),
     ]:
         record = _dead_owner_record(f"scope-{label}")
         record.update(overrides)
@@ -378,6 +379,48 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
         with pytest.raises(LockTimeoutError):
             acquire_dir_lock(lock_path, timeout=0.0)
         assert release_dir_lock(lock_path) is True
+
+
+_EARLIER_BOOT_ID = "11111111-2222-4333-8444-555555555555"
+_CURRENT_BOOT_ID = "22222222-3333-4444-8555-666666666666"
+
+
+def test_lock_held_when_the_host_went_down_is_reclaimed_after_a_reboot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("platform.node", lambda: "build-host")
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
+    lock_path = tmp_path / "rebooted.lock"
+    record = _dead_owner_record("held-at-reboot")
+    record["boot_id"] = _EARLIER_BOOT_ID
+    _write_owner_record(lock_path, record)
+
+    lease = acquire_dir_lock(lock_path, timeout=0.0)
+    assert lease.release() is True
+
+
+@pytest.mark.parametrize(
+    ("host", "overrides"),
+    [
+        pytest.param("localhost", {}, id="generic-host-name"),
+        pytest.param("build-host", {"pidns": "pid:[9999999999]"}, id="other-pid-namespace"),
+        pytest.param("build-host", {"boot_id": "boot:1700000000"}, id="clock-derived-boot-id"),
+    ],
+)
+def test_boot_mismatch_that_does_not_prove_a_reboot_keeps_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, overrides: dict[str, object]
+) -> None:
+    monkeypatch.setattr("platform.node", lambda: host)
+    monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
+    lock_path = tmp_path / "unknown-scope.lock"
+    record = _dead_owner_record("unknown-scope")
+    record["boot_id"] = _EARLIER_BOOT_ID
+    record.update(overrides)
+    _write_owner_record(lock_path, record)
+
+    with pytest.raises(LockTimeoutError):
+        acquire_dir_lock(lock_path, timeout=0.0)
+    assert release_dir_lock(lock_path) is True
 
 
 def test_stdlib_liveness_edge_cases_and_linux_proc_stat_parser(

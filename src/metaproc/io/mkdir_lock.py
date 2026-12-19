@@ -18,8 +18,8 @@ Fail-closed reclaim policy:
     This module is a mutex, not a timed lease; timed takeovers belong in a
     separate fenced-lease abstraction that detects displacement before writing.
     With ``reclaim_dead=True`` (default), only holders strictly proven dead on
-    the local ``(host, boot_id, pidns, pid, create_time)`` scope are
-    quarantined in one syscall via ``os.rename(lock_path, .<name>.stale-<token>)``
+    the local ``(host, boot_id, pidns, pid, start_ticks/create_time)`` scope, or
+    recorded by this host and PID namespace during an earlier boot, are quarantined in one syscall via ``os.rename(lock_path, .<name>.stale-<token>)``
     while protected by a ``.<name>.guard-<24hex>`` hazard-pointer guard.
     All four sidecars (``.stage-``, ``.stale-``, ``.clean-``, ``.guard-``) share
     an equal 32-byte basename overhead so any acquirable lock name can also be
@@ -93,6 +93,9 @@ _ANY_GUARD_RE = re.compile(r"^\..+\.guard-[0-9a-f]{24}$")
 _CREATE_TIME_TOLERANCE_S = 1.0
 _BOOT_FALLBACK_TOLERANCE_S = 5
 _BOOT_PREFIX = "boot:"
+_GENERIC_HOST_NAMES = frozenset(
+    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6"}
+)
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -272,6 +275,20 @@ def _boot_ids_match(recorded: str | None, current: str | None) -> bool:
             delta = abs(int(recorded[len(_BOOT_PREFIX) :]) - int(current[len(_BOOT_PREFIX) :]))
             return delta <= _BOOT_FALLBACK_TOLERANCE_S
     return False
+
+
+def _is_earlier_boot_of_this_host(host: str, recorded: str, current: str) -> bool:
+    """Return whether a record with this host's name and PID namespace is from an earlier boot.
+
+    Both boot ids must be exact kernel boot ids, not ``boot:<seconds>`` fallbacks,
+    which a clock step can change without a reboot. Generic host names
+    (``localhost`` and its variants) never qualify: unrelated machines share them.
+    """
+    if host.lower() in _GENERIC_HOST_NAMES:
+        return False
+    if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
+        return False
+    return recorded != current
 
 
 def _local_pidns() -> str | None:
@@ -461,10 +478,13 @@ def _probe_owner_liveness(owner: dict[str, object]) -> bool | None:
         return None
     cur_boot, raw_boot = _local_boot_id(), owner.get("boot_id")
     rec_boot = raw_boot if isinstance(raw_boot, str) and raw_boot else None
-    if cur_boot is None or not _boot_ids_match(rec_boot, cur_boot):
-        return None
     if not _pidns_matches_local(owner.get("pidns")):
         return None
+    if cur_boot is None or rec_boot is None:
+        return None
+    if not _boot_ids_match(rec_boot, cur_boot):
+        # Every process of an earlier boot of this host has exited.
+        return False if _is_earlier_boot_of_this_host(raw_host, rec_boot, cur_boot) else None
     raw_pid = owner.get("pid")
     if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
         return None

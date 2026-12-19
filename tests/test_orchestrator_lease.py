@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import os
 import platform
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import psutil
@@ -719,8 +724,6 @@ class TestLeaseHeartbeat:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Off-thread lease loss wakes cancellation_event and cancels orch_task safely in debug mode."""
-        from typing import Any  # noqa: PLC0415 -- focused command test
-
         from typer.testing import CliRunner  # noqa: PLC0415 -- focused command test
 
         from metaproc.cli import app  # noqa: PLC0415 -- focused command test
@@ -848,10 +851,251 @@ class TestLeaseHeartbeat:
             status_path.write_text("pool_id: replacement-owner\n", encoding="utf-8")
             scale_path.write_text("updated_at: replacement-owner\n", encoding="utf-8")
 
-            await pool.shutdown(timeout_s=0.0, write_status=False)
+            # Production order (run_process._cancel_on_loop, then aclose(lease_lost=True)):
+            # mute status, cancel the orchestration task and let it unwind, then shut down.
+            pool.suppress_status_writes()
+            task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            await pool.shutdown(timeout_s=0.0, write_status=False)
 
         asyncio.run(_check_displaced_shutdown_with_active_task())
         assert status_path.read_text(encoding="utf-8") == "pool_id: replacement-owner\n"
         assert scale_path.read_text(encoding="utf-8") == "updated_at: replacement-owner\n"
+
+
+# --- Clock steps, earlier boots, displaced writes, and the final release ---
+
+_EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
+
+
+def _spawn_lease_owner(run_dir: Path) -> subprocess.Popen[str]:
+    owner_src = textwrap.dedent(
+        f"""
+        import time
+        from pathlib import Path
+        from metaproc.io.orchestrator_lease import acquire_lease
+        acquire_lease(Path({str(run_dir)!r}), command_summary="live owner")
+        print("ready", flush=True)
+        time.sleep(120)
+        """
+    )
+    owner = subprocess.Popen([sys.executable, "-c", owner_src], stdout=subprocess.PIPE, text=True)
+    assert owner.stdout is not None
+    assert owner.stdout.readline().strip() == "ready"
+    return owner
+
+
+def _step_wall_clock(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    import psutil._pslinux as pslinux  # noqa: PLC0415 -- Linux-only psutil backend
+
+    real_btime = pslinux.boot_time()
+    monkeypatch.setattr(pslinux, "boot_time", lambda: real_btime + seconds)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="simulates Linux btime")
+def test_live_orchestrator_keeps_its_lease_across_a_wall_clock_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        lease = read_yaml_file(run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE)
+        assert lease["owner_pid"] == owner.pid
+        assert lease["owner_start_ticks"] is not None
+
+        _step_wall_clock(monkeypatch, 2.0)
+
+        assert is_orchestrator_alive(run_dir) is True
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(run_dir)
+        assert read_yaml_file(run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE)["owner_pid"] == (
+            owner.pid
+        )
+    finally:
+        monkeypatch.undo()
+        owner.kill()
+        owner.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="simulates Linux btime")
+def test_kill_signals_a_live_orchestrator_after_a_wall_clock_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`metaproc kill` must not mistake a live owner for a recycled PID after a clock step."""
+    from metaproc.commands.kill import (  # noqa: PLC0415 -- focused command test
+        _kill_local_orchestrator,
+    )
+
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        _step_wall_clock(monkeypatch, 2.0)
+        result = _kill_local_orchestrator(run_dir, sig="SIGTERM", force=False)
+        assert result is not None
+        assert result["status"] == "terminated", result
+        assert owner.wait(timeout=10) is not None
+    finally:
+        monkeypatch.undo()
+        if owner.poll() is None:
+            owner.kill()
+        owner.wait()
+
+
+def test_lease_from_an_earlier_boot_of_this_machine_is_taken_over(tmp_path: Path) -> None:
+    boot_id = local_boot_id()
+    if boot_id is None or boot_id.startswith("boot:"):
+        pytest.skip("needs a boot-session UUID (Linux or macOS)")
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+        lease = read_yaml_file(lease_path)
+        # Written before a reboot: the recorded PID happens to be live now, which must
+        # not matter, because no process of an earlier boot survives it.
+        lease["owner_boot_id"] = _EARLIER_BOOT
+        lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+        assert is_orchestrator_alive(run_dir) is False
+        acquire_lease(run_dir)
+        assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
+    finally:
+        release_lease(run_dir)
+        owner.kill()
+        owner.wait()
+
+
+@pytest.mark.parametrize("bad_pid", [True, False, 0, -7, "0", 3.5])
+def test_v2_lease_with_malformed_owner_pid_is_not_judged_dead(
+    tmp_path: Path, bad_pid: object
+) -> None:
+    acquire_lease(tmp_path)
+    lease_path = tmp_path / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+    lease = read_yaml_file(lease_path)
+    lease["owner_pid"] = bad_pid
+    lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+    try:
+        # Unknown owner: the fresh heartbeat decides, so the lease is still live.
+        assert is_orchestrator_alive(tmp_path) is True
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(tmp_path)
+    finally:
+        lease_path.unlink()
+
+
+def _write_code_step_process(tmp_path: Path, name: str, command: str) -> Path:
+    proc_file = tmp_path / f"{name}.process.md"
+    proc_file.write_text(
+        f"---\nprocess:\n  name: {name}\n  steps:\n    - id: step\n"
+        f"      mode: code\n      command: '{command}'\n---\n",
+        encoding="utf-8",
+    )
+    return proc_file
+
+
+def _invoke_run_process(proc_file: Path, runs_dir: Path, run_id: str) -> Any:
+    from typer.testing import CliRunner  # noqa: PLC0415 -- focused command test
+
+    from metaproc.cli import app  # noqa: PLC0415 -- focused command test
+
+    return CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(proc_file),
+            "--var",
+            f"RUNS_DIR={runs_dir}",
+            "--var",
+            f"RUN_ID={run_id}",
+        ],
+    )
+
+
+def test_displaced_orchestrator_leaves_successor_run_status_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After it detects lease loss, a real run-process writes no more run-level status."""
+    from metaproc.commands import run_process as rp  # noqa: PLC0415 -- focused command test
+
+    monkeypatch.setattr(
+        "metaproc.runpool.host_admission.default_host_admission_root",
+        lambda: tmp_path / "host-slots",
+    )
+    proc_file = _write_code_step_process(tmp_path, "lease-loss", "sleep 30")
+    run_dir = tmp_path / "runs" / "r1"
+    run_status_files = [
+        run_dir / STATE_DIR / name
+        for name in ("process-status.yaml", "runpool-status.yaml", "scale-state.yaml")
+    ]
+    at_loss: dict[Path, bytes | None] = {}
+    original_hb = LeaseHeartbeat
+    real_mark_lease_lost = rp.RunExecutionContext.mark_lease_lost
+
+    def fast_hb(target: Path, **_kw: object) -> LeaseHeartbeat:
+        return original_hb(target, interval=0.05, stale_threshold_s=0.2)
+
+    def snapshotting_mark_lease_lost(self: rp.RunExecutionContext) -> None:
+        # The event loop acts on the heartbeat thread's loss report here, before it
+        # cancels anything. Writes between the report and this point are the
+        # unfenced detection window, not writes after detection.
+        if not at_loss:
+            for path in run_status_files:
+                at_loss[path] = path.read_bytes() if path.exists() else None
+        real_mark_lease_lost(self)
+
+    monkeypatch.setattr(rp, "LeaseHeartbeat", fast_hb)
+    monkeypatch.setattr(rp.RunExecutionContext, "mark_lease_lost", snapshotting_mark_lease_lost)
+    stolen = threading.Event()
+
+    def thief() -> None:
+        lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+        process_status = run_dir / STATE_DIR / "process-status.yaml"
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not stolen.is_set():
+            time.sleep(0.05)
+            with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                if "running" not in process_status.read_text(encoding="utf-8"):
+                    continue
+                time.sleep(0.3)  # let start-up status writes settle
+                # Take the lease the way a successor would, under the mutation lock, so
+                # a concurrent heartbeat refresh cannot write the old token back.
+                with _LeaseWriteLock(run_dir):
+                    data = read_yaml_file(lease_path)
+                    data["owner_token"] = "successor-token"
+                    with atomic_output_file(lease_path) as tmp:
+                        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+                stolen.set()
+
+    thief_thread = threading.Thread(target=thief, daemon=True)
+    thief_thread.start()
+    result = _invoke_run_process(proc_file, tmp_path / "runs", "r1")
+    thief_thread.join(timeout=5.0)
+    assert stolen.is_set()
+    assert isinstance(result.exception, OrchestratorLeaseLostError), result.output
+    assert at_loss, "lease loss was never detected"
+    for path, before in at_loss.items():
+        after = path.read_bytes() if path.exists() else None
+        assert after == before, f"{path.name} was rewritten after lease loss was detected"
+
+
+def test_release_error_does_not_fail_a_completed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "metaproc.runpool.host_admission.default_host_admission_root",
+        lambda: tmp_path / "host-slots",
+    )
+    proc_file = _write_code_step_process(tmp_path, "ok", "true")
+
+    def release_with_transient_eio(run_dir: Path) -> None:
+        def eio(path: object, *_a: object, **_kw: object) -> object:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+
+        with monkeypatch.context() as patched:
+            patched.setattr("metaproc.io.orchestrator_lease.read_yaml_file", eio)
+            release_lease(run_dir)
+
+    monkeypatch.setattr("metaproc.commands.run_process.release_lease", release_with_transient_eio)
+    result = _invoke_run_process(proc_file, tmp_path / "runs", "r1")
+    assert result.exit_code == 0, (result.exit_code, result.exception, result.output)
+    status = read_yaml_file(tmp_path / "runs" / "r1" / STATE_DIR / "process-status.yaml")
+    assert status["state"] == "completed"
