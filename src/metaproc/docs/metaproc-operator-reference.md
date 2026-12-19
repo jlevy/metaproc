@@ -516,8 +516,10 @@ its limits are in `metaproc help arch-runpool` under Host Coordination.
 - `unknown`: the owner cannot be proven dead.
   It ran on another host or machine, in another PID namespace (for example a container
   that has since restarted) or time namespace, or in an earlier boot that its record
-  cannot prove: a generic host name such as `localhost`, a missing or changed machine
-  id, or a platform without an exact boot-session id.
+  cannot prove: one in a container or a WSL2 distribution (any PID namespace but the
+  host’s own, even when it comes back with the same namespace number), a generic host
+  name such as `localhost`, a missing or changed machine id, or a platform without an
+  exact boot-session id.
   A malformed PID is unknown too, and every slot is unknown to a reader whose `/proc`
   was mounted from another PID namespace.
 - `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the

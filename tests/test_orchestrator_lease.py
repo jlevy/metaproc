@@ -999,6 +999,52 @@ def test_lease_from_an_earlier_boot_of_this_machine_is_taken_over_once_its_heart
         owner.wait()
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux PID namespaces")
+def test_container_lease_from_an_earlier_boot_waits_for_its_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strif review M1: a container's lease never proves an earlier boot.
+
+    Its owner is unknown after a reboot, so the lease is taken over only once its
+    heartbeat has expired, as for any owner the reader cannot probe.
+    """
+    from metaproc.io import process_liveness as pl  # noqa: PLC0415 -- simulate a container
+
+    _skip_without_earlier_boot_rule()
+    container_pidns = "pid:[4026532312]"
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+        lease = read_yaml_file(lease_path)
+        lease["owner_boot_id"] = _EARLIER_BOOT
+        lease["owner_pidns"] = container_pidns
+        lease_path.write_text(to_yaml_string(lease), encoding="utf-8")
+        monkeypatch.setattr(pl, "local_pidns", lambda: container_pidns)
+        assert (
+            pl.owner_scope(
+                host=lease["owner_host"],
+                machine_id=lease["owner_machine_id"],
+                boot_id=_EARLIER_BOOT,
+                pidns=container_pidns,
+                timens=lease["owner_timens"],
+            )
+            == "unknown"
+        )
+        assert is_orchestrator_alive(run_dir) is True
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(run_dir)
+        _age_lease(lease_path, lease, seconds=STALE_THRESHOLD_S + 60)
+        assert is_orchestrator_alive(run_dir) is False
+        acquire_lease(run_dir)
+        assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
+    finally:
+        release_lease(run_dir)
+        monkeypatch.undo()
+        owner.kill()
+        owner.wait()
+
+
 def test_fresh_heartbeat_is_not_overridden_by_a_different_boot_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
