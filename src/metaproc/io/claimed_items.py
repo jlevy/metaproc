@@ -1,13 +1,14 @@
 """Claimed-item registry helpers for cloud worker scaling.
 
-Item claims across concurrent workers are serialized by a directory mutex
+Item claims across concurrent workers are serialized by strif's directory mutex
 (``.claim.lock``) using fail-closed scoped dead-owner liveness reclamation
 (``reclaim_dead=True``). Crashed local workers on the same host/boot/PID
 namespace are reclaimed automatically; remote-host locks are never evicted by
 age so live workers cannot suffer split-brain under slow shared-filesystem I/O.
 If a remote Spot worker VM is preempted while inside :func:`claim_item`,
-surviving workers fail closed with :exc:`ClaimLockTimeoutError` until the lock
-directory is cleared after confirming the holder VM is terminal.
+surviving workers fail closed with :exc:`ClaimLockTimeoutError` until an operator
+confirms the holder VM is terminal and calls
+``strif.release_mkdir_lock(lock_path, token=...)`` with the token the error names.
 """
 
 from __future__ import annotations
@@ -19,9 +20,8 @@ from pathlib import Path
 
 from frontmatter_format import read_yaml_file, to_yaml_string
 from pydantic import BaseModel, Field
-from strif import atomic_write_text
+from strif import LockTimeoutError, atomic_write_text, mkdir_lock
 
-from metaproc.io.mkdir_lock import MkdirLockTimeoutError, mkdir_lock
 from metaproc.paths import CLAIMED_ITEMS_FILE, step_state_dir
 
 CLAIM_LOCK_DIR = ".claim.lock"
@@ -29,7 +29,7 @@ CLAIM_LOCK_TIMEOUT_S = 90.0
 CLAIM_LOCK_POLL_S = 0.05
 
 
-ClaimLockTimeoutError = MkdirLockTimeoutError
+ClaimLockTimeoutError = LockTimeoutError
 
 
 class ClaimedItemsRecord(BaseModel):
@@ -109,14 +109,19 @@ def _step_claim_lock(run_dir: Path, step_id: str) -> Generator[None]:
     """Serialize claim_item for a step via an NFS-safe directory mutex.
 
     Uses fail-closed local-scope dead-owner reclamation (never age-based
-    eviction of remote-host locks). See :mod:`metaproc.io.mkdir_lock` for the
+    eviction of remote-host locks); see ``strif.mkdir_lock`` for the
     shared-filesystem locking primitive and rationale.
+
+    Teardown follows ``strif.mkdir_lock``: after a normal exit, a lost lock raises
+    ``LockLostError`` and a release failure raises ``OSError``, because two workers
+    may then have claimed the same item; when the body raised, its exception wins.
     """
     lock_path = step_state_dir(run_dir, step_id) / CLAIM_LOCK_DIR
     with mkdir_lock(
         lock_path,
         timeout=CLAIM_LOCK_TIMEOUT_S,
         poll_interval=CLAIM_LOCK_POLL_S,
+        make_parents=True,
     ):
         yield
 

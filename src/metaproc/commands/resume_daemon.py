@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import typer
-from strif import atomic_output_file
+from strif import LockTimeoutError, acquire_mkdir_lock, atomic_output_file
 
 from metaproc.cli import app, get_output
 from metaproc.dispatch.retry_later import (
@@ -39,7 +39,6 @@ from metaproc.dispatch.retry_later import (
     RetryLaterCheckpoint,
     read_checkpoint,
 )
-from metaproc.io.mkdir_lock import MkdirLockTimeoutError, acquire_mkdir_lock
 
 log = logging.getLogger(__name__)
 
@@ -152,11 +151,15 @@ def resume_daemon_cmd(
             lock_path = _lock_path_for(checkpoint_path)
             try:
                 lock_lease = acquire_mkdir_lock(lock_path, timeout=0.0)
-            except MkdirLockTimeoutError:
+            except LockTimeoutError:
                 log.debug(
                     "resume-daemon: skipping %s (lock held by peer)",
                     checkpoint_path,
                 )
+                continue
+            except FileNotFoundError:
+                # The run's state directory was removed after the scan found it.
+                log.debug("resume-daemon: skipping %s (state directory removed)", checkpoint_path)
                 continue
             try:
                 try:
@@ -238,15 +241,29 @@ def resume_daemon_cmd(
                         (result.stderr or "")[:200],
                     )
             finally:
+                # The daemon outlives any one checkpoint, so a release problem is logged
+                # rather than raised: the next scan must still run.
                 try:
-                    lock_lease.release()
+                    released = lock_lease.release()
                 except OSError:
                     log.warning(
-                        "resume-daemon: failed to release lock %s; remove the lock directory "
-                        "after confirming no re-dispatch process is active",
+                        "resume-daemon: failed to release lock %s; after confirming no "
+                        "re-dispatch process is active, release it with "
+                        "strif.release_mkdir_lock(%r, token=%r)",
                         lock_path,
+                        str(lock_path),
+                        lock_lease.token,
                         exc_info=True,
                     )
+                else:
+                    if not released:
+                        log.warning(
+                            "resume-daemon: lock %s (token %s) was no longer held at "
+                            "release; another process released or reclaimed it, so this "
+                            "re-dispatch may not have been exclusive",
+                            lock_path,
+                            lock_lease.token,
+                        )
 
         out.progress(
             f"resume-daemon iter={iters}: scanned={scanned} spawned={spawned} archived={archived}"
