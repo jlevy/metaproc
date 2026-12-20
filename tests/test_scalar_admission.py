@@ -255,6 +255,71 @@ class TestFailedReleaseIsRetried:
         assert waited < 3.0, waited
 
 
+class TestNamespaceDirectoryIsComputedOnce:
+    """Review I1: the default root changes between two reads within one `_scalar_gate` call.
+
+    `HOME` (or the working directory, for a relative root) can change while a call waits
+    for the registry lock. The lookup key, the gate's directory and the registry key must
+    still be one value.
+    """
+
+    @staticmethod
+    def _changing_root(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+        """Make each read of the default root return the next root queued, then the last."""
+        from metaproc.runpool import host_admission, scalar_admission  # noqa: PLC0415 -- patched
+
+        roots: list[Path] = []
+        monkeypatch.setattr(
+            host_admission,
+            "default_host_admission_root",
+            lambda: roots.pop(0) if len(roots) > 1 else roots[0],
+        )
+        monkeypatch.setattr(scalar_admission, "_scalar_release_sets", {})
+        return roots
+
+    def test_a_namespaces_first_gate_stays_registered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first gate is registered under root B; a later call reads A, then B."""
+        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+
+        root_a, root_b = tmp_path / "a", tmp_path / "b"
+        roots = self._changing_root(monkeypatch)
+        roots[:] = [root_b]
+        first = scalar_admission._scalar_gate(root_dir=None, namespace="ns", limit=1)  # pyright: ignore[reportPrivateUsage]
+
+        roots[:] = [root_a, root_b]
+        gate = scalar_admission._scalar_gate(root_dir=None, namespace="ns", limit=1)  # pyright: ignore[reportPrivateUsage]
+
+        registry = scalar_admission._scalar_release_sets  # pyright: ignore[reportPrivateUsage]
+        assert registry[first.namespace_dir] is first
+        assert registry[gate.namespace_dir] is gate
+        assert gate.namespace_dir != first.namespace_dir
+
+    def test_a_gate_shares_the_set_of_the_directory_it_was_looked_up_by(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The first gate is registered under root A; a later call reads A, then B.
+
+        The gate is built in the directory it was looked up by, so it shares the first
+        gate's set instead of raising `ValueError` outside admission's fail-open `try`.
+        """
+        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+
+        root_a, root_b = tmp_path / "a", tmp_path / "b"
+        roots = self._changing_root(monkeypatch)
+        roots[:] = [root_a]
+        first = scalar_admission._scalar_gate(root_dir=None, namespace="ns", limit=1)  # pyright: ignore[reportPrivateUsage]
+
+        roots[:] = [root_a, root_b]
+        gate = scalar_admission._scalar_gate(root_dir=None, namespace="ns", limit=1)  # pyright: ignore[reportPrivateUsage]
+
+        assert gate.namespace_dir == first.namespace_dir
+        assert gate.pending_releases is first.pending_releases
+        registry = scalar_admission._scalar_release_sets  # pyright: ignore[reportPrivateUsage]
+        assert registry == {first.namespace_dir: first}
+
+
 class TestSlotIsHeld:
     def test_a_launch_occupies_a_host_slot_for_its_duration(self, tmp_path: Path) -> None:
         async def run() -> None:
