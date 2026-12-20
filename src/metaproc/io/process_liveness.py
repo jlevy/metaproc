@@ -53,6 +53,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import hmac
+import logging
 import math
 import os
 import platform
@@ -65,6 +66,8 @@ from typing import Any, Literal
 
 import psutil
 from strif import LOCK_INSTANCE_ID_ENV
+
+log = logging.getLogger(__name__)
 
 PROCESS_CREATE_TIME_TOLERANCE_S = 1.0
 BOOT_TIME_FALLBACK_TOLERANCE_S = 5
@@ -318,6 +321,27 @@ def local_instance_id() -> str | None:
     """
     raw = os.environ.get(LOCK_INSTANCE_ID_ENV) or None
     return None if raw is None else _validate_instance_id(raw)
+
+
+# Errors for invalid ids this process has already warned about (`_judging_instance_id`).
+_warned_instance_ids: set[str] = set()
+
+
+def _judging_instance_id() -> str | None:
+    """Return this process's instance id for judging a record; an invalid one counts as unset.
+
+    Judging only reads, so an invalid ``STRIF_LOCK_INSTANCE_ID`` in an operator's shell
+    must not crash ``metaproc status``, ``pulse`` or ``pool host-slots``. It is reported
+    once per value with a warning and treated as unset, the stricter default. A writer
+    still fails before it records anything, through :func:`current_process_identity`.
+    """
+    try:
+        return local_instance_id()
+    except ValueError as exc:
+        if str(exc) not in _warned_instance_ids:
+            _warned_instance_ids.add(str(exc))
+            log.warning("%s; judging lock, lease and slot records as if it were unset", exc)
+        return None
 
 
 def _validate_instance_id(value: str) -> str:
@@ -864,7 +888,8 @@ def owner_scope(
     - ``"local"``: this host, machine, boot, PID namespace, and time namespace, with
       ``/proc`` belonging to this process's PID namespace, so the owner's PID and start
       time can be probed here. A record whose *instance_id* equals this process's
-      (:func:`local_instance_id`) stands in for this host and machine.
+      (:func:`local_instance_id`; an invalid one counts as unset, with a warning) stands
+      in for this host and machine.
     - ``"earlier_boot"``: an earlier boot of this machine
       (:func:`is_previous_boot_of_local_machine`); the owner cannot still be running.
     - ``"earlier_run"``: a record under this process's own instance id from another
@@ -880,7 +905,7 @@ def owner_scope(
     ``require_host=False``), which compares only the fields that were recorded.
     *instance_id* is the recorded one; the reader's own is read only when it is given.
     """
-    same_instance = instance_id is not None and instance_id == local_instance_id()
+    same_instance = instance_id is not None and instance_id == _judging_instance_id()
     if same_instance and _is_earlier_run_of_this_instance(boot_id=boot_id, pidns=pidns):
         return "earlier_run"
 

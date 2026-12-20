@@ -46,7 +46,7 @@ ALLOWLIST: dict[tuple[str, int], str] = {
     ("src/metaproc/engine/placeholders.py", 85): "template {{key}} dynamic env fallback",
     # strif's instance-id variable (strif.LOCK_INSTANCE_ID_ENV), read raw so that metaproc
     # applies strif's rule: a blank value is an error, where the registry reads it as unset.
-    ("src/metaproc/io/process_liveness.py", 319): "strif's STRIF_LOCK_INSTANCE_ID, strif's rule",
+    ("src/metaproc/io/process_liveness.py", 322): "strif's STRIF_LOCK_INSTANCE_ID, strif's rule",
 }
 
 
