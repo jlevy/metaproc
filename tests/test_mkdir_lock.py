@@ -55,7 +55,11 @@ def test_held_lock_names_its_holder_and_release_leaves_parent_empty(tmp_path: Pa
 
 
 def test_lock_owner_scope_matches_metaprocs_lease_and_slot_owner_scope(tmp_path: Path) -> None:
-    """strif's lock and metaproc's lease and slot records judge one liveness scope."""
+    """strif's lock and metaproc's lease and slot records carry the same scope fields.
+
+    Equal fields do not prove equal verdicts: ``tests/test_liveness_parity.py`` feeds the
+    same owner records to both rules and compares what they decide.
+    """
     lock_path = tmp_path / "resource.lock"
     ident = process_liveness.current_process_identity()
 
