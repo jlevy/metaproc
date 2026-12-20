@@ -393,8 +393,14 @@ def test_reclaim_dead_policy_and_live_host_stdlib_liveness(tmp_path: Path) -> No
         assert release_dir_lock(lock_path) is True
 
 
-_EARLIER_BOOT_ID = "11111111-2222-4333-8444-555555555555"
-_CURRENT_BOOT_ID = "22222222-3333-4444-8555-666666666666"
+def _canonical_boot_id(uuid: str) -> str:
+    """A boot id as this platform's kernel writes it: upper case on macOS, else lower case."""
+    return uuid.upper() if sys.platform == "darwin" else uuid
+
+
+# Hex letters, so the letter-case variants below differ from the canonical form.
+_EARLIER_BOOT_ID = _canonical_boot_id("aaaaaaaa-2222-4333-8444-55555555bbbb")
+_CURRENT_BOOT_ID = _canonical_boot_id("22222222-3333-4444-8555-666666666666")
 
 
 _MACHINE_ID = "0123456789abcdef0123456789abcdef"
@@ -450,6 +456,15 @@ def test_container_lock_from_an_earlier_boot_is_kept(
     ("host", "overrides"),
     [
         pytest.param("localhost", {}, id="generic-host-name"),
+        # Strif review N5: the kernel's default node name, and an empty one.
+        pytest.param("(none)", {}, id="kernel-default-host-name"),
+        pytest.param("", {}, id="empty-host-name"),
+        # Strif review N1: the earlier boot written in another form may be this boot.
+        pytest.param(
+            "build-host", {"boot_id": _EARLIER_BOOT_ID.swapcase()}, id="other-letter-case"
+        ),
+        pytest.param("build-host", {"boot_id": _EARLIER_BOOT_ID.replace("-", "")}, id="no-hyphens"),
+        pytest.param("build-host", {"boot_id": f"{{{_EARLIER_BOOT_ID}}}"}, id="braces"),
         pytest.param("build-host", {"pidns": "pid:[9999999999]"}, id="other-pid-namespace"),
         pytest.param("build-host", {"boot_id": "boot:1700000000"}, id="clock-derived-boot-id"),
         pytest.param("build-host", {"machine_id": "f" * 32}, id="other-machine-id"),
@@ -462,15 +477,42 @@ def test_boot_mismatch_that_does_not_prove_a_reboot_keeps_the_lock(
     monkeypatch.setattr("platform.node", lambda: host)
     monkeypatch.setattr(ml, "_local_boot_id", lambda: _CURRENT_BOOT_ID)
     monkeypatch.setattr(ml, "_local_machine_id", lambda: _MACHINE_ID)
+    if sys.platform.startswith("linux"):
+        # Only the parametrized field keeps this record from proving an earlier boot.
+        monkeypatch.setattr(ml, "_local_pidns", lambda **_kw: _INITIAL_PIDNS)
     lock_path = tmp_path / "unknown-scope.lock"
     record = _dead_owner_record("unknown-scope")
     record["boot_id"] = _EARLIER_BOOT_ID
     record.update(overrides)
     _write_owner_record(lock_path, record)
+    # A record that proves nothing is unknown; it is never probed by PID.
+    assert ml._probe_owner_liveness(record) is None
 
     with pytest.raises(LockTimeoutError):
         acquire_dir_lock(lock_path, timeout=0.0)
     assert release_dir_lock(lock_path) is True
+
+
+@pytest.mark.parametrize(
+    ("state", "threads", "expected"),
+    [
+        ("S", "1", (True, 4242)),
+        ("Z", "1", (False, None)),
+        ("X", "1", (False, None)),
+        # Review A2 (#141): a zombie thread-group leader whose other threads run is alive.
+        ("Z", "2", (True, 4242)),
+        ("Z", "nan", None),
+    ],
+)
+def test_linux_stat_judges_a_zombie_leader_by_its_thread_count(
+    state: str, threads: str, expected: tuple[bool, int | None] | None
+) -> None:
+    """Strif rule 6.3: state ``Z`` with ``num_threads`` above 1 is a live process."""
+    fields = [state, *(["0"] * 16), threads, "0", "4242", *(["0"] * 10)]
+    parsed = ml._parse_linux_proc_stat(
+        "77 (zombie) " + " ".join(fields), clk_tck=100, boot_time_s=None
+    )
+    assert (parsed if parsed is None else (parsed[0], parsed[2])) == expected
 
 
 def test_machine_without_a_machine_id_never_proves_an_earlier_boot(

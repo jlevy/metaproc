@@ -104,9 +104,16 @@ _BOOT_PREFIX = "boot:"
 # started from one image share a machine id and can show one namespace inode number, so
 # only records written and read here can prove an earlier boot on Linux.
 _LINUX_INITIAL_PIDNS = "pid:[4026531836]"
+# Node names that unrelated machines share: the localhost names, and `(none)`, the name the
+# Linux kernel reports until something sets one.
 _GENERIC_HOST_NAMES = frozenset(
-    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6"}
+    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6", "(none)"}
 )
+# An exact boot id is the kernel's own text: a hyphenated 8-4-4-4-12 UUID, in lower case on
+# Linux (`/proc/sys/kernel/random/boot_id`) and in upper case on macOS
+# (`kern.bootsessionuuid`). The same boot written any other way is not exact.
+_LINUX_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MACOS_BOOT_ID_RE = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
 _MAX_POSIX_PID = 0x7FFF_FFFF
 _MAX_WIN_PID = 0xFFFF_FFFF
 # The recorded machine id: an application-specific keyed hash of the platform machine
@@ -349,25 +356,41 @@ def _local_machine_id() -> str | None:
     return _hash_machine_id(platform_id) if platform_id else None
 
 
+def _is_exact_boot_id(value: str) -> bool:
+    """Return whether *value* is a boot id in the form this platform's kernel reports it.
+
+    A lower-case hyphenated UUID on Linux, an upper-case one on macOS. A
+    ``boot:<seconds>`` fallback, or the same UUID in another letter case, without
+    hyphens, or with a prefix, is not exact. Windows has no exact boot id.
+    """
+    if sys.platform.startswith("linux"):
+        return _LINUX_BOOT_ID_RE.fullmatch(value) is not None
+    if sys.platform == "darwin":
+        return _MACOS_BOOT_ID_RE.fullmatch(value) is not None
+    return False
+
+
 def _is_earlier_boot_of_this_machine(
     host: str, machine_id: str | None, pidns: object, recorded: str, current: str
 ) -> bool:
     """Return whether a record with this machine's name, machine id, and PID namespace is
     from an earlier boot of this machine, so its owner cannot still be running.
 
-    The machine id must be known: a host name alone does not identify a machine. On
-    Linux the PID namespace must be the initial one: containers started from one image
-    share a machine id, and a container recreated after a reboot can show the same
-    namespace inode number. Both boot ids must be exact kernel boot ids, not
-    ``boot:<seconds>`` fallbacks, which a clock step can change without a reboot.
-    Generic host names (``localhost`` and its variants) never qualify: unrelated
-    machines share them.
+    The host name must be non-empty and the machine id known: a host name alone does not
+    identify a machine. On Linux the PID namespace must be the initial one: containers
+    started from one image share a machine id, and a container recreated after a reboot
+    can show the same namespace inode number. Both boot ids must be exact kernel boot ids
+    in this platform's canonical form (:func:`_is_exact_boot_id`), not ``boot:<seconds>``
+    fallbacks, which a clock step can change without a reboot, and not the same boot
+    written another way, which would make a live owner look dead. Generic host names
+    (``localhost`` and its variants, and the kernel's default ``(none)``) never qualify:
+    unrelated machines share them.
     """
-    if machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
+    if not host or machine_id is None or host.lower() in _GENERIC_HOST_NAMES:
         return False
     if sys.platform.startswith("linux") and pidns != _LINUX_INITIAL_PIDNS:
         return False
-    if recorded.startswith(_BOOT_PREFIX) or current.startswith(_BOOT_PREFIX):
+    if not (_is_exact_boot_id(recorded) and _is_exact_boot_id(current)):
         return False
     return recorded != current
 
@@ -441,8 +464,16 @@ def _parse_linux_proc_stat(
     fields = raw[rparen + 2 :].split()
     if len(fields) < 20:
         return None
-    if fields[0] in {"Z", "X", "x"}:
+    if fields[0] in {"X", "x"}:
         return False, None, None
+    if fields[0] == "Z":
+        # State `Z` describes the thread-group leader only. A leader that exited while other
+        # threads still run (field 20, `num_threads`, above 1) belongs to a live process.
+        try:
+            if int(fields[17]) <= 1:
+                return False, None, None
+        except ValueError:
+            return None
     try:
         ticks = int(fields[19])
     except ValueError:
