@@ -54,6 +54,7 @@ from metaproc.adapters.base import (
     AuthFailureClassification,
     NativeSessionLogCapable,
     NativeSessionLogSet,
+    drop_agent_env,
 )
 from metaproc.adapters.registry import get_auth_capable
 from metaproc.config.env_vars import MetaprocEnv
@@ -884,9 +885,11 @@ def apply_slot_env(
     this key" — they drop out of the returned dict. All other values
     land in the result; *scope_env* and *extra* win over *parent_env*.
     The ``METAPROC_AUTH_POOL_RUN=1`` signal is always set so the
-    worker entrypoint's legacy bootstrap(home) becomes a no-op.
+    worker entrypoint's legacy bootstrap(home) becomes a no-op. The
+    result never carries :data:`~metaproc.adapters.base.AGENT_ENV_DROPPED`
+    (strif's instance id), since it launches an agent CLI.
     """
-    merged: dict[str, str] = dict(parent_env)
+    merged: dict[str, str] = drop_agent_env(dict(parent_env))
     for k, v in scrub_env.items():
         if v == "":
             merged.pop(k, None)
