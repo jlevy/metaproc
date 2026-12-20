@@ -14,13 +14,13 @@ import yaml
 from metaproc.osutils.memory_pressure import PressureLevel
 from metaproc.paths import POOL_KILL_SENTINEL_FILE, POOL_STATUS_FILE, STATE_DIR
 from metaproc.runpool.kill import (
-    _kill_process_group,
     _select_targets,
     _write_sentinel,
     install_subprocess_reaper_signal_handlers,
     kill_pool,
     read_sentinel,
     reap_subprocess_tree,
+    signal_verified,
 )
 from metaproc.runpool.status import (
     PressureStatus,
@@ -154,10 +154,24 @@ def test_select_targets_variant_filter() -> None:
     assert targets[0].pid == 1
 
 
-def test_kill_process_group_not_found() -> None:
-    # PID that definitely doesn't exist.
-    result = _kill_process_group(2_000_000_000, signal.SIGTERM)
+def test_signal_verified_reports_a_missing_pid_as_already_exited() -> None:
+    # PID that definitely doesn't exist, even if a judge were to accept it.
+    result = signal_verified(2_000_000_000, signal.SIGTERM, lambda: "verified", group=True)
     assert result == "already_exited"
+
+
+def test_signal_verified_does_not_signal_what_the_judge_rejects() -> None:
+    with (
+        patch("metaproc.runpool.kill.os.killpg") as mock_killpg,
+        patch("metaproc.runpool.kill.os.kill") as mock_kill,
+    ):
+        for verdict in ("already_exited", "unverified_owner", "foreign_owner"):
+            assert (
+                signal_verified(os.getpid(), signal.SIGTERM, lambda v=verdict: v, group=True)
+                == verdict
+            )
+    mock_killpg.assert_not_called()
+    mock_kill.assert_not_called()
 
 
 def test_kill_pool_no_status_file(tmp_path: Path) -> None:
@@ -190,7 +204,7 @@ def test_kill_pool_drain_mode(tmp_path: Path) -> None:
     write_status(state_dir / POOL_STATUS_FILE, status)
 
     with (
-        patch("metaproc.runpool.kill._kill_process_group") as mock_kill,
+        patch("metaproc.runpool.kill.signal_verified") as mock_kill,
         patch("metaproc.runpool.kill._kill_with_escalation") as mock_escalate,
     ):
         result = kill_pool(tmp_path, drain=True)
@@ -216,12 +230,12 @@ def test_kill_pool_normal(tmp_path: Path) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     write_status(state_dir / POOL_STATUS_FILE, status)
 
-    # First call (alive check) returns True, subsequent calls (post-kill check) return False.
-    alive_seq = iter([True, False, False])
+    # The pool is verified; the post-kill check finds it gone.
     with (
+        patch("metaproc.runpool.kill._judge_pool", return_value="verified"),
         patch("metaproc.runpool.kill._kill_with_escalation", return_value="killed") as mock_kill,
-        patch("metaproc.runpool.kill.is_pool_alive", side_effect=lambda _: next(alive_seq)),
-        patch("metaproc.runpool.kill.os.kill"),
+        patch("metaproc.runpool.kill.signal_verified", return_value="killed") as mock_pool_kill,
+        patch("metaproc.runpool.kill.judge_target", return_value="already_exited"),
     ):
         result = kill_pool(tmp_path)
 
@@ -231,6 +245,8 @@ def test_kill_pool_normal(tmp_path: Path) -> None:
     assert all(kp.status == "killed" for kp in result.killed_processes)
     assert result.signal_sent == "SIGTERM"
     assert result.pool_alive_after is False
+    assert result.pool_signal == "signaled"
+    assert [c.args[:2] for c in mock_pool_kill.call_args_list] == [(status.pid, signal.SIGTERM)]
 
     # Sentinel should exist.
     assert read_sentinel(tmp_path) is not None
@@ -243,17 +259,22 @@ def test_kill_pool_force(tmp_path: Path) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     write_status(state_dir / POOL_STATUS_FILE, status)
 
-    alive_seq = iter([True, False, False])
     with (
-        patch("metaproc.runpool.kill._kill_process_group", return_value="killed") as mock_kill,
-        patch("metaproc.runpool.kill.is_pool_alive", side_effect=lambda _: next(alive_seq)),
-        patch("metaproc.runpool.kill.os.kill"),
+        patch("metaproc.runpool.kill._judge_pool", return_value="verified"),
+        patch("metaproc.runpool.kill._kill_with_escalation") as mock_escalate,
+        patch("metaproc.runpool.kill.signal_verified", return_value="killed") as mock_kill,
+        patch("metaproc.runpool.kill.judge_target", return_value="already_exited"),
     ):
         result = kill_pool(tmp_path, force=True)
 
     assert result.signal_sent == "SIGKILL"
-    # Force uses _kill_process_group directly, not _kill_with_escalation.
-    assert mock_kill.call_count == 2
+    # Force signals each child's group with SIGKILL at once, then the pool with SIGTERM.
+    mock_escalate.assert_not_called()
+    assert [(c.args[0], c.args[1], c.kwargs["group"]) for c in mock_kill.call_args_list] == [
+        (99991, signal.SIGKILL, True),
+        (99992, signal.SIGKILL, True),
+        (status.pid, signal.SIGTERM, False),
+    ]
 
 
 def test_kill_pool_variant_filter(tmp_path: Path) -> None:
@@ -263,11 +284,11 @@ def test_kill_pool_variant_filter(tmp_path: Path) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     write_status(state_dir / POOL_STATUS_FILE, status)
 
-    alive_seq = iter([True, False, False])
     with (
+        patch("metaproc.runpool.kill._judge_pool", return_value="verified"),
         patch("metaproc.runpool.kill._kill_with_escalation", return_value="killed"),
-        patch("metaproc.runpool.kill.is_pool_alive", side_effect=lambda _: next(alive_seq)),
-        patch("metaproc.runpool.kill.os.kill"),
+        patch("metaproc.runpool.kill.signal_verified", return_value="killed"),
+        patch("metaproc.runpool.kill.judge_target", return_value="already_exited"),
     ):
         result = kill_pool(tmp_path, variant="variant-a")
 

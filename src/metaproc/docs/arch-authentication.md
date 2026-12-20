@@ -6,7 +6,7 @@ status: Draft — partial currency notice below
 ---
 # Architecture: Authentication and Credentials
 
-**Date:** 2026-04-21 (last updated 2026-11-21) **Status:** Draft — partial currency
+**Date:** 2026-04-21 (last updated 2026-12-20) **Status:** Draft — partial currency
 notice below
 
 ## Currency notice (2026-04-28)
@@ -1445,8 +1445,18 @@ is eliminated.
   via `METAPROC_AUTH_POOL_LOCK_DIR` for cross-host coordination on a shared filestore
   mount.
 - `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` overrides the wait timeout (default 300s).
-- Stale-after auto-reclaim (10 min) keeps a crashed dispatch from permanently blocking
-  the label.
+- Fail-closed scoped dead-owner liveness reclamation clears locks left by crashed local
+  dispatches, and by dispatches that were running when this machine rebooted, without
+  evicting live long-running dispatches by age.
+  The rule, and the cases it cannot prove after a reboot, are those of host slots
+  (`metaproc help arch-runpool`, Host Coordination).
+  A lock whose holder cannot be proven dead is never reclaimed: one left by a dispatch
+  that crashed on another host (the shared `METAPROC_AUTH_POOL_LOCK_DIR` setup), in
+  another PID namespace (a container, even after it restarts with the machine), or,
+  after a reboot, on a machine without a machine id or with a generic host name blocks
+  that label until it is removed by hand.
+  The timeout error names the lock directory; confirm the holder process is gone, then
+  delete it.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).

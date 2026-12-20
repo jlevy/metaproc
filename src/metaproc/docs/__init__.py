@@ -94,7 +94,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "artifacts",
         "artifact-catalog",
         "Every runtime artifact Metaproc writes or reads: format, schema, lifecycle.",
-        2400,
+        2650,
     ),
     Topic(
         "execution-contracts",
@@ -130,7 +130,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "arch-runpool",
         "arch-runpool",
         "Architecture: local process manager, adaptive concurrency, memory pressure.",
-        5100,
+        5600,
     ),
     Topic(
         "arch-harness",
@@ -154,7 +154,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "arch-file-io",
         "arch-file-io-utilities",
         "Architecture: the curated metaproc.io surface, write contracts, and frontmatter gotchas.",
-        2100,
+        2300,
     ),
 )
 

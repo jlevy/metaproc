@@ -156,6 +156,20 @@ pressure:
         dead_status = status.model_copy(update={"pid": 999999999})
         assert is_pool_alive(dead_status) is False
 
+    def test_is_pool_alive_fails_closed_on_access_denied_and_rejects_zombie(self):
+        from unittest.mock import patch  # noqa: PLC0415 -- process probe mock
+
+        import psutil  # noqa: PLC0415 -- exception fixture
+
+        status = _sample_status()
+        with patch("metaproc.io.process_liveness.psutil.Process", side_effect=psutil.AccessDenied):
+            assert is_pool_alive(status) is True
+        with patch(
+            "metaproc.io.process_liveness.psutil.Process", side_effect=psutil.ZombieProcess(1)
+        ):
+            assert is_pool_alive(status) is False
+        assert is_pool_alive(status.model_copy(update={"pid": 0})) is False
+
     def test_recent_completions_preserved_on_roundtrip(self, tmp_path: Path):
         status = _sample_status()
         # Add more completions.

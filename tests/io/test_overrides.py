@@ -244,3 +244,35 @@ class TestOverridesForStep:
         result = overrides_for_step(doc, "a")
         assert len(result) == 2
         assert all(e.step == "a" for e in result)
+
+
+class TestOverridesConcurrency:
+    def test_concurrent_upserts_preserve_all_entries(self, tmp_path: Path) -> None:
+        import threading  # noqa: PLC0415 -- concurrency test
+
+        run_dir = _run_dir(tmp_path)
+        barrier = threading.Barrier(8, timeout=5.0)
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                barrier.wait()
+                upsert_override(
+                    run_dir,
+                    step=f"step-{idx}",
+                    by="operator",
+                    note=f"note-{idx}",
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        assert not errors, f"concurrent upserts raised: {errors}"
+        doc = read_overrides(run_dir)
+        assert doc is not None
+        assert {e.step for e in doc.entries} == {f"step-{i}" for i in range(8)}

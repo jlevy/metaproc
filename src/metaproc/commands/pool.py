@@ -409,7 +409,10 @@ def pool_host_slots(
     """Show host-wide local RunPool admission slots.
 
     This is the supported operator view for the disk-backed host admission gate.
-    It is read-only and does not reclaim or mutate stale leases.
+    It is read-only and does not reclaim or mutate stale leases. Status is
+    ``alive``, ``stale`` (reclaimed by the next acquisition), ``unknown`` (the
+    owner cannot be proven dead, for example another host or PID namespace), or
+    ``unreadable`` (the record cannot be read safely).
     """
     out = get_output()
     slots = list_host_admission_slots(root_dir=root_dir, namespace=namespace)
@@ -424,17 +427,26 @@ def pool_host_slots(
         out.progress(f"No host admission slots under {root / namespace}")
         return
 
-    alive = sum(1 for slot in slots if slot.status == "alive")
-    stale = len(slots) - alive
+    counts = {status: 0 for status in ("alive", "unknown", "unreadable", "stale")}
+    for slot in slots:
+        counts[slot.status] = counts.get(slot.status, 0) + 1
     out.data(f"Host admission namespace: {namespace}")
-    out.data(f"Slots: {alive} alive, {stale} stale")
+    out.data("Slots: " + ", ".join(f"{count} {status}" for status, count in counts.items()))
     for slot in slots:
         age = fmt_timedelta(slot.age_s)
         limit = slot.limit if slot.limit is not None else "?"
-        out.data(
+        line = (
             f"  slot={slot.slot_id} status={slot.status} limit={limit} "
             f"label={slot.label or '-'} child_pid={slot.child_pid or '-'} "
             f"owner_pid={slot.owner_pid or '-'} age={age} pool={slot.pool_id or '-'}"
+        )
+        if slot.unreadable_detail is not None:
+            line += f" detail={slot.unreadable_detail!r}"
+        out.data(line)
+    if counts["unknown"] or counts["unreadable"]:
+        out.data(
+            "Slots marked unknown or unreadable are never reclaimed automatically; "
+            "see `metaproc help operator`, 'Clearing stuck host slots'."
         )
 
 

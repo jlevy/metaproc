@@ -16,6 +16,13 @@ focused signal samples:
 These are reviewed as source and are intentionally outside the capture
 normalizer.
 
+`v0_7_0_records/` holds an `orchestrator-lease.yaml` and a host-slot `lease.json`
+written by metaproc v0.7.0's own `acquire_lease`, `HostAdmissionGate.acquire`, and
+`record_child`. Only the lease's host name is replaced. The lease and slot tests load
+them, substitute the host name, PIDs, and times they need, and check that this version
+reads the released format as v0.7.0 did. Edit them only to record another writer's
+shape.
+
 `operations_summary_v1/` holds one real run's `operations-summary.md` and
 `resource-usage-summary.md`, written before `sample_source` and
 `RetryStepRow.process` joined `metaproc.operations:AgentOperationsSummary/v1`.

@@ -90,3 +90,31 @@ def test_worker_dispatch_event(tmp_path: Path) -> None:
     assert event["event"] == "worker_dispatch"
     assert event["num_workers"] == 4
     assert event["items_count"] == 500
+
+
+def test_process_event_logger_serializes_concurrent_thread_writes(tmp_path: Path) -> None:
+    import threading  # noqa: PLC0415 -- concurrency test
+
+    log_path = tmp_path / "concurrent-process-events.jsonl"
+    barrier = threading.Barrier(4, timeout=5.0)
+    errors: list[Exception] = []
+
+    with ProcessEventLogger(log_path) as logger:
+
+        def worker(tid: int) -> None:
+            try:
+                barrier.wait()
+                for idx in range(25):
+                    logger.item_start("s1", f"t{tid}-item-{idx}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+    assert not errors
+    events = read_process_events(log_path)
+    assert len(events) == 100

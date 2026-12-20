@@ -9,7 +9,7 @@ status: Approved
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-10-21) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-20) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -450,10 +450,92 @@ capacity or a hinted ceiling hold none.
 The run-owned pool resolves one limit for every lane it serves, and refuses a profile
 whose resolved limit differs.
 
-No daemon is required; leases may remain after process death until a later acquisition
-reclaims them.
-Process-tree inspection is supporting evidence only; the slot directory is
-the coordination primitive.
+No daemon is required; a later acquisition reclaims a slot once its owner and its
+recorded child are proven dead.
+Host slots, orchestrator leases, and directory locks judge an owner by one rule, the one
+strif’s `dir_lock` applies to the owners of its locks:
+
+- **Current boot.** An owner is probed by PID and start time only when its record names
+  this host name, machine id, boot-session id, Linux PID namespace, and Linux time
+  namespace, and `/proc` belongs to the reader’s own PID namespace.
+  It is dead when its PID is gone or now names a process that started later.
+  A PID that `/proc` hides from the reader (`hidepid=2`) is confirmed with
+  `kill(pid, 0)`, a process the reader cannot inspect is alive, and on Linux a
+  thread-group leader that exited while its other threads run is alive.
+  Process identity is the start time in clock ticks since boot on Linux, which is
+  comparable only within one time namespace, and the kernel’s stored start time on
+  macOS, so a wall-clock step never makes a live holder look dead.
+- **Earlier boot.** An owner is dead without a probe when its record names this host
+  name, which must be non-empty and not generic (`localhost` and its variants, or
+  `(none)`, the Linux kernel’s default), this machine id, and this PID namespace, which
+  on Linux must be the initial one (`pid:[4026531836]`, the host’s own), with a
+  boot-session id other than the current one.
+  Both boot-session ids must be in the kernel’s own form (a lower-case hyphenated UUID
+  on Linux, an upper-case one on macOS): the same boot written another way proves
+  nothing. So a slot that a host process held when the machine went down is reclaimed
+  after a reboot.
+- Anything else is **unknown**, and an unknown owner is never reclaimed automatically.
+
+The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
+UUID (macOS), never the identifier itself.
+It is derived exactly as strif’s `mkdir_lock` derives its `machine_id`, so both record
+the same value on one machine.
+
+The rule has limits:
+
+- It assumes that machines sharing a slot directory (a home directory on a shared mount,
+  or `METAPROC_AUTH_POOL_LOCK_DIR`) never share both a host name and a machine id.
+  Machines cloned from one image without regenerating `/etc/machine-id` break it: each
+  would take the other’s live slots and locks for leftovers of an earlier boot.
+  Give each clone its own machine id (`systemd-machine-id-setup`) or host name.
+  A process that runs in the initial PID namespace but reads an image’s machine id (a
+  container started with the host’s PID namespace, as with `--pid=host`) is such a clone
+  too. Snapshot-cloned VMs (microVM snapshots, instant clones, CRIU restores) can share a
+  boot-session id as well, and are then in each other’s current-boot scope.
+  For a lease from an earlier boot, the orchestrator lease does not rely on this: it
+  takes such a lease over only once its heartbeat has also expired.
+  A slot has no heartbeat, since its record is written only at acquisition and when a
+  child is recorded, so its age cannot tell a live holder from a dead boot.
+- It assumes that the boot-session id is the kernel’s. A container shown a private boot
+  id that shares the host’s PID namespace would look like an earlier boot; one with its
+  own PID namespace, the usual case, is safe, because the rule requires the initial PID
+  namespace.
+- **Containers never reclaim across a reboot.** A container reads its image’s machine
+  id, not its host’s, and an image that installed `systemd` or `dbus` ships one, so
+  every container from that image has the same machine id on every host; its host name
+  is often fixed too (`--hostname`, a StatefulSet pod name).
+  On Linux the earlier-boot rule therefore applies only in the initial PID namespace:
+  every boot’s initial namespace has the same fixed number (`pid:[4026531836]`), while
+  any other namespace is numbered when it is created, from numbers the kernel recycles,
+  so an equal number on another boot or host proves nothing.
+  A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
+  reclaims a slot or lock across a reboot of its host: an operator removes it.
+  Its orchestrator lease is still taken over once the heartbeat has expired.
+  Within one boot, a container’s dead holders are reclaimed as usual, because the boot
+  id differs on every other host.
+  Processes that share a PID namespace but read different machine ids (containers in a
+  pod with `shareProcessNamespace`, a `--pid=host` tool and its host) are outside each
+  other’s scope, so neither reclaims the other’s dead slots or locks, which fails
+  closed.
+- These owners stay unknown after a reboot and need manual cleanup: one on another host;
+  one in a container or a WSL2 distribution; one on a machine with a generic host name,
+  without a machine id, or whose machine id changed; and one on a platform without an
+  exact boot-session id.
+  For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup.
+  An orchestrator lease needs none: an owner the reader cannot judge loses its lease
+  once its heartbeat has expired.
+  An owner in another time namespace than the reader, or seen through a `/proc` mounted
+  from another PID namespace, is unknown too.
+- A slot held by a metaproc v0.7.0 process records no scope fields.
+  It is probed by PID and wall-clock start time, as v0.7.0 did, so a clock step during
+  an upgrade can still make its holder look dead.
+
+A slot whose owner cannot be proven dead, or whose record the gate cannot read, is never
+reclaimed automatically.
+`metaproc pool host-slots` lists it as `unknown` or `unreadable`, and the operator
+reference (Clearing Stuck Host Slots) describes how to remove it.
+Process-tree inspection is supporting evidence only; the slot directory is the
+coordination primitive.
 
 Execution profiles can set `resources.host_max_concurrency` to bound their slot range.
 Raising it should be based on observed RSS, memory level, swap growth, and wall-clock
@@ -482,7 +564,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable helper is `metaproc.io.mkdir_lock`. `host_admission.py` owns the RunPool
 slot lease format because it needs lease-content-aware stale checks using PID and
-process create-time evidence.
+process start-time evidence.
 
 ## Visibility Contract
 

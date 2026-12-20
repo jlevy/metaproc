@@ -32,6 +32,58 @@ development series.
   An item whose digests differ re-runs, and the rest are reused.
   Items completed by an earlier release keep key-based reuse until they run again.
 
+### Changed
+
+- **Leases, host slots and directory locks reclaim an owner only when it is proven
+  dead.** One rule, the one strif’s `mkdir_lock` applies, judges every owner: by PID and
+  recorded start (clock ticks on Linux, so a wall-clock step never makes a live owner
+  look dead) when the record names this host, machine id, boot, PID namespace and time
+  namespace, and as dead without a probe after a reboot of the same machine in its
+  initial PID namespace (a lease from an earlier boot is still taken over only once its
+  heartbeat has expired).
+  Any other owner is unknown and is never reclaimed automatically: a slot or lock left
+  on another host, in a container, or by an unreadable record stays until an operator
+  removes it (see
+  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)),
+  and an orchestrator lease is taken over once its heartbeat expires.
+  Machines that share a run, lock or slot directory must not share both a host name and
+  a machine id; give cloned machines their own `/etc/machine-id`. `metaproc kill`
+  reports `remote_orchestrator` for a lease from another host, machine, boot or
+  namespace, `already_exited` when the orchestrator is gone, and `unverified_owner`
+  (exit 1) when the PID’s process cannot be verified as the recorded one; `--force`
+  sends `SIGKILL` to such a process anyway.
+  `metaproc pool host-slots` lists slots as `unknown` or `unreadable`, and its `--json`
+  output gives `null` for `owner_alive` or `child_alive` that cannot be judged.
+  An orchestrator that loses its lease to another process stops instead of writing over
+  the new owner’s run status.
+- **`metaproc kill` signals a pool’s processes only once it has verified them.** A pool
+  now records its own host, machine id, boot, namespaces and start in
+  `runpool-status.yaml` (`owner`), and each running process’s start, and `metaproc kill`
+  checks them before it signals a PID, as it already did for the orchestrator lease.
+  After a crash or a reboot, a PID that a newer process holds is reported as
+  `already_exited` and left alone, and a pool from another host or an earlier boot is
+  not signaled. A status file written by an earlier release records no starts, so its
+  processes are reported as `unverified_owner` and the command exits 1; check them, then
+  use `--force`. `metaproc kill` also refuses a `.state/`, status file or lease that is
+  a symbolic link, and, without `--force`, a status file or lease owned by a user other
+  than the run directory’s owner, or a process (reported as `foreign_owner`, exit 1)
+  that runs as a user other than the record’s owner.
+  On the way to the run directory it follows only symbolic links that root or the caller
+  owns, and it clears a lease only through the `.state/` it opened, and only a lease
+  with a token. On Linux it pins each verified process, the lease owner included, with a
+  pidfd and signals it through that pidfd, and on Linux 6.9 and later its process group
+  too; older kernels signal the group by number after checking the pinned process.
+  Its summary counts only the processes it signaled, and it exits 1 when a signal is
+  refused (`permission_denied`). With `--force`, it also stops the workers of a pool
+  process that is gone whose recorded start matches; a worker without one is reported as
+  `unverified_owner` and left alone.
+  A record that names an out-of-range PID or cannot be parsed, or a `.state/` that
+  cannot be written, is reported as an error, also in JSON. A lease that cannot be
+  cleared after its owner stopped, for example because the lease lock is not free, is
+  reported in the result (`lease_error`). Control characters in recorded host names and
+  labels are printed escaped.
+  See [Stopping Runs](src/metaproc/docs/metaproc-operator-reference.md#stopping-runs).
+
 ### Fixed
 
 - **A declared `for_each.retry` now retries transient code-handler failures.** A mapped

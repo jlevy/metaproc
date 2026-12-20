@@ -23,7 +23,7 @@ import time
 import traceback
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -236,7 +236,12 @@ from metaproc.engine.write_boundary import (
 from metaproc.errors import AttemptTerminalConflictError, CLIError, ValidationError
 from metaproc.io import from_yaml_string, read_yaml_file, to_yaml_string
 from metaproc.io.digests import file_sha256
-from metaproc.io.orchestrator_lease import LeaseHeartbeat, acquire_lease, release_lease
+from metaproc.io.orchestrator_lease import (
+    LeaseHeartbeat,
+    OrchestratorLeaseLostError,
+    acquire_lease,
+    release_lease,
+)
 from metaproc.io.overrides import (
     OverridesDocument,
     is_step_overridden,
@@ -413,6 +418,7 @@ class RunPoolOwner:
     sizing_profile: str | None = None
     provisional_code_policy: bool = False
     sizing_resources: RunPoolResources | None = None
+    status_writes_suppressed: bool = False
     lane_profiles: set[str] = dataclasses.field(default_factory=set)
 
     def get_pool(
@@ -485,6 +491,8 @@ class RunPoolOwner:
         )
         if self.pool is None:
             self.pool = RunPool(config, backend=get_backend(self.backend_name))
+            if self.status_writes_suppressed:
+                self.pool.suppress_status_writes()
         else:
             self.pool.configure_first_process_profile(config)
         self.provisional_code_policy = code_only
@@ -493,10 +501,19 @@ class RunPoolOwner:
         self.lane_profiles = set() if code_only else {execution_profile}
         return self.pool
 
-    async def close(self) -> None:
+    def suppress_status_writes(self) -> None:
+        """Mute the pool's status files, including a pool created after this call."""
+        self.status_writes_suppressed = True
+        if self.pool is not None:
+            self.pool.suppress_status_writes()
+
+    async def close(self, *, immediate: bool = False, write_status: bool = True) -> None:
         """Drain every submission before the parent run releases its lease."""
         if self.pool is not None:
-            await self.pool.shutdown()
+            await self.pool.shutdown(
+                timeout_s=0.0 if immediate else None,
+                write_status=write_status,
+            )
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -518,6 +535,13 @@ class RunExecutionContext(_PlanningProfiles):
     `cancellation_event` reflects cooperative asyncio cancellation, including the first
     SIGINT translated by ``asyncio.Runner``. SIGTERM retains the hard process-tree reaper
     for externally terminated orchestrators.
+
+    `lease_lost_event` is set, before the orchestration task is cancelled, when another
+    orchestrator has taken the run's lease. From then on this orchestrator writes no
+    more run-level status (`process-status.yaml`, `runpool-status.yaml`,
+    `scale-state.yaml`), which the successor now owns. Steps still finalize their own
+    running attempts, because a successor cannot start a new attempt while the old one
+    is live and reconciles finalized attempts on resume.
     """
 
     backend_name: str
@@ -538,6 +562,7 @@ class RunExecutionContext(_PlanningProfiles):
     preflight_quota_guard: str
     leaf_semaphore: asyncio.Semaphore | None
     cancellation_event: asyncio.Event
+    lease_lost_event: asyncio.Event
     sync_executor: ThreadPoolExecutor
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
@@ -595,6 +620,7 @@ class RunExecutionContext(_PlanningProfiles):
             preflight_quota_guard=preflight_quota_guard,
             leaf_semaphore=leaf_semaphore,
             cancellation_event=asyncio.Event(),
+            lease_lost_event=asyncio.Event(),
             sync_executor=ThreadPoolExecutor(
                 max_workers=_sync_executor_worker_count(max_concurrency),
                 thread_name_prefix="metaproc-run",
@@ -633,11 +659,24 @@ class RunExecutionContext(_PlanningProfiles):
         """Drain started synchronous work before the run releases its lease."""
         self.sync_executor.shutdown(wait=True, cancel_futures=True)
 
-    async def aclose(self) -> None:
+    def mark_lease_lost(self) -> None:
+        """Record that another orchestrator owns the run and mute run-level status writes.
+
+        Call this before cancelling the orchestration task: the cancellation unwind
+        runs `finally` blocks that would otherwise rewrite the successor's status files.
+        """
+        self.lease_lost_event.set()
+        if self.run_pool_owner is not None:
+            self.run_pool_owner.suppress_status_writes()
+
+    async def aclose(self, *, lease_lost: bool = False) -> None:
         """Drain the adaptive pool, then the run-owned synchronous executor."""
         try:
             if self.run_pool_owner is not None:
-                await self.run_pool_owner.close()
+                await self.run_pool_owner.close(
+                    immediate=lease_lost,
+                    write_status=not lease_lost,
+                )
         finally:
             self.close()
 
@@ -887,10 +926,17 @@ def _write_process_status(
     selected_scope_steps: tuple[tuple[str, ...], ...] = (),
     selected_scope_mode: str | None = None,
     clear_selected_scope_step: bool = False,
+    lease_lost_event: asyncio.Event | None = None,
 ) -> Path:
-    """Write derived process-status.yaml to {run_dir}/.state/."""
+    """Write derived process-status.yaml to {run_dir}/.state/.
+
+    When *lease_lost_event* is set, another orchestrator owns the run and this file,
+    so nothing is written, whatever path led here (see `RunExecutionContext`).
+    """
     state_dir = run_dir / STATE_DIR
     target = state_dir / "process-status.yaml"
+    if lease_lost_event is not None and lease_lost_event.is_set():
+        return target
 
     data: dict[str, Any] = {
         "process": process_name,
@@ -6472,6 +6518,7 @@ async def _orchestrate(
         selected_scope_step=status_selection,
         selected_scope_steps=batch_paths,
         selected_scope_mode=status_mode,
+        lease_lost_event=execution_context.lease_lost_event,
     )
 
     blocked_steps: set[str] = set()
@@ -6494,6 +6541,7 @@ async def _orchestrate(
             selected_scope_step=status_selection,
             selected_scope_steps=batch_paths,
             selected_scope_mode=status_mode,
+            lease_lost_event=execution_context.lease_lost_event,
         )
 
         step_start = time.monotonic()
@@ -6543,6 +6591,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
             failed_members = [m for m, ok in chain_results.items() if not ok]
             for member_id in failed_members:
@@ -6691,6 +6740,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
             out.progress(f"  Step '{step_id}': FAILED ({fmt_timedelta(elapsed)}): {exc}")
             return step_id, False
@@ -6865,6 +6915,9 @@ async def _orchestrate(
                 ]
             )
         except asyncio.CancelledError:
+            if execution_context.lease_lost_event.is_set():
+                # The successor orchestrator owns process-status.yaml now.
+                raise
             for step_id in runnable:
                 if step_states[step_id].get("state") == "running":
                     step_states[step_id] = {
@@ -6881,6 +6934,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
             raise
         events.level_complete(_level_idx, time.monotonic() - level_start_t)
@@ -6903,6 +6957,7 @@ async def _orchestrate(
                         selected_scope_step=status_selection,
                         selected_scope_steps=batch_paths,
                         selected_scope_mode=status_mode,
+                        lease_lost_event=execution_context.lease_lost_event,
                     )
                     detail = step_states[step_id].get("error")
                     detail_text = f" Error: {detail}." if detail else ""
@@ -6932,6 +6987,7 @@ async def _orchestrate(
                 selected_scope_step=status_selection,
                 selected_scope_steps=batch_paths,
                 selected_scope_mode=status_mode,
+                lease_lost_event=execution_context.lease_lost_event,
             )
 
     # Final status
@@ -6949,6 +7005,7 @@ async def _orchestrate(
             and set(step_map) == {step.id for step in spec.steps}
             and all(step_states[step_id].get("state") == "completed" for step_id in step_map)
         ),
+        lease_lost_event=execution_context.lease_lost_event,
     )
 
     completed_count = sum(1 for s in step_states.values() if s.get("state") == "completed")
@@ -7936,13 +7993,15 @@ def run_process_command(
     if initial_concurrency is not None:
         command_summary += f" --initial-concurrency {initial_concurrency}"
     acquire_lease(run_dir, owner_type="local", command_summary=command_summary, force=force)
+    heartbeat = LeaseHeartbeat(run_dir)
 
-    # Find and record a resume's changes only now that this orchestrator holds the lease:
-    # a launch refused above left the run as it found it, and the config compared here is
-    # the one no other resume can rewrite until this run ends. A resume refused here has
-    # run nothing, so it releases the lease without the finalization below, which would
-    # rewrite the run's summaries as a failed run.
     try:
+        heartbeat.start()
+        # Find and record a resume's changes only now that this orchestrator holds the lease:
+        # a launch refused above left the run as it found it, and the config compared here is
+        # the one no other resume can rewrite until this run ends. A resume refused here has
+        # run nothing, so it releases the lease without the finalization below, which would
+        # rewrite the run's summaries as a failed run.
         launch_changes = _apply_resume_config_changes(
             run_dir,
             run_config,
@@ -7952,174 +8011,235 @@ def run_process_command(
             max_concurrency=max_concurrency,
             spec=spec,
         )
-    except BaseException:
-        release_lease(run_dir)
-        raise
-    # The operator sees the changes once recorded.
-    for field, (old, new) in launch_changes.items():
-        out.warning(_describe_launch_config_change(field, old, new))
-    for message in _default_model_change_warnings(launch_changes, resume_record):
-        out.warning(message)
-    if launch_changes:
-        out.warning(
-            f"Recorded {len(launch_changes)} launch-config change(s) as a "
-            "launch_config_change event in "
-            f"{paths_mod.dispatch_config_changes_log(run_dir)}; run-config.yaml now "
-            "records the launch config this resume runs with."
-        )
-
-    # The spend ledger writes `.state/`, so it opens under the lease. It counts what the
-    # run has already spent: the larger of its record and the logs present here.
-    spend_ledger: SpendLedger | None = None
-    if spend_cap_usd is not None:
-        try:
-            spend_ledger = SpendLedger.open(run_dir, cap_usd=spend_cap_usd)
-        except BaseException:
-            release_lease(run_dir)
-            raise
-        unpriced = spend_ledger.unpriced_logs
-        out.progress(
-            f"Spend cap: {spend_cap_usd:.2f} USD; {spend_ledger.measured_usd:.2f} USD "
-            "measured so far" + (f" ({unpriced} logs have no list price)" if unpriced else "")
-        )
-
-    # Leave SIGINT at Python's default so asyncio.Runner translates Ctrl-C into
-    # cooperative task cancellation. SIGTERM retains the hard descendant reaper.
-    install_subprocess_reaper_signal_handlers(include_sigint=False)
-
-    finalization_state = FinalizationState.COMPLETED
-    terminal_error: BaseException | None = None
-    try:
-        _publish_run_plan(
-            run_dir,
-            run_id=run_id,
-            scope_path=(),
-            plan=plan,
-            spec=spec,
-            variables=variables,
-        )
-        with (
-            LeaseHeartbeat(run_dir),
-            ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events,
-        ):
-
-            async def _run_local_process() -> None:
-                execution_context = RunExecutionContext.create(
-                    backend_name=backend,
-                    max_concurrency=max_concurrency,
-                    initial_concurrency=initial_concurrency,
-                    num_workers=num_workers,
-                    machine_type=machine_type,
-                    spot=spot,
-                    profile_files=profile_files,
-                    skip_steps=skip_set,
-                    force=force,
-                    only_scope_step=scope_selection,
-                    only_scope_steps=batch_scope_selections,
-                    scope_through_target=scope_through_target,
-                    continue_on_error=continue_on_error,
-                    continue_on_step_failure=continue_on_step_failure,
-                    pool_dispatch_template=pool_dispatch_template,
-                    auth_flags=auth_flags_resolved,
-                    preflight_quota_guard=auth_preflight_quota_guard,
-                    run_dir=run_dir,
-                    enable_run_pool=backend == "local",
-                    spend_ledger=spend_ledger,
-                    recorded_profiles=resume_record.recorded_profiles,
-                    namespace_default_models=resume_record.namespace_default_models,
-                    profile_model_overrides=profile_model_overrides,
-                )
-                primary_error: BaseException | None = None
-                try:
-                    await _orchestrate(
-                        spec=spec,
-                        plan=active_plan,
-                        collection_plan=plan,
-                        variables=variables,
-                        process_path=process_path,
-                        process_dir=process_dir,
-                        run_dir=run_dir,
-                        run_id=run_id,
-                        execution_context=execution_context,
-                        scope_execution_profile=variant or None,
-                        out=out,
-                        events=events,
-                    )
-                except BaseException as exc:
-                    primary_error = exc
-                    if isinstance(exc, asyncio.CancelledError):
-                        execution_context.cancellation_event.set()
-                    raise
-                finally:
-                    try:
-                        await execution_context.aclose()
-                    except BaseException as cleanup_exc:
-                        if primary_error is None:
-                            raise
-                        primary_error.add_note(
-                            f"run-owned execution cleanup also failed: {cleanup_exc!r}"
-                        )
-                        log.exception(
-                            "run-owned execution cleanup failed after process failure for %s",
-                            run_dir,
-                        )
-
-            asyncio.run(_run_local_process())
-
-        # A nested selector evaluated only one branch of the root process.
-        # Whole-process outputs may belong to unselected sibling steps.
-        validation = (
-            validate_process_outputs_detailed(spec, variables, process_dir, plan=plan)
-            if not scope_selections
-            else None
-        )
-        if validation is not None and validation.errors:
-            error = CLIError(
-                "process output validation failed:\n  " + "\n  ".join(validation.errors),
-                output_failures=validation.output_failures,
+        # The operator sees the changes once recorded.
+        for field, (old, new) in launch_changes.items():
+            out.warning(_describe_launch_config_change(field, old, new))
+        for message in _default_model_change_warnings(launch_changes, resume_record):
+            out.warning(message)
+        if launch_changes:
+            out.warning(
+                f"Recorded {len(launch_changes)} launch-config change(s) as a "
+                "launch_config_change event in "
+                f"{paths_mod.dispatch_config_changes_log(run_dir)}; run-config.yaml now "
+                "records the launch config this resume runs with."
             )
-            _record_process_output_failure(run_dir, error)
-            raise error
-    except (TimeoutError, subprocess.TimeoutExpired) as exc:
-        finalization_state = FinalizationState.TIMED_OUT
-        terminal_error = exc
-        raise
-    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
-        finalization_state = FinalizationState.CANCELLED
-        terminal_error = exc
-        raise
-    except BaseException as exc:
-        finalization_state = FinalizationState.FAILED
-        terminal_error = exc
-        raise
-    finally:
+
+        # The spend ledger writes `.state/`, so it opens under the lease. It counts what the
+        # run has already spent: the larger of its record and the logs present here.
+        spend_ledger: SpendLedger | None = None
+        if spend_cap_usd is not None:
+            spend_ledger = SpendLedger.open(run_dir, cap_usd=spend_cap_usd)
+            unpriced = spend_ledger.unpriced_logs
+            out.progress(
+                f"Spend cap: {spend_cap_usd:.2f} USD; {spend_ledger.measured_usd:.2f} USD "
+                "measured so far" + (f" ({unpriced} logs have no list price)" if unpriced else "")
+            )
+
+        # Leave SIGINT at Python's default so asyncio.Runner translates Ctrl-C into
+        # cooperative task cancellation. SIGTERM retains the hard descendant reaper.
+        install_subprocess_reaper_signal_handlers(include_sigint=False)
+
+        finalization_state = FinalizationState.COMPLETED
+        terminal_error: BaseException | None = None
         try:
-            try:
-                finalize_run_resources(
-                    run_dir,
-                    outcome=finalization_state,
-                    trigger="terminal",
-                    terminal_error=terminal_error,
-                    bundle=snapshot_bundle,
+            if heartbeat.lost_event.is_set():
+                raise OrchestratorLeaseLostError(
+                    f"Orchestrator lease lost before process start: {heartbeat.lost_reason}"
                 )
-            except Exception:  # noqa: BLE001 - reporting cannot replace process outcome
-                log.exception("resource finalization failed for %s", run_dir)
-            except BaseException:
-                # Preserve an already-propagating process failure even if reporting is
-                # interrupted. With no prior failure, retain normal BaseException
-                # semantics after releasing the lease below.
-                if terminal_error is None:
-                    raise
-                log.exception("resource finalization interrupted for %s", run_dir)
-            # Reads the resource summary written above and logs its own failures.
-            try:
-                finalize_operations_summary(run_dir, outcome=finalization_state)
-            except BaseException:
-                if terminal_error is None:
-                    raise
-                log.exception("operations summary interrupted for %s", run_dir)
+            _publish_run_plan(
+                run_dir,
+                run_id=run_id,
+                scope_path=(),
+                plan=plan,
+                spec=spec,
+                variables=variables,
+            )
+            with ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events:
+
+                async def _run_local_process() -> None:
+                    execution_context = RunExecutionContext.create(
+                        backend_name=backend,
+                        max_concurrency=max_concurrency,
+                        initial_concurrency=initial_concurrency,
+                        num_workers=num_workers,
+                        machine_type=machine_type,
+                        spot=spot,
+                        profile_files=profile_files,
+                        skip_steps=skip_set,
+                        force=force,
+                        only_scope_step=scope_selection,
+                        only_scope_steps=batch_scope_selections,
+                        scope_through_target=scope_through_target,
+                        continue_on_error=continue_on_error,
+                        continue_on_step_failure=continue_on_step_failure,
+                        pool_dispatch_template=pool_dispatch_template,
+                        auth_flags=auth_flags_resolved,
+                        preflight_quota_guard=auth_preflight_quota_guard,
+                        run_dir=run_dir,
+                        enable_run_pool=backend == "local",
+                        spend_ledger=spend_ledger,
+                        recorded_profiles=resume_record.recorded_profiles,
+                        namespace_default_models=resume_record.namespace_default_models,
+                        profile_model_overrides=profile_model_overrides,
+                    )
+                    loop = asyncio.get_running_loop()
+                    orch_task = asyncio.create_task(
+                        _orchestrate(
+                            spec=spec,
+                            plan=active_plan,
+                            collection_plan=plan,
+                            variables=variables,
+                            process_path=process_path,
+                            process_dir=process_dir,
+                            run_dir=run_dir,
+                            run_id=run_id,
+                            execution_context=execution_context,
+                            scope_execution_profile=variant or None,
+                            out=out,
+                            events=events,
+                        )
+                    )
+
+                    def _cancel_on_loop() -> None:
+                        # Mute run-level status first: cancelling unwinds `finally` blocks
+                        # that would otherwise rewrite the successor's status files.
+                        execution_context.mark_lease_lost()
+                        execution_context.cancellation_event.set()
+                        orch_task.cancel()
+
+                    def _on_lease_lost(_reason: str) -> None:
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(_cancel_on_loop)
+
+                    heartbeat.set_on_lease_lost(_on_lease_lost)
+                    primary_error: BaseException | None = None
+                    try:
+                        await orch_task
+                    except BaseException as exc:
+                        primary_error = exc
+                        if isinstance(exc, asyncio.CancelledError):
+                            execution_context.cancellation_event.set()
+                            if heartbeat.lost_event.is_set():
+                                primary_error = None
+                            else:
+                                raise
+                        else:
+                            raise
+                    finally:
+                        heartbeat.set_on_lease_lost(None)
+                        try:
+                            await execution_context.aclose(lease_lost=heartbeat.lost_event.is_set())
+                        except BaseException as cleanup_exc:
+                            if primary_error is None and not heartbeat.lost_event.is_set():
+                                raise
+                            if primary_error is not None:
+                                primary_error.add_note(
+                                    f"run-owned execution cleanup also failed: {cleanup_exc!r}"
+                                )
+                            log.exception(
+                                "run-owned execution cleanup failed after process failure for %s",
+                                run_dir,
+                            )
+                    if heartbeat.lost_event.is_set():
+                        raise OrchestratorLeaseLostError(
+                            f"Orchestrator lease lost during run: {heartbeat.lost_reason}"
+                        )
+
+                asyncio.run(_run_local_process())
+
+            if heartbeat.lost_event.is_set():
+                raise OrchestratorLeaseLostError(
+                    f"Orchestrator lease lost before validation: {heartbeat.lost_reason}"
+                )
+
+            # A nested selector evaluated only one branch of the root process.
+            # Whole-process outputs may belong to unselected sibling steps.
+            validation = (
+                validate_process_outputs_detailed(spec, variables, process_dir, plan=plan)
+                if not scope_selections
+                else None
+            )
+            if heartbeat.lost_event.is_set():
+                raise OrchestratorLeaseLostError(
+                    f"Orchestrator lease lost during validation: {heartbeat.lost_reason}"
+                )
+            if validation is not None and validation.errors:
+                error = CLIError(
+                    "process output validation failed:\n  " + "\n  ".join(validation.errors),
+                    output_failures=validation.output_failures,
+                )
+                _record_process_output_failure(run_dir, error)
+                raise error
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            finalization_state = FinalizationState.TIMED_OUT
+            terminal_error = exc
+            raise
+        except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+            finalization_state = FinalizationState.CANCELLED
+            terminal_error = exc
+            raise
+        except BaseException as exc:
+            finalization_state = FinalizationState.FAILED
+            terminal_error = exc
+            raise
         finally:
+            if heartbeat.lost_event.is_set():
+                log.error(
+                    "Skipping terminal finalization for %s because the orchestrator lease was lost (%s)",
+                    run_dir,
+                    heartbeat.lost_reason,
+                )
+            else:
+                try:
+                    finalize_run_resources(
+                        run_dir,
+                        outcome=finalization_state,
+                        trigger="terminal",
+                        terminal_error=terminal_error,
+                        bundle=snapshot_bundle,
+                    )
+                except Exception:  # noqa: BLE001 - reporting cannot replace process outcome
+                    log.exception("resource finalization failed for %s", run_dir)
+                except BaseException:
+                    # Preserve an already-propagating process failure even if reporting is
+                    # interrupted. With no prior failure, retain normal BaseException
+                    # semantics after releasing the lease below.
+                    if terminal_error is None:
+                        raise
+                    log.exception("resource finalization interrupted for %s", run_dir)
+                # Reads the resource summary written above and logs its own failures.
+                if heartbeat.lost_event.is_set():
+                    log.error(
+                        "Skipping operations summary for %s because the orchestrator lease was lost (%s)",
+                        run_dir,
+                        heartbeat.lost_reason,
+                    )
+                else:
+                    try:
+                        finalize_operations_summary(run_dir, outcome=finalization_state)
+                    except BaseException:
+                        if terminal_error is None:
+                            raise
+                        log.exception("operations summary interrupted for %s", run_dir)
+    finally:
+        heartbeat.stop()
+        try:
             release_lease(run_dir)
+        except (OSError, CLIError) as release_exc:
+            # The run's outcome is already decided. A lease left behind by this exited
+            # owner is reclaimed by the next acquirer, so a release error must neither
+            # fail a completed run nor replace the run's own error.
+            log.warning(
+                "Could not release the orchestrator lease for %s: %s",
+                run_dir,
+                release_exc,
+                exc_info=True,
+            )
+
+    if heartbeat.lost_event.is_set():
+        raise OrchestratorLeaseLostError(
+            f"Orchestrator lease lost during finalization: {heartbeat.lost_reason}"
+        )
 
     overall_elapsed = fmt_timedelta(time.monotonic() - overall_start)
     out.progress(f"\n=== Process '{spec.name}' completed ({overall_elapsed}) ===")

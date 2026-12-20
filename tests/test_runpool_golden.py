@@ -158,6 +158,9 @@ def _normalize_status(status: dict) -> dict:
         normalized["pool_id"] = "pool-NORMALIZED"
     if "pid" in normalized:
         normalized["pid"] = 0
+    # The pool's scope and start identify this host and process; keep only the keys.
+    if isinstance(normalized.get("owner"), dict):
+        normalized["owner"] = dict.fromkeys(normalized["owner"], "NORMALIZED")
     # current_concurrency is timing-dependent (snapshot at shutdown time)
     if "current_concurrency" in normalized:
         normalized["current_concurrency"] = 0

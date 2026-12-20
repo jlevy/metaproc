@@ -132,3 +132,31 @@ class TestEventLogger:
         assert event["policy"] == "round-robin"
         assert event["active_lease_count"] == {"alt1": 12, "alt2": 13}
         assert "ts" in event
+
+    def test_concurrent_thread_writes_produce_valid_jsonl(self, tmp_path: Path):
+        import threading  # noqa: PLC0415 -- concurrency test
+
+        log_path = tmp_path / "concurrent-events.jsonl"
+        barrier = threading.Barrier(4, timeout=5.0)
+        errors: list[Exception] = []
+
+        with EventLogger(log_path) as logger:
+
+            def worker(tid: int) -> None:
+                try:
+                    barrier.wait()
+                    for idx in range(25):
+                        logger.process_start(tid * 100 + idx, None, "local", f"t{tid}-i{idx}")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(t,)) for t in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+        assert not errors
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 100
+        assert all(json.loads(line)["event"] == "process_start" for line in lines)

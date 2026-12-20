@@ -505,6 +505,41 @@ Host admission is a local-backend mechanism.
 Non-local backends skip it entirely, so two cloud-backed runs share nothing on the
 operator host.
 
+### Clearing Stuck Host Slots
+
+A slot is reclaimed automatically once its owner and recorded child are proven dead.
+After a reboot that holds for a slot whose owner ran in the host’s own PID namespace on
+a machine with a machine id and a specific host name (not empty, `localhost` or
+`(none)`). The full rule and its limits are in `metaproc help arch-runpool` under Host
+Coordination. `metaproc pool host-slots` shows the slots that are never reclaimed
+automatically:
+
+- `unknown`: the owner cannot be proven dead.
+  It ran on another host or machine, in another PID namespace (for example a container
+  that has since restarted) or time namespace, or in an earlier boot that its record
+  cannot prove: one in a container or a WSL2 distribution (any PID namespace but the
+  host’s own, even when it comes back with the same namespace number), a generic host
+  name such as `localhost`, a missing or changed machine id, or a platform without an
+  exact boot-session id.
+  A malformed PID is unknown too, and every slot is unknown to a reader whose `/proc`
+  was mounted from another PID namespace.
+- `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the
+  `--json` output says why.
+
+To clear one, first make sure its owner and child are gone: check `owner_pid` and
+`child_pid` on the host and in the container that recorded them.
+Then stop every local launcher that uses the namespace, remove the slot directory, for
+example `rm -r ~/.metaproc/runpool/host-slots/local-agents/slot-3`, and run
+`metaproc pool host-slots` again.
+Never remove a slot that is still `alive`.
+
+Machines that share a slot directory must not share both a host name and a machine id.
+Give machines cloned from one image their own `/etc/machine-id`
+(`systemd-machine-id-setup`) or their own host names; otherwise each takes the other’s
+live slots for leftovers of an earlier boot.
+A container started in the host’s PID namespace (`--pid=host`) that reads its image’s
+machine id counts as such a clone.
+
 ## Iterating on a Single Step
 
 This is the routine “I edited one step, rerun the process and reuse everything else”
@@ -1441,17 +1476,65 @@ uv run metaproc kill <run-dir>
 
 `metaproc kill` handles both local stop windows:
 
-- if a fan-out pool has initialized, it writes the pool kill sentinel and signals active
-  worker subprocesses
+- if a fan-out pool has initialized, it writes the pool kill sentinel, signals the
+  process group of each running worker subprocess, and sends `SIGTERM` to the pool
+  process
 - if the run is still in an early code or bundle stage before the first pool exists, it
   targets the same-host orchestrator lease owner and clears the lease after termination
+
+Either way it signals only a process it can verify: the record (`runpool-status.yaml` or
+the orchestrator lease) must name this host, machine, boot and PID and time namespaces,
+and the process that now holds the PID must have started when the record says (a lease
+written by v0.7.0 records no start and is signaled by PID). A PID that now names a newer
+process, or that no process has any more, is reported as `already_exited` with nothing
+signaled (a lease is then cleared, if it has a token).
+A pool on another host or boot is refused with nothing signaled.
+A process whose start cannot be verified is reported as `unverified_owner` with nothing
+signaled; this includes every process named by a `runpool-status.yaml` from an earlier
+release, which recorded no starts.
+A process running as a different user from the owner of the record that names it is
+reported as `foreign_owner` with nothing signaled.
+A record that names a PID out of range for a process ID, or that cannot be parsed, is
+refused with nothing signaled.
+The command exits 1 when it left a process unsignaled for either reason, or when the
+operating system refused a signal (`permission_denied`). On Linux it pins each verified
+process with a pidfd and signals it through that pidfd, and on Linux 6.9 and later its
+process group too. Older kernels signal the group by number after checking that the
+pinned process is still alive, so a new group could take the number only if that process
+was its group’s last member and exited in between.
+
+Who may write a run directory decides what `metaproc kill` acts on.
+Only the run’s owner, the user its orchestrator runs as, should be able to write the run
+directory and its `.state/`. Whoever can rename entries in a directory on the path to
+the run also decides which run the path names: in a directory that others can write and
+that lacks the sticky bit, such as a shared runs directory, any of them can rename
+another run into the name you give, so each directory on the path should be writable
+only by its owner, or sticky.
+On the way to the run directory, `metaproc kill` follows only symbolic links that root
+or the user running it owns; it refuses a link that anyone else owns, since whoever owns
+the link chooses which run it names, so name the run directory itself.
+Inside the run, it refuses a `.state/`, status file or lease that is a symbolic link,
+and, without `--force`, a status file or lease owned by a user other than the run
+directory’s owner. It clears a lease only through the `.state/` it opened.
+Run as root on another user’s run, it then signals only processes that run as that user.
 
 Useful options:
 
 - `--drain` stops new pool launches and lets active workers finish
-- `--force` escalates to `SIGKILL`
+- `--force` escalates to `SIGKILL`, and also signals an `unverified_owner` or
+  `foreign_owner` and acts on records that another user wrote; check the processes and
+  the records first. It never signals a PID that a newer process holds when the record
+  has a start to compare, or a pool whose status names another host or boot.
+  A status from an earlier release has neither, so check its PIDs before using
+  `--force`. When the pool process is gone but its status, written on this host and
+  boot, lists running workers, `--force` also stops those whose recorded start matches.
+  With the pool gone nothing else vouches for the status, so a worker whose start was
+  not recorded or cannot be read is left alone as `unverified_owner`
 - `--variant <name>` limits a pool stop to matching worker labels
-- `--format json` returns a machine-readable result
+- `--format json` returns a machine-readable result.
+  When the lease owner stopped but its lease could not be cleared, for example because
+  the lease lock was not free, the result says `lease_cleared: false` and gives the
+  reason, with the run’s own lock path, in `lease_error`
 
 For cloud runs:
 

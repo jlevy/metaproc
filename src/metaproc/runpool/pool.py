@@ -26,6 +26,11 @@ from typing import Any, Self
 from pydantic import BaseModel, Field
 
 from metaproc.io import read_yaml_file
+from metaproc.io.process_liveness import (
+    current_process_identity,
+    process_create_time,
+    process_start_ticks,
+)
 from metaproc.models.lane import ExecutionLane
 from metaproc.osutils.memory_pressure import (
     MemoryPressure,
@@ -66,6 +71,7 @@ from metaproc.runpool.status import (
     ControllerStatus,
     FailureCounts,
     LaneStatus,
+    PoolOwner,
     PressureStatus,
     ProcessStatus,
     RunPoolStatus,
@@ -503,6 +509,10 @@ class _ActiveProcess:
     last_log_change_time: float = 0.0  # monotonic; set to start_time initially
     killed: bool = False
     kill_reason: str | None = None
+    # The child's recorded start, so `metaproc kill` can tell it from a later process
+    # that reuses its PID.
+    start_ticks: int | None = None
+    create_time: float | None = None
 
 
 # ── RunPool ─────────────────────────────────────────────────────
@@ -538,6 +548,7 @@ class RunPool:
             f"pool-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
             f"-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         )
+        self._owner: PoolOwner | None = None
         configured_host_limit = self._config.host_admission_limit or self._config.max_concurrency
         self._host_admission: HostAdmissionGate | None = (
             HostAdmissionGate(
@@ -664,6 +675,7 @@ class RunPool:
         # Asyncio state (set on first submit).
         self._started = False
         self._shutdown_event = asyncio.Event()
+        self._suppress_status_writes: bool = False
         self._monitor_task: asyncio.Task[None] | None = None
         self._submission_tasks: set[asyncio.Task[None]] = set()
         self._submission_tasks_by_future: dict[
@@ -1355,8 +1367,31 @@ class RunPool:
             exc.add_note(f"RunPool shutdown also failed: {cleanup_exc!r}")
             log.exception("RunPool shutdown failed while handling the caller's exception")
 
-    async def shutdown(self, timeout_s: float | None = None) -> None:
-        """Graceful shutdown, or immediate shutdown during task cancellation."""
+    def suppress_status_writes(self) -> None:
+        """Stop writing ``runpool-status.yaml`` and ``scale-state.yaml`` from now on.
+
+        An orchestrator that loses its lease calls this before it cancels its own
+        tasks, so the cancellation unwind (``admit_code`` and submission ``finally``
+        blocks) cannot overwrite status files the successor orchestrator now owns.
+        """
+        self._suppress_status_writes = True
+
+    async def shutdown(
+        self,
+        timeout_s: float | None = None,
+        *,
+        write_status: bool = True,
+    ) -> None:
+        """Graceful shutdown, or immediate shutdown during task cancellation.
+
+        When *write_status* is ``False`` (for example after losing the
+        orchestrator lease), remaining tasks are torn down and log handles are
+        closed without overwriting ``runpool-status.yaml`` or emitting a
+        terminal ``pool_shutdown`` event into a run directory owned by another
+        orchestrator.
+        """
+        if not write_status:
+            self.suppress_status_writes()
         if timeout_s is None:
             current_task = asyncio.current_task()
             timeout_s = 0.0 if current_task is not None and current_task.cancelling() else 30.0
@@ -1417,16 +1452,18 @@ class RunPool:
 
             if not self._code_tasks and not self._submission_tasks:
                 self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
-            self._write_status()
+            if write_status:
+                self._write_status()
             try:
                 if self._event_logger is not None:
                     try:
-                        self._event_logger.pool_shutdown(
-                            self._pool_id,
-                            self._completed_count,
-                            self._failed_count,
-                            self._killed_count,
-                        )
+                        if write_status:
+                            self._event_logger.pool_shutdown(
+                                self._pool_id,
+                                self._completed_count,
+                                self._failed_count,
+                                self._killed_count,
+                            )
                     finally:
                         self._event_logger.close()
             finally:
@@ -1539,6 +1576,8 @@ class RunPool:
             start_time=now_mono,
             started_at=datetime.now(UTC).isoformat(timespec="seconds"),
             last_log_change_time=now_mono,
+            start_ticks=process_start_ticks(handle.pid),
+            create_time=process_create_time(handle.pid),
         )
         self._active[key] = active
         self._increment_lane_counter(config.lane_id, "active", 1)
@@ -2466,6 +2505,8 @@ class RunPool:
                     status="running",
                     lane_id=active.config.lane_id,
                     execution_profile=active.config.execution_profile,
+                    start_ticks=active.start_ticks,
+                    create_time=active.create_time,
                 )
             )
 
@@ -2520,7 +2561,23 @@ class RunPool:
             processes=processes,
             recent_completions=list(self._recent_completions),
             lanes=lane_statuses,
+            owner=self._pool_owner(),
         )
+
+    def _pool_owner(self) -> PoolOwner:
+        """Return this process's scope and start, read once, for the status file."""
+        if self._owner is None:
+            identity = current_process_identity()
+            self._owner = PoolOwner(
+                host=identity.host,
+                machine_id=identity.machine_id,
+                boot_id=identity.boot_id,
+                pidns=identity.pidns,
+                timens=identity.timens,
+                start_ticks=identity.start_ticks,
+                create_time=identity.create_time,
+            )
+        return self._owner
 
     def _build_lane_statuses(self) -> list[LaneStatus]:
         """Render the registered lanes (and their counters) as status rows."""
@@ -2574,7 +2631,7 @@ class RunPool:
 
     def _write_status(self) -> None:
         """Write current status to the YAML file (if configured)."""
-        if self._status_path is None:
+        if self._suppress_status_writes or self._status_path is None:
             return
         try:
             status = self._build_status()

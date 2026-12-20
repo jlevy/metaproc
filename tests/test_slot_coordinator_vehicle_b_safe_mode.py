@@ -22,6 +22,10 @@ Coverage:
 
 from __future__ import annotations
 
+import json
+import os
+import platform
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,7 +46,18 @@ from metaproc.dispatch.slot_coordinator import (
     SlotCoordinator,
     vehicle_b_label_lock_path,
 )
-from metaproc.io.mkdir_lock import MkdirLockTimeoutError
+from metaproc.io.mkdir_lock import (
+    OWNER_DIR_NAME,
+    OWNER_RECORD_NAME,
+    MkdirLockTimeoutError,
+    acquire_mkdir_lock,
+)
+from metaproc.io.process_liveness import (
+    local_boot_id,
+    local_machine_id,
+    local_pidns,
+    local_timens,
+)
 
 
 @dataclass
@@ -392,3 +407,178 @@ class TestVehicleBLockReleasedOnMaterializeFailure:
             )
         # Lock dir must be gone — next acquire isn't blocked.
         assert not vehicle_b_label_lock_path("claude-code-cli", "alt1").exists()
+
+
+class TestVehicleBLockHardening:
+    def test_displaced_lease_teardown_cannot_release_successor_lock(
+        self, coord: tuple[SlotCoordinator, _InMemoryPool, Path]
+    ) -> None:
+        c, _pool, runs_dir = coord
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+        lease1 = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i1",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease1 is not None
+        assert lease1.label_lock_path is not None
+        assert lease1.label_lock_lease is not None
+
+        # Simulate eviction and replacement by another holder on the same lock path.
+        successor = acquire_mkdir_lock(
+            lease1.label_lock_path, timeout=0.1, is_stale=lambda _p: True
+        )
+        try:
+            c.teardown(lease1, failure=None)
+            assert lease1.label_lock_path.is_dir(), "teardown deleted successor's V-B lock"
+        finally:
+            assert successor.release() is True
+
+    def test_live_holder_not_evicted_after_600s_while_dead_local_holder_reclaimed(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_TIMEOUT_S", "0")
+        c, _pool, runs_dir = coord
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+
+        lease1 = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i1",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease1 is not None and lease1.label_lock_path is not None
+        try:
+            # Backdate lock dir by 30 minutes (> old 600s stale_after): live holder must stay locked.
+            old = time.time() - 1800
+            os.utime(lease1.label_lock_path, (old, old))
+            with pytest.raises(MkdirLockTimeoutError, match="V-B safe-mode"):
+                c.acquire_slot(
+                    "claude-code-cli",
+                    runs_dir=runs_dir,
+                    run_id="r",
+                    step="s",
+                    item="i2",
+                    attempt=0,
+                    strategy=strategy,
+                )
+        finally:
+            c.teardown(lease1, failure=None)
+
+        # Dead same-host owner IS reclaimed immediately despite stale_after=None.
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
+        (lock_path / OWNER_DIR_NAME).mkdir(parents=True)
+        (lock_path / OWNER_DIR_NAME / OWNER_RECORD_NAME).write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "token": "dead-vb-owner",
+                    "host": platform.node(),
+                    "boot_id": local_boot_id(),
+                    "machine_id": local_machine_id(),
+                    "pidns": local_pidns(),
+                    "timens": local_timens(),
+                    "pid": 2147483647,
+                    "create_time": 1.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        lease2 = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i3",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease2 is not None
+        c.teardown(lease2, failure=None)
+
+    def test_timeout_error_preserves_holder_metadata_and_cleanup_on_base_exception(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_TIMEOUT_S", "0")
+        c, _pool, runs_dir = coord
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+
+        lease1 = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i1",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease1 is not None
+        try:
+            with pytest.raises(MkdirLockTimeoutError) as exc_info:
+                c.acquire_slot(
+                    "claude-code-cli",
+                    runs_dir=runs_dir,
+                    run_id="r",
+                    step="s",
+                    item="i2",
+                    attempt=0,
+                    strategy=strategy,
+                )
+            msg = str(exc_info.value)
+            assert "V-B safe-mode:" in msg
+            assert f"pid={os.getpid()}" in msg
+            assert f"host={platform.node()}" in msg
+            assert "token=" in msg
+        finally:
+            c.teardown(lease1, failure=None)
+
+        # BaseException during materialize_credential releases V-B lock.
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
+        with monkeypatch.context() as m:
+            m.setattr(
+                _Adapter,
+                "materialize_credential",
+                lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt("ctrl-c")),
+            )
+            with pytest.raises(KeyboardInterrupt):
+                c.acquire_slot(
+                    "claude-code-cli",
+                    runs_dir=runs_dir,
+                    run_id="r",
+                    step="s",
+                    item="i3",
+                    attempt=0,
+                    strategy=strategy,
+                )
+        assert not lock_path.exists()
+
+        # Failure in credential_scope_env releases both V-B lock and active counter.
+        with monkeypatch.context() as m:
+            m.setattr(
+                _Adapter,
+                "credential_scope_env",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("scope env boom")),
+            )
+            with pytest.raises(RuntimeError, match="scope env boom"):
+                c.acquire_slot(
+                    "claude-code-cli",
+                    runs_dir=runs_dir,
+                    run_id="r",
+                    step="s",
+                    item="i4",
+                    attempt=0,
+                    strategy=strategy,
+                )
+        assert not lock_path.exists()
+        assert c._active_counter.snapshot().get(("claude-code-cli", "alt1"), 0) == 0
