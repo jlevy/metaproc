@@ -308,7 +308,7 @@ def _kill_lease_owner(
         lease_cleared, lease_error = _clear_lease(run, owner_token)
     message = "No runpool exists; targeted the local orchestrator lease owner."
     if lease_error is not None:
-        message += f" The lease was left in place: {lease_error}"
+        message += f" Could not confirm that its lease was cleared: {lease_error}"
 
     return _with_lease_error(
         {
@@ -328,7 +328,11 @@ _LEASE_KEPT = "left the lease in place: it has no token, or it changed or moved 
 
 
 def _lease_kept(lease_error: str | None) -> str:
-    return _LEASE_KEPT if lease_error is None else f"left the lease in place: {lease_error}"
+    # An error can come after the lease was unlinked (a failed or lost lock release),
+    # so it is reported as an unconfirmed clear, not as a lease left in place.
+    if lease_error is None:
+        return _LEASE_KEPT
+    return f"could not confirm that the lease was cleared: {lease_error}"
 
 
 def _with_lease_error(result: dict[str, object], lease_error: str | None) -> dict[str, object]:

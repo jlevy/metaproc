@@ -1329,7 +1329,7 @@ def test_kill_reports_a_lease_it_could_not_clear_by_the_runs_own_lock_path(
     lease_error = str(payload["lease_error"])
     assert str(run_dir / STATE_DIR / "orchestrator-lease.lock") in lease_error, lease_error
     assert "/proc/self/fd" not in output
-    assert "left in place" in str(payload["message"])
+    assert "Could not confirm that its lease was cleared" in str(payload["message"])
     assert lease.exists()
 
 
