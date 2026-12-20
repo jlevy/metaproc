@@ -56,13 +56,14 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   license and `jlevy/strif` source repository, and still no runtime dependencies.
   Its Python floor rises from 3.10 to 3.11, which this project already requires.
   It adds `strif.dir_lock`, the `mkdir_lock/v1.0` directory mutex that replaces
-  Metaproc’s own lock module.
-  Its 3.2 changes give `new_timestamped_uid()` a six-digit fraction, which Metaproc’s ID
-  readers accept beside the earlier ten-digit one, and change the `file_mtime_hash` key,
-  which Metaproc uses only in memory.
+  Metaproc’s own lock module, with an opt-in instance ID read from
+  `STRIF_LOCK_INSTANCE_ID` and `LockTimeoutError.holder_state`. Its 3.2 changes give
+  `new_timestamped_uid()` a six-digit fraction, which Metaproc’s ID readers accept
+  beside the earlier ten-digit one, and change the `file_mtime_hash` key, which Metaproc
+  uses only in memory.
   Softschema, metabrowser, kpress and prettyfmt accept it without a version cap.
   Until the release candidate is on PyPI, uv builds it from the reviewed commit
-  `462e2b2062db2594fa16babfdee35c9a18626bdf` through `[tool.uv.sources]` in
+  `987fb7c3f822e3095b921c99b3c05c5e9f0cee30` through `[tool.uv.sources]` in
   `pyproject.toml`, which the cool-off does not cover; the package-scoped `uv.toml`
   entry replaces that pin with the PyPI upload;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption

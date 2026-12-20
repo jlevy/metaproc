@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from strif import LOCK_INSTANCE_ID_ENV
 
 from metaproc.io import process_liveness as pl_rules
 from metaproc.io._lock_fs import (
@@ -3023,3 +3024,130 @@ def test_multi_process_contention_never_exceeds_the_limit(tmp_path: Path) -> Non
     namespace_dir = root / "local-agents"
     for tag in (".stage-", ".guard-", ".clean-"):
         assert _sidecars(namespace_dir, tag) == []
+
+
+# --- Instance ids (strif's STRIF_LOCK_INSTANCE_ID) ---
+
+_INSTANCE_ID = "web-0/agent"
+_RESTARTED_CONTAINER_PIDNS = "pid:[4026532888]"
+
+
+def _exact_boot_id_required() -> None:
+    boot_id = local_boot_id()
+    if boot_id is None or not pl_rules._is_exact_boot_id(boot_id):
+        pytest.skip("needs an exact kernel boot id (Linux or macOS)")
+
+
+def test_slot_and_guard_record_the_deployments_instance_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    gate = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01)
+    lease = asyncio.run(gate.acquire(label="with-id", pool_id="p"))
+    try:
+        payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+        assert payload["owner_instance_id"] == _INSTANCE_ID
+    finally:
+        assert gate.release(lease) is True
+    _namespace_dir, slot_dir = _guard_namespace(tmp_path / "guards")
+    guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-with-id")
+    assert json.loads(guard_path.read_text(encoding="utf-8"))["instance_id"] == _INSTANCE_ID
+
+
+def test_invalid_instance_id_fails_before_a_slot_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, "\u00a0")
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(root_dir=slots_root, limit=1, poll_interval_s=0.01)
+    with pytest.raises(ValueError, match="must not be blank"):
+        asyncio.run(gate.acquire(label="blank-id", pool_id="p"))
+    assert not slots_root.exists()
+
+
+def _rewrite_as_earlier_run(
+    payload: dict[str, Any], variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Make *payload* a record of an earlier run of this instance, as *variant* describes."""
+    if variant == "restarted-container":
+        # Same boot, but the container restarted: the record names its old PID namespace.
+        payload["owner_pidns"] = _CONTAINER_PIDNS
+        monkeypatch.setattr(pl_rules, "local_pidns", lambda: _RESTARTED_CONTAINER_PIDNS)
+    else:
+        # The pod came back on another node after its node rebooted.
+        payload.update(owner_host="node-a", owner_machine_id="f" * 32)
+        payload["owner_boot_id"] = _EARLIER_BOOT
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        pytest.param(
+            "restarted-container",
+            marks=pytest.mark.skipif(
+                not sys.platform.startswith("linux"), reason="Linux PID namespaces"
+            ),
+        ),
+        "rescheduled-after-a-reboot",
+    ],
+)
+@pytest.mark.parametrize(("reader_id", "reclaimed"), [(_INSTANCE_ID, True), ("web-1/agent", False)])
+def test_slot_from_an_earlier_run_of_this_instance_is_reclaimed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    reader_id: str,
+    reclaimed: bool,
+) -> None:
+    """Strif rule 6.2: under the reader's own instance id, another boot or PID namespace
+    means an earlier run, so the slot is reclaimed without an operator. Under another
+    id the owner stays unknown, as without ids (a container never reclaims across a
+    restart or a reboot)."""
+    _exact_boot_id_required()
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    slots_root = tmp_path / "slots"
+    gate = HostAdmissionGate(
+        root_dir=slots_root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.3
+    )
+    lease = asyncio.run(gate.acquire(label="earlier-run", pool_id="old"))
+    payload = json.loads(lease.lease_file.read_text(encoding="utf-8"))
+    _rewrite_as_earlier_run(payload, variant, monkeypatch)
+    lease.lease_file.write_text(json.dumps(payload), encoding="utf-8")
+    day_ago = time.time() - 86_400
+    os.utime(lease.slot_dir, (day_ago, day_ago))
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, reader_id)
+
+    [snapshot] = list_host_admission_slots(root_dir=slots_root)
+    if reclaimed:
+        assert (snapshot.status, snapshot.owner_alive) == ("stale", False)
+        after = asyncio.run(gate.acquire(label="next-run", pool_id="new"))
+        try:
+            assert after.token != lease.token
+        finally:
+            gate.release(after)
+    else:
+        assert (snapshot.status, snapshot.owner_alive) == ("unknown", None)
+        with pytest.raises(TimeoutError):
+            asyncio.run(gate.acquire(label="blocked", pool_id="new"))
+        assert json.loads(lease.lease_file.read_text(encoding="utf-8"))["token"] == lease.token
+        gate.release(lease)
+
+
+def test_guard_from_an_earlier_run_of_this_instance_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _exact_boot_id_required()
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    namespace_dir, slot_dir = _guard_namespace(tmp_path)
+    guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-earlier-run")
+    guard = json.loads(guard_path.read_text(encoding="utf-8"))
+    guard.update(host="node-a", machine_id="f" * 32, boot_id=_EARLIER_BOOT)
+    guard_path.write_text(json.dumps(guard), encoding="utf-8")
+
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, "web-1/agent")
+    assert ha._scan_slot_reclaim_guards(namespace_dir) == ({"tok-earlier-run"}, False)
+    assert guard_path.is_file()
+
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    assert ha._scan_slot_reclaim_guards(namespace_dir) == (set(), False)
+    assert not guard_path.exists()

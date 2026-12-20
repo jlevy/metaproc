@@ -1,9 +1,10 @@
 """Contract tests for the strif directory lock that metaproc's call sites rely on.
 
 strif's own suite tests the lock itself. These tests pin the behavior metaproc depends
-on: one lock implementation, the record an operator reads, parent-directory handling,
-holder-naming timeouts, dead-holder reclaim, token-bound operator release, loss reporting,
-and what the non-rolling cutover from earlier lock formats leaves behind.
+on: one lock implementation, the record an operator reads (instance id included),
+parent-directory handling, holder-naming timeouts and their ``holder_state``, dead-holder
+reclaim, token-bound operator release, loss reporting, and what the non-rolling cutover
+from earlier lock formats leaves behind.
 """
 
 from __future__ import annotations
@@ -54,12 +55,21 @@ def test_held_lock_names_its_holder_and_release_leaves_parent_empty(tmp_path: Pa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_lock_owner_scope_matches_metaprocs_lease_and_slot_owner_scope(tmp_path: Path) -> None:
+@pytest.mark.parametrize("instance_id", [None, "pod-0/worker"])
+def test_lock_owner_scope_matches_metaprocs_lease_and_slot_owner_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, instance_id: str | None
+) -> None:
     """strif's lock and metaproc's lease and slot records carry the same scope fields.
 
-    Equal fields do not prove equal verdicts: ``tests/test_liveness_parity.py`` feeds the
-    same owner records to both rules and compares what they decide.
+    One deployment setting, strif's ``STRIF_LOCK_INSTANCE_ID``, reaches both: metaproc's
+    lock call sites pass no instance id of their own. Equal fields do not prove equal
+    verdicts: ``tests/test_liveness_parity.py`` feeds the same owner records to both rules
+    and compares what they decide.
     """
+    if instance_id is None:
+        monkeypatch.delenv(strif.LOCK_INSTANCE_ID_ENV, raising=False)
+    else:
+        monkeypatch.setenv(strif.LOCK_INSTANCE_ID_ENV, instance_id)
     lock_path = tmp_path / "resource.lock"
     ident = process_liveness.current_process_identity()
 
@@ -72,6 +82,7 @@ def test_lock_owner_scope_matches_metaprocs_lease_and_slot_owner_scope(tmp_path:
     assert owner["pidns"] == ident.pidns
     assert owner["timens"] == ident.timens
     assert owner["start_ticks"] == ident.start_ticks
+    assert owner["instance_id"] == ident.instance_id == instance_id
 
 
 def test_missing_parent_fails_unless_make_parents(tmp_path: Path) -> None:
@@ -85,7 +96,8 @@ def test_missing_parent_fails_unless_make_parents(tmp_path: Path) -> None:
         assert lock_path.is_dir()
 
 
-def test_timeout_names_holder_and_token_bound_release(tmp_path: Path) -> None:
+def test_timeout_names_a_running_holder_without_a_release_call(tmp_path: Path) -> None:
+    """A holder running here is busy, not stuck: the message names it but no release."""
     lock_path = tmp_path / "resource.lock"
     holder = acquire_mkdir_lock(lock_path)
     try:
@@ -93,8 +105,9 @@ def test_timeout_names_holder_and_token_bound_release(tmp_path: Path) -> None:
             acquire_mkdir_lock(lock_path, timeout=0)
         assert exc_info.value.lock_path == lock_path
         assert exc_info.value.holder_token == holder.token
+        assert exc_info.value.holder_state == "running"
         assert f"pid={os.getpid()}" in str(exc_info.value)
-        assert "release_mkdir_lock(" in str(exc_info.value)
+        assert "release_mkdir_lock(" not in str(exc_info.value)
     finally:
         assert holder.release() is True
     assert holder.release() is False
@@ -119,6 +132,8 @@ def test_operator_releases_unprovable_holder_only_with_its_token(tmp_path: Path)
     with pytest.raises(LockTimeoutError) as exc_info:
         acquire_mkdir_lock(lock_path, timeout=0, reclaim_dead=False)
     assert exc_info.value.holder_token == dead_token
+    assert exc_info.value.holder_state == "dead"
+    assert f"release_mkdir_lock({str(lock_path)!r}, token={dead_token!r})" in str(exc_info.value)
 
     assert release_mkdir_lock(lock_path, token=other_token) is False
     assert lock_path.is_dir()

@@ -6,8 +6,10 @@ same rule. Equal recorded fields do not give equal verdicts (review A3 on #141),
 tests feed one owner record to both and assert one verdict.
 
 strif has no public probe over an owner record yet (strif-3l22), so this module, and only
-this module, calls its private ``strif.dir_lock._probe_owner_liveness``. The records are
-strif's own: written by a real lock, then varied one field at a time.
+this module, calls its private ``strif.dir_lock._probe_owner_liveness``, and its private
+``_resolve_instance_id`` to check that metaproc reads ``STRIF_LOCK_INSTANCE_ID`` by the
+same rule. The records are strif's own: written by a real lock, then varied one field at
+a time.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from strif import LOCK_INFO_FILE_NAME, mkdir_lock
+from strif import LOCK_INFO_FILE_NAME, LOCK_INSTANCE_ID_ENV, mkdir_lock
 from strif import dir_lock as strif_dir_lock
 
 from metaproc.io import process_liveness as pl
@@ -53,10 +55,22 @@ def _number(owner: Owner, key: str) -> float | None:
     return float(value)
 
 
+@pytest.fixture(autouse=True)
+def _no_instance_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test without an instance id; the instance-id tests set their own."""
+    monkeypatch.delenv(LOCK_INSTANCE_ID_ENV, raising=False)
+
+
 def _verdicts(owner: Owner) -> tuple[Verdict, Verdict]:
-    """Return (strif's lock verdict, metaproc's lease and slot verdict) for *owner*."""
-    lock_verdict = strif_dir_lock._probe_owner_liveness(dict(owner))  # pyright: ignore[reportPrivateUsage]
-    # The host-slot form: every scope field required, an earlier boot proves death.
+    """Return (strif's lock verdict, metaproc's lease and slot verdict) for *owner*.
+
+    Each reader's own instance id is the one ``STRIF_LOCK_INSTANCE_ID`` gives it.
+    """
+    reader_instance_id = strif_dir_lock._resolve_instance_id(None)  # pyright: ignore[reportPrivateUsage]
+    lock_verdict = strif_dir_lock._probe_owner_liveness(  # pyright: ignore[reportPrivateUsage]
+        dict(owner), instance_id=reader_instance_id
+    )
+    # The host-slot form: every scope field required, an earlier boot or run proves death.
     slot_verdict = probe_process_liveness(
         pid=owner.get("pid"),
         host=_text(owner, "host"),
@@ -64,6 +78,7 @@ def _verdicts(owner: Owner) -> tuple[Verdict, Verdict]:
         boot_id=_text(owner, "boot_id"),
         pidns=_text(owner, "pidns"),
         timens=_text(owner, "timens"),
+        instance_id=_text(owner, "instance_id"),
         start_ticks=owner.get("start_ticks"),
         create_time=_number(owner, "create_time"),
     )
@@ -247,6 +262,210 @@ def test_empty_host_name_in_this_boot_gets_one_verdict(
     assert _verdicts(owner) == (None, None)
 
 
+_INSTANCE_ID = "web-0/agent"
+_OTHER_INSTANCE_ID = "web-1/agent"
+_OTHER_HOST: Owner = {"host": "parity-other-host", "machine_id": "f" * 32}
+_RESTARTED_CONTAINER_PIDNS = "pid:[4026532888]"
+
+
+def _started_earlier(owner: Owner) -> Owner:
+    """The record of a process that held this PID before this one: the PID was reused."""
+    ticks = owner.get("start_ticks")
+    if isinstance(ticks, int) and not isinstance(ticks, bool):
+        return {**owner, "start_ticks": ticks - 1}
+    create_time = _number(owner, "create_time")
+    if create_time is None:
+        pytest.skip("this platform records no process start")
+    return {**owner, "create_time": create_time - 5}
+
+
+def _unchanged(owner: Owner) -> Owner:
+    return owner
+
+
+def _place(
+    reader: dict[str, str | None],
+    record: Owner,
+    if_same_instance: Verdict,
+    otherwise: Verdict,
+    *,
+    id: str,  # noqa: A002 -- pytest.param's name
+    vary: Callable[[Owner], Owner] = _unchanged,
+    linux: bool = False,
+) -> object:
+    marks = (linux_only,) if linux else ()
+    return pytest.param(reader, record, vary, if_same_instance, otherwise, id=id, marks=marks)
+
+
+@pytest.mark.parametrize(
+    ("reader_instance_id", "record_instance_id"),
+    [
+        pytest.param(_INSTANCE_ID, _INSTANCE_ID, id="equal-ids"),
+        pytest.param(_INSTANCE_ID, _OTHER_INSTANCE_ID, id="different-ids"),
+        pytest.param(_INSTANCE_ID, None, id="no-recorded-id"),
+        pytest.param(None, _INSTANCE_ID, id="no-reader-id"),
+        pytest.param(None, None, id="no-ids"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("reader", "record", "vary", "if_same_instance", "otherwise"),
+    [
+        _place({}, {}, True, True, id="this-process"),
+        _place({}, _OTHER_HOST, True, None, id="this-boot-other-host-and-machine"),
+        _place({}, {"host": ""}, True, None, id="this-boot-empty-host"),
+        _place({}, _OTHER_HOST, False, None, vary=_started_earlier, id="other-host-pid-reused"),
+        _place({}, {"boot_id": _EARLIER_BOOT}, False, False, id="earlier-boot-of-this-machine"),
+        _place(
+            {},
+            {**_OTHER_HOST, "boot_id": _EARLIER_BOOT},
+            False,
+            None,
+            id="earlier-boot-other-host-and-machine",
+        ),
+        _place(
+            {"pidns": _CONTAINER_PIDNS},
+            {"pidns": _CONTAINER_PIDNS, "boot_id": _EARLIER_BOOT},
+            False,
+            None,
+            id="earlier-boot-in-a-container",
+            linux=True,
+        ),
+        _place(
+            {"pidns": _RESTARTED_CONTAINER_PIDNS},
+            {"pidns": _CONTAINER_PIDNS},
+            False,
+            None,
+            id="restarted-container-this-boot",
+            linux=True,
+        ),
+        _place(
+            {"pidns": None},
+            {"boot_id": _EARLIER_BOOT},
+            False,
+            None,
+            id="earlier-boot-reader-pidns-unknown",
+            linux=True,
+        ),
+        _place({"pidns": None}, {}, None, None, id="this-boot-reader-pidns-unknown", linux=True),
+        _place(
+            {},
+            {"pidns": None, "boot_id": _EARLIER_BOOT},
+            False,
+            None,
+            id="earlier-boot-recorded-pidns-unknown",
+            linux=True,
+        ),
+        _place({}, {"pidns": None}, None, None, id="this-boot-recorded-pidns-unknown", linux=True),
+        _place(
+            {},
+            {"boot_id": _CURRENT_BOOT.swapcase()},
+            None,
+            None,
+            id="this-boot-in-other-letter-case",
+        ),
+        _place(
+            {},
+            {**_OTHER_HOST, "boot_id": _EARLIER_BOOT.swapcase()},
+            None,
+            None,
+            id="earlier-boot-in-other-letter-case",
+        ),
+        _place({}, {"boot_id": "boot:1700000000"}, None, None, id="clock-derived-boot-id"),
+        _place(
+            {}, {"timens": "time:[4026539999]"}, None, None, id="other-time-namespace", linux=True
+        ),
+    ],
+)
+def test_instance_id_records_get_one_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+    own_owner: Owner,
+    reader_instance_id: str | None,
+    record_instance_id: str | None,
+    reader: dict[str, str | None],
+    record: Owner,
+    vary: Callable[[Owner], Owner],
+    if_same_instance: Verdict,
+    otherwise: Verdict,
+) -> None:
+    """Rules 6.1 and 6.2 with instance ids (strif's Instance IDs).
+
+    A record under the reader's own id is in scope by that id, without host name or
+    machine id, and is dead when it names another exact boot id or another known PID
+    namespace. Without that id on both sides, the rules without ids apply.
+    """
+    local = {"host": _HOST, "machine_id": _MACHINE_ID, "pidns": _INITIAL_PIDNS, **reader}
+    _same_local_scope(
+        monkeypatch, host=local["host"] or "", machine_id=local["machine_id"], pidns=local["pidns"]
+    )
+    if reader_instance_id is not None:
+        monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, reader_instance_id)
+    owner = vary(
+        {
+            **own_owner,
+            "host": _HOST,
+            "machine_id": _MACHINE_ID,
+            "boot_id": _CURRENT_BOOT,
+            "pidns": _INITIAL_PIDNS,
+            "instance_id": record_instance_id,
+            **record,
+        }
+    )
+    same_instance = reader_instance_id is not None and reader_instance_id == record_instance_id
+    expected = if_same_instance if same_instance else otherwise
+    assert _verdicts(owner) == (expected, expected)
+
+
+_INVALID = ValueError
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("", None, id="empty-means-none"),
+        pytest.param("web-0", "web-0", id="pod-name"),
+        pytest.param("web-0/agent", "web-0/agent", id="pod-and-container"),
+        pytest.param("nightly-2026-12-20", "nightly-2026-12-20", id="role-and-date"),
+        pytest.param(" web-0 ", " web-0 ", id="recorded-as-given"),
+        pytest.param("x" * 255, "x" * 255, id="255-code-points"),
+        pytest.param("x" * 256, _INVALID, id="256-code-points"),
+        pytest.param("\u540d\u524d", "\u540d\u524d", id="non-ascii"),
+        pytest.param("web-0\u200b", "web-0\u200b", id="zero-width-space-is-not-blank"),
+        pytest.param(" ", _INVALID, id="blank"),
+        pytest.param("\u00a0\u3000", _INVALID, id="blank-unicode-spaces"),
+        pytest.param("\t", _INVALID, id="tab"),
+        pytest.param("web\n0", _INVALID, id="newline"),
+        pytest.param("web\x7f", _INVALID, id="delete"),
+        pytest.param("web\x85", _INVALID, id="c1-control"),
+        pytest.param("web\u2028", _INVALID, id="line-separator"),
+        pytest.param("web\u200e", _INVALID, id="bidi-mark"),
+        pytest.param("web\u202e", _INVALID, id="bidi-override"),
+        pytest.param("web\udcff", _INVALID, id="undecodable-byte"),
+        pytest.param("$(POD_NAME)", _INVALID, id="unexpanded-kubernetes-reference"),
+        pytest.param("${POD_NAME}", _INVALID, id="unexpanded-shell-reference"),
+        pytest.param("web-$(POD_NAME)/agent", _INVALID, id="embedded-unexpanded-reference"),
+        pytest.param("$(_POD9)", _INVALID, id="underscore-and-digit-reference"),
+        pytest.param("$POD_NAME", "$POD_NAME", id="bare-dollar-name"),
+        pytest.param("$(9POD)", "$(9POD)", id="not-a-variable-name"),
+        pytest.param("$()", "$()", id="empty-reference"),
+    ],
+)
+def test_instance_id_setting_is_read_by_one_rule(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: str | type[ValueError] | None
+) -> None:
+    """strif's lock and metaproc's leases and slots accept and refuse the same settings."""
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, value)
+
+    def outcome(read: Callable[[], str | None]) -> str | type[ValueError] | None:
+        try:
+            return read()
+        except ValueError as exc:
+            assert LOCK_INSTANCE_ID_ENV in str(exc)
+            return ValueError
+
+    strif_outcome = outcome(lambda: strif_dir_lock._resolve_instance_id(None))  # pyright: ignore[reportPrivateUsage]
+    assert (strif_outcome, outcome(pl.local_instance_id)) == (expected, expected)
+
+
 def test_holder_that_exited_gets_one_verdict(tmp_path: Path) -> None:
     lock_path = tmp_path / "crashed.lock"
     crash_lock_holder(lock_path)
@@ -343,7 +562,7 @@ _HIDEPID_READER_SCRIPT = textwrap.dedent(
     os.setgroups([]); os.setgid(65534); os.setuid(65534)
     owner = json.loads((lock_path / "lock_info.json").read_text())["owner"]
     print("hidden" if not os.path.exists(f"/proc/{holder}") else "visible")
-    print(dir_lock._probe_owner_liveness(owner))
+    print(dir_lock._probe_owner_liveness(owner, instance_id=None))
     print(
         probe_process_liveness(
             pid=owner["pid"], host=owner["host"], machine_id=owner["machine_id"],

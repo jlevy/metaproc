@@ -24,6 +24,13 @@ owner the same way:
 - **Process probe.** A PID that no process has, or a zombie, is dead, except that on
   Linux a thread-group leader that exited while its other threads still run belongs
   to a live process. A process that exists but cannot be inspected is alive.
+- **Instance id.** A deployment may set strif's ``STRIF_LOCK_INSTANCE_ID``, under the
+  contract in strif's reference (Instance IDs):
+  https://github.com/jlevy/strif/blob/master/docs/mkdir-lock-reference.md#instance-ids
+  Records then carry the id. A record under the reader's own id is in scope by that id
+  alone (host name and machine id are not compared), and is dead without a probe when
+  it names another exact boot id or another PID namespace: an earlier run of the
+  reader's instance. Without an id on both sides, the id plays no part.
 
 Process identity never depends on the current wall clock. On Linux a record
 carries ``start_ticks``, the process start time in clock ticks since boot from
@@ -57,6 +64,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import psutil
+from strif import LOCK_INSTANCE_ID_ENV
 
 PROCESS_CREATE_TIME_TOLERANCE_S = 1.0
 BOOT_TIME_FALLBACK_TOLERANCE_S = 5
@@ -92,8 +100,17 @@ _LINUX_SELF_STATUS_PATH = "/proc/self/status"
 _MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
 _MACHINE_ID_HEX_CHARS = 32
 _WIN_MACHINE_GUID_KEY = r"SOFTWARE\Microsoft\Cryptography"
+# strif's rule for an instance id (`mkdir_lock/v1.0` owner schema and Instance IDs): its
+# text rule (1 to 255 code points, none of them a C0 or C1 control, DEL, surrogate, line or
+# paragraph separator, or bidirectional formatting control), not blank, and no unexpanded
+# Kubernetes `$(NAME)` or shell `${NAME}` reference.
+_MAX_INSTANCE_ID_CHARS = 255
+_FORBIDDEN_TEXT_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_UNEXPANDED_REFERENCE_RE = re.compile(r"\$\([A-Za-z_][A-Za-z0-9_]*\)|\$\{[A-Za-z_][A-Za-z0-9_]*\}")
 
-OwnerScope = Literal["local", "earlier_boot", "unknown"]
+OwnerScope = Literal["local", "earlier_boot", "earlier_run", "unknown"]
 """Where a recorded owner ran, as far as this process can tell (see :func:`owner_scope`)."""
 # struct proc_bsdinfo from <sys/proc_info.h>: PROC_PIDTBSDINFO, 136 bytes on arm64 and
 # x86_64, with pbi_status at offset 4 and pbi_start_tvsec/pbi_start_tvusec at 120.
@@ -114,6 +131,7 @@ class ProcessIdentity:
     machine_id: str | None = None
     start_ticks: int | None = None
     timens: str | None = None
+    instance_id: str | None = None
 
 
 def local_host() -> str:
@@ -289,6 +307,48 @@ def local_machine_id() -> str | None:
     return _cached_machine_id()
 
 
+def local_instance_id() -> str | None:
+    """Return this process's instance id from ``STRIF_LOCK_INSTANCE_ID``, or ``None``.
+
+    The variable is strif's (``strif.LOCK_INSTANCE_ID_ENV``), so one deployment setting
+    reaches strif's locks and metaproc's leases and slots alike. Unset or empty means no
+    instance id. Read on every call, as strif does, and validated by strif's rule
+    (:func:`_validate_instance_id`): an invalid value raises ``ValueError``, so a writer
+    fails before it records anything.
+    """
+    raw = os.environ.get(LOCK_INSTANCE_ID_ENV) or None
+    return None if raw is None else _validate_instance_id(raw)
+
+
+def _validate_instance_id(value: str) -> str:
+    """Return *value* if strif would record it as an instance id, else raise ``ValueError``.
+
+    strif's rule (``strif.dir_lock._resolve_instance_id``): 1 to 255 code points with no
+    C0 or C1 control, DEL, surrogate, line or paragraph separator, or bidirectional
+    formatting control; not blank (empty after ``str.strip()``); and no unexpanded
+    ``$(NAME)`` or ``${NAME}`` reference, which a template leaves when its variable is
+    undefined and which every replica would then share. The value is returned as given:
+    ids compare exactly, with no trimming or case folding.
+    """
+    shown = repr(value[:64]) + ("..." if len(value) > 64 else "")
+    if not value or len(value) > _MAX_INSTANCE_ID_CHARS or _FORBIDDEN_TEXT_RE.search(value):
+        why = (
+            f"an instance id is a string of 1 to {_MAX_INSTANCE_ID_CHARS} characters with no "
+            "control, line or paragraph separator, or bidirectional formatting characters"
+        )
+    elif not value.strip():
+        why = "an instance id must not be blank"
+    elif ref := _UNEXPANDED_REFERENCE_RE.search(value):
+        why = (
+            f"it contains the unexpanded reference {ref.group()}, which every replica would "
+            "share: define that variable first, or set the id another way"
+        )
+    else:
+        return value
+    msg = f"invalid ${LOCK_INSTANCE_ID_ENV}: {shown} ({why})"
+    raise ValueError(msg)
+
+
 def boot_ids_match(recorded: str | None, current: str | None) -> bool:
     """Compare boot-session identifiers, tolerating ±5s jitter on ``boot:<int>`` fallbacks.
 
@@ -446,6 +506,29 @@ def is_previous_boot_of_local_machine(
     return boot_id != current_boot
 
 
+def _is_earlier_run_of_this_instance(*, boot_id: str | None, pidns: str | None) -> bool:
+    """Return whether a record under this process's own instance id is from an earlier run.
+
+    True when both boot ids are exact kernel boot ids (:func:`_is_exact_boot_id`) that
+    differ, or both PID namespaces are known and differ. Under strif's instance-id
+    contract the processes holding one id at the same time share one boot and one PID
+    namespace, so a holder outside ours belongs to a run that is over. Host name and
+    machine id are not compared: a pod can come back on another node. This is strif
+    ``dir_lock``'s instance-id branch of rule 6.2.
+    """
+    current_boot = local_boot_id()
+    if (
+        boot_id is not None
+        and current_boot is not None
+        and _is_exact_boot_id(boot_id)
+        and _is_exact_boot_id(current_boot)
+        and boot_id != current_boot
+    ):
+        return True
+    current_pidns = local_pidns()
+    return pidns is not None and current_pidns is not None and pidns != current_pidns
+
+
 def parse_pid(value: object) -> int | None:
     """Parse a positive integer PID, rejecting booleans and non-positive values."""
     if isinstance(value, bool):
@@ -589,7 +672,11 @@ def current_process_identity() -> ProcessIdentity:
     Where ``/proc`` belongs to another PID namespace (:func:`procfs_is_own_pidns`), the
     PID namespace and start identity read from it would describe another process, so
     they are recorded as ``None`` and every reader treats the owner as unknown.
+
+    Raises ``ValueError`` if ``STRIF_LOCK_INSTANCE_ID`` is set to an invalid instance id
+    (:func:`local_instance_id`), before a caller records anything.
     """
+    instance_id = local_instance_id()
     pid = os.getpid()
     pidns: str | None = None
     create_time: float | None = None
@@ -607,6 +694,7 @@ def current_process_identity() -> ProcessIdentity:
         machine_id=local_machine_id(),
         start_ticks=start_ticks,
         timens=local_timens(),
+        instance_id=instance_id,
     )
 
 
@@ -766,6 +854,7 @@ def owner_scope(
     boot_id: str | None = None,
     pidns: str | None = None,
     timens: str | None = None,
+    instance_id: str | None = None,
     require_host: bool = True,
     require_boot_id: bool = True,
     require_pidns: bool = True,
@@ -774,9 +863,13 @@ def owner_scope(
 
     - ``"local"``: this host, machine, boot, PID namespace, and time namespace, with
       ``/proc`` belonging to this process's PID namespace, so the owner's PID and start
-      time can be probed here.
+      time can be probed here. A record whose *instance_id* equals this process's
+      (:func:`local_instance_id`) stands in for this host and machine.
     - ``"earlier_boot"``: an earlier boot of this machine
       (:func:`is_previous_boot_of_local_machine`); the owner cannot still be running.
+    - ``"earlier_run"``: a record under this process's own instance id from another
+      exact boot or another PID namespace (:func:`_is_earlier_run_of_this_instance`);
+      under the instance-id contract the owner cannot still be running.
     - ``"unknown"``: anything else, including a foreign ``/proc``.
 
     Strict scope (the default) needs every field recorded: a missing or different
@@ -785,17 +878,24 @@ def owner_scope(
     written by metaproc v0.7.0 carry no scope fields; callers probe them with
     ``require_boot_id=False, require_pidns=False`` (and, for slots,
     ``require_host=False``), which compares only the fields that were recorded.
+    *instance_id* is the recorded one; the reader's own is read only when it is given.
     """
-    if host:
-        if host != local_host():
-            return "unknown"
-    elif require_host:
+    same_instance = instance_id is not None and instance_id == local_instance_id()
+    if same_instance and _is_earlier_run_of_this_instance(boot_id=boot_id, pidns=pidns):
+        return "earlier_run"
+
+    # The instance id, when it is the reader's own, replaces the host and machine checks.
+    if not same_instance and (host != local_host() if host else require_host):
         return "unknown"
 
     if _is_linux() and not procfs_is_own_pidns():
         return "unknown"
 
-    if (machine_id is not None or require_boot_id) and machine_id != local_machine_id():
+    if (
+        not same_instance
+        and (machine_id is not None or require_boot_id)
+        and machine_id != local_machine_id()
+    ):
         return "unknown"
 
     current_pidns = local_pidns()
@@ -828,10 +928,11 @@ def probe_process_liveness(
     machine_id: str | None = None,
     start_ticks: object = None,
     timens: str | None = None,
+    instance_id: str | None = None,
     require_host: bool = True,
     require_boot_id: bool = True,
     require_pidns: bool = True,
-    earlier_boot_proves_dead: bool = True,
+    earlier_run_proves_dead: bool = True,
 ) -> bool | None:
     """Probe whether a recorded process is alive within the local scope.
 
@@ -845,8 +946,9 @@ def probe_process_liveness(
           closed on ``AccessDenied``).
         - ``False`` when the process is proven dead: it matches local scope and is
           gone or its PID was reused, or the record comes from an earlier boot of
-          this machine (unless *earlier_boot_proves_dead* is ``False``, for callers
-          that want other evidence first, such as a stale lease heartbeat).
+          this machine or an earlier run of this process's instance (unless
+          *earlier_run_proves_dead* is ``False``, for callers that want other
+          evidence first, such as a stale lease heartbeat).
         - ``None`` ("unknown", never "dead") when the scope is unknown, when the
           recorded start is later than the live process's, or when *pid* is not a
           positive integer.
@@ -857,12 +959,13 @@ def probe_process_liveness(
         boot_id=boot_id,
         pidns=pidns,
         timens=timens,
+        instance_id=instance_id,
         require_host=require_host,
         require_boot_id=require_boot_id,
         require_pidns=require_pidns,
     )
-    if scope == "earlier_boot":
-        return False if earlier_boot_proves_dead else None
+    if scope in ("earlier_boot", "earlier_run"):
+        return False if earlier_run_proves_dead else None
     if scope == "unknown":
         return None
 

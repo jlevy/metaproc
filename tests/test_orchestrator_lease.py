@@ -22,6 +22,7 @@ import psutil
 import pytest
 from strif import (
     LOCK_INFO_FILE_NAME,
+    LOCK_INSTANCE_ID_ENV,
     LockLostError,
     MkdirLock,
     acquire_mkdir_lock,
@@ -1304,3 +1305,106 @@ def test_release_error_does_not_fail_a_completed_run(
     assert result.exit_code == 0, (result.exit_code, result.exception, result.output)
     status = read_yaml_file(tmp_path / "runs" / "r1" / STATE_DIR / "process-status.yaml")
     assert status["state"] == "completed"
+
+
+# --- Instance ids (strif's STRIF_LOCK_INSTANCE_ID) ---
+
+_INSTANCE_ID = "web-0/orchestrator"
+
+
+def test_lease_records_the_deployments_instance_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(LOCK_INSTANCE_ID_ENV, raising=False)
+    without = read_yaml_file(acquire_lease(tmp_path / "without"))
+    assert without.get("owner_instance_id") is None
+
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    with_id = read_yaml_file(acquire_lease(tmp_path / "with"))
+    assert with_id["owner_instance_id"] == _INSTANCE_ID
+
+
+def test_invalid_instance_id_fails_before_the_lease_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A template that left its reference unexpanded would give every replica one id."""
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, "$(POD_NAME)")
+    with pytest.raises(ValueError, match=r"unexpanded reference \$\(POD_NAME\)"):
+        acquire_lease(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_lease_from_an_earlier_run_of_this_instance_waits_for_its_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An earlier run of this instance is dead by the contract, but a lease checks it.
+
+    As for an earlier boot, the lease is taken over only once its heartbeat has also
+    expired, so a deployment that breaks the instance-id contract (two live runs with
+    one id) never evicts a live orchestrator.
+    """
+    _skip_without_earlier_boot_rule()
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    try:
+        lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+        lease = read_yaml_file(lease_path)
+        assert lease["owner_instance_id"] == _INSTANCE_ID
+        # Read from the next boot of the same instance: the owner cannot still be running.
+        monkeypatch.setattr(pl_rules, "local_boot_id", lambda: _EARLIER_BOOT)
+        assert (
+            pl_rules.owner_scope(
+                host=lease["owner_host"],
+                machine_id=lease["owner_machine_id"],
+                boot_id=lease["owner_boot_id"],
+                pidns=lease["owner_pidns"],
+                timens=lease["owner_timens"],
+                instance_id=lease["owner_instance_id"],
+            )
+            == "earlier_run"
+        )
+        assert is_orchestrator_alive(run_dir) is True
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(run_dir)
+        _age_lease(lease_path, lease, seconds=STALE_THRESHOLD_S + 60)
+        assert is_orchestrator_alive(run_dir) is False
+        acquire_lease(run_dir)
+        assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
+    finally:
+        release_lease(run_dir)
+        monkeypatch.undo()
+        owner.kill()
+        owner.wait()
+
+
+@pytest.mark.parametrize(("reader_id", "taken_over"), [(_INSTANCE_ID, True), ("web-1", False)])
+def test_lease_under_this_instance_id_is_probed_without_its_host_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader_id: str, taken_over: bool
+) -> None:
+    """Strif rule 6.1: the instance id stands in for the host name and machine id.
+
+    The owner exited in this boot and PID namespace, but its record names a host name
+    this reader no longer has. Under the same instance id its PID is probed, so the
+    lease is taken over at once; under another id it waits for its heartbeat.
+    """
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, _INSTANCE_ID)
+    run_dir = tmp_path / "run"
+    owner = _spawn_lease_owner(run_dir)
+    owner.kill()
+    owner.wait()
+    lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+    monkeypatch.setenv(LOCK_INSTANCE_ID_ENV, reader_id)
+    monkeypatch.setattr("platform.node", lambda: "renamed-host")
+    try:
+        if taken_over:
+            assert is_orchestrator_alive(run_dir) is False
+            acquire_lease(run_dir)
+            assert read_yaml_file(lease_path)["owner_pid"] == os.getpid()
+        else:
+            assert is_orchestrator_alive(run_dir) is True
+            with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+                acquire_lease(run_dir)
+            assert read_yaml_file(lease_path)["owner_pid"] == owner.pid
+    finally:
+        release_lease(run_dir)

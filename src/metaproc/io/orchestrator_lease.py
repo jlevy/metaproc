@@ -3,15 +3,18 @@
 Prevents two orchestrators from operating on the same run simultaneously.
 The lease file at ``{run_dir}/.state/orchestrator-lease.yaml`` records the
 current owner (scoped by host, machine id, boot session, Linux PID and time
-namespaces, PID, and process start time), and a heartbeat thread updates
-``last_heartbeat_at`` and ``heartbeat_seq`` periodically.
+namespaces, PID, process start time, and strif's instance id when the deployment sets
+one), and a heartbeat thread updates ``last_heartbeat_at`` and ``heartbeat_seq``
+periodically.
 
 A second orchestrator refuses to start if a live lease exists. A stale
 lease can be taken over: one whose owner is provably dead in the current boot,
 or whose heartbeat has expired when the owner cannot be probed here (another
-host or namespace, or an earlier boot of this machine). A lease from an earlier
-boot is taken over only once its heartbeat has also expired, so two machines
-that share a host name and machine id never evict each other's live owner.
+host or namespace, an earlier boot of this machine, or an earlier run of this
+process's instance). A lease from an earlier boot or an earlier run is taken over
+only once its heartbeat has also expired, so two machines that share a host name and
+machine id, or two runs that share an instance id, never evict each other's live
+owner.
 If an active orchestrator loses its lease, :class:`LeaseHeartbeat` signals loss
 immediately so the displaced orchestrator aborts instead of continuing in
 split-brain.
@@ -136,13 +139,15 @@ def _probe_lease_owner(lease: Mapping[str, object]) -> bool | None:
 
     Schema v2 leases require the strict scope of
     :func:`~metaproc.io.process_liveness.owner_scope` (host, machine id, boot id,
-    Linux PID and time namespaces), so missing or mismatched scope metadata fails
-    closed. A lease from an earlier boot of this machine is unknown here, not dead:
-    callers then require an expired heartbeat as well, because the earlier-boot
-    inference is wrong for machines cloned with one machine id. Legacy v1 leases
-    without ``lease_schema`` (metaproc v0.7.0) retain lenient single-host PID probing
-    for backward compatibility. An ``owner_pid`` that is not a positive integer is
-    unknown, never dead.
+    Linux PID and time namespaces, or the reader's own instance id in place of host and
+    machine id), so missing or mismatched scope metadata fails closed. A lease from an
+    earlier boot of this machine, or from an earlier run of this process's instance
+    (``owner_instance_id``), is unknown here, not dead: callers then require an expired
+    heartbeat as well, because the earlier-boot inference is wrong for machines cloned
+    with one machine id, and the earlier-run inference is wrong when a deployment breaks
+    the instance-id contract. Legacy v1 leases without ``lease_schema`` (metaproc v0.7.0)
+    retain lenient single-host PID probing for backward compatibility. An ``owner_pid``
+    that is not a positive integer is unknown, never dead.
     """
     strict_scope = _is_v2_lease(lease)
 
@@ -153,12 +158,13 @@ def _probe_lease_owner(lease: Mapping[str, object]) -> bool | None:
         boot_id=_text_or_none(lease.get("owner_boot_id")),
         pidns=_text_or_none(lease.get("owner_pidns")),
         timens=_text_or_none(lease.get("owner_timens")),
+        instance_id=_text_or_none(lease.get("owner_instance_id")) if strict_scope else None,
         create_time=parse_float(lease.get("owner_create_time")),
         start_ticks=lease.get("owner_start_ticks"),
         require_host=True,
         require_boot_id=strict_scope,
         require_pidns=strict_scope,
-        earlier_boot_proves_dead=False,
+        earlier_run_proves_dead=False,
     )
 
 
@@ -272,8 +278,9 @@ def _can_take_over(
     Checks scoped same-host process liveness *before* age-based takeover so a
     live paused local orchestrator is never evicted by age. Two exceptions decide by
     the heartbeat alone: a lease that records no process start (metaproc v0.7.0),
-    whose PID may have been reused, and a lease from an earlier boot of this machine,
-    which is taken over only once its heartbeat has also expired.
+    whose PID may have been reused, and a lease from an earlier boot of this machine or
+    an earlier run of this process's instance, which is taken over only once its
+    heartbeat has also expired.
     """
     fs_now: float | None = None
     probe_dir = (
@@ -408,7 +415,8 @@ def acquire_lease(
     """Acquire the orchestrator lease for a run directory.
 
     Raises CLIError if another orchestrator holds a live lease.
-    Set ``force=True`` to take over regardless.
+    Set ``force=True`` to take over regardless. Raises ``ValueError`` before anything is
+    written if ``STRIF_LOCK_INSTANCE_ID`` holds an invalid instance id.
     """
     path = _lease_path(run_dir)
 
@@ -447,6 +455,7 @@ def acquire_lease(
             "owner_machine_id": ident.machine_id,
             "owner_start_ticks": ident.start_ticks,
             "owner_timens": ident.timens,
+            "owner_instance_id": ident.instance_id,
             "owner_token": owner_token,
             "started_at": now,
             "last_heartbeat_at": now,
