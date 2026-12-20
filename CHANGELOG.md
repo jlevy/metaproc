@@ -70,13 +70,17 @@ development series.
   that runs as a user other than the record’s owner.
   On the way to the run directory it follows only symbolic links that root or the caller
   owns, and it clears a lease only through the `.state/` it opened, and only a lease
-  with a token. On Linux it signals a verified process, its process group and the lease
-  owner through a pidfd.
+  with a token. On Linux it pins each verified process, the lease owner included, with a
+  pidfd and signals it through that pidfd, and on Linux 6.9 and later its process group
+  too; older kernels signal the group by number after checking the pinned process.
   Its summary counts only the processes it signaled, and it exits 1 when a signal is
-  refused (`permission_denied`). With `--force`, it also stops the verified workers of a
-  pool process that is gone.
-  A record that names an out-of-range PID, or a `.state/` that cannot be written, is
-  reported as an error, also in JSON. Control characters in recorded host names and
+  refused (`permission_denied`). With `--force`, it also stops the workers of a pool
+  process that is gone whose recorded start matches; a worker without one is reported as
+  `unverified_owner` and left alone.
+  A record that names an out-of-range PID or cannot be parsed, or a `.state/` that
+  cannot be written, is reported as an error, also in JSON. A lease that cannot be
+  cleared after its owner stopped, for example because the lease lock is not free, is
+  reported in the result (`lease_error`). Control characters in recorded host names and
   labels are printed escaped.
   See [Stopping Runs](src/metaproc/docs/metaproc-operator-reference.md#stopping-runs).
 

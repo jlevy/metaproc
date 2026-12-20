@@ -32,6 +32,8 @@ from types import TracebackType
 from typing import Any, Literal, Self
 
 import psutil
+from pydantic import ValidationError
+from ruamel.yaml import YAMLError
 
 from metaproc.io import atomic_output_file, from_yaml_string, new_dump_yaml, read_yaml_file
 from metaproc.io.process_liveness import (
@@ -52,7 +54,9 @@ TargetVerdict = Literal["verified", "already_exited", "unverified_owner", "forei
 """How :func:`judge_target` judged a recorded PID."""
 
 NOT_SIGNALED_STATUSES = frozenset({"unverified_owner", "foreign_owner"})
-"""Statuses of a process that was left alone and that ``--force`` would signal."""
+"""Statuses of a process that was left alone because it could not be verified, or because
+another user runs it. ``--force`` signals both, except a worker of a pool process that is
+gone, which ``--force`` signals only when its recorded start matches."""
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -84,6 +88,16 @@ class UntrustedRunRecordError(RuntimeError):
     """A run-directory entry that ``metaproc kill`` refuses to act on."""
 
 
+class MalformedRunRecordError(UntrustedRunRecordError):
+    """A run record that cannot be decoded, parsed or validated."""
+
+    def __init__(self, path: Path, reason: object) -> None:
+        super().__init__(
+            f"Cannot parse {terminal_safe(path)}: {terminal_safe(_one_line(reason))}. "
+            "Nothing was signaled."
+        )
+
+
 @dataclass(frozen=True)
 class RunRecord:
     """A record read from a run directory, with the uid that owns the file."""
@@ -107,10 +121,18 @@ def open_run_dir(run_dir: Path) -> int:
     """Open *run_dir* as a directory, following only symbolic links that root or the caller own.
 
     Each component is opened with ``O_NOFOLLOW`` relative to the directory before it,
-    so no component can be swapped for a link between two steps. A symbolic link on the
-    way is followed only when root or the caller owns it; any other link raises
-    :class:`UntrustedRunRecordError`, because whoever owns it chooses which run the path
-    names, and ``metaproc kill`` run by root would then act on a run of root's choosing.
+    so no directory on the way can be swapped for a link between two steps. A symbolic
+    link on the way is followed only when root or the caller owns it; any other link
+    raises :class:`UntrustedRunRecordError`, because whoever owns it chooses which run the
+    path names, and ``metaproc kill`` run by root would then act on a run of root's
+    choosing.
+
+    Where ``O_PATH`` exists (Linux), a link's owner and its target are read from one
+    descriptor of the link itself (:func:`_open_component`), so both always describe the
+    same link. Elsewhere (macOS) they are read by name in two lookups, and whoever can
+    rename entries in the directory that holds a trusted link can swap in a link of
+    their own between the two. The operator reference asks that no directory on the
+    path be writable by others unless it is sticky, which closes that window too.
     """
     path = os.fspath(run_dir)
     parts = deque(_split_path(path))
@@ -120,38 +142,68 @@ def open_run_dir(run_dir: Path) -> int:
     try:
         while parts:
             name = parts.popleft()
-            try:
-                next_fd = os.open(name, _WALK_FLAGS, dir_fd=fd)
-            except OSError as exc:
-                if exc.errno not in _LINK_ERRNOS | {errno.ENOTDIR}:
-                    raise
-                link = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISLNK(link.st_mode):
-                    raise
-                target = os.readlink(name, dir_fd=fd)
-                if link.st_uid not in trusted_link_owners():
-                    raise UntrustedRunRecordError(
-                        f"{terminal_safe(shown / name)} is a symbolic link (to "
-                        f"{terminal_safe(target)}) owned by uid {link.st_uid}. metaproc kill "
-                        "follows only links that root or you own on the way to a run "
-                        "directory, since whoever owns a link chooses which run it names. "
-                        "Name the run directory itself. Nothing was signaled."
-                    ) from None
-                links_followed += 1
-                if links_followed > _MAX_LINKS_FOLLOWED:
-                    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path) from None
-                parts.extendleft(reversed(_split_path(target)))
-                if os.path.isabs(target):
-                    os.close(fd)
-                    fd = os.open("/", _WALK_FLAGS)
-                    shown = Path("/")
+            opened = _open_component(name, fd)
+            if isinstance(opened, int):
+                os.close(fd)
+                fd = opened
+                shown /= name
                 continue
-            os.close(fd)
-            fd = next_fd
-            shown /= name
+            link_owner, target = opened
+            if link_owner not in trusted_link_owners():
+                raise UntrustedRunRecordError(
+                    f"{terminal_safe(shown / name)} is a symbolic link (to "
+                    f"{terminal_safe(target)}) owned by uid {link_owner}. metaproc kill "
+                    "follows only links that root or you own on the way to a run "
+                    "directory, since whoever owns a link chooses which run it names. "
+                    "Name the run directory itself. Nothing was signaled."
+                )
+            links_followed += 1
+            if links_followed > _MAX_LINKS_FOLLOWED:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+            parts.extendleft(reversed(_split_path(target)))
+            if os.path.isabs(target):
+                os.close(fd)
+                fd = os.open("/", _WALK_FLAGS)
+                shown = Path("/")
         return os.open(".", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=fd)
     finally:
         os.close(fd)
+
+
+def _open_component(name: str, dir_fd: int) -> int | tuple[int, str]:
+    """Open the directory *name* in *dir_fd*, or read the symbolic link *name* there.
+
+    Returns a descriptor for a directory, or a link's owner and target. With ``O_PATH``
+    the entry is opened once without following it, and a link's owner (``fstat``) and
+    target (``readlinkat`` with an empty path) both come from that descriptor, so a
+    rename between the two cannot pair one link's owner with another link's target.
+    Anything else raises ``NotADirectoryError``.
+    """
+    if _O_PATH:
+        entry = os.open(name, _O_PATH | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dir_fd)
+        keep = False
+        try:
+            st = os.fstat(entry)
+            if stat.S_ISDIR(st.st_mode):
+                keep = True
+                return entry
+            if not stat.S_ISLNK(st.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), name)
+            return st.st_uid, os.readlink("", dir_fd=entry)
+        finally:
+            if not keep:
+                os.close(entry)
+    try:
+        return os.open(name, _WALK_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno not in _LINK_ERRNOS | {errno.ENOTDIR}:
+            raise
+        # Without O_PATH a link cannot be opened itself: its owner and target are read by
+        # name, so the residual race in `open_run_dir`'s docstring remains here.
+        link = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISLNK(link.st_mode):
+            raise
+        return link.st_uid, os.readlink(name, dir_fd=dir_fd)
 
 
 class RunDirectory:
@@ -274,7 +326,7 @@ class RunDirectory:
                 raw = handle.read()
         finally:
             os.close(fd)
-        return RunRecord(path=path, data=_parse_yaml(raw), owner_uid=_owner_uid_of(st))
+        return RunRecord(path=path, data=_parse_record(path, raw), owner_uid=_owner_uid_of(st))
 
     def _read_by_path(self, path: Path) -> RunRecord | None:
         try:
@@ -287,7 +339,7 @@ class RunDirectory:
             raw = path.read_bytes()
         except FileNotFoundError:
             return None
-        return RunRecord(path=path, data=_parse_yaml(raw), owner_uid=_owner_uid_of(st))
+        return RunRecord(path=path, data=_parse_record(path, raw), owner_uid=_owner_uid_of(st))
 
     def check_record_owner(self, record: RunRecord, *, force: bool) -> None:
         """Refuse a record that someone other than the run directory's owner wrote.
@@ -397,8 +449,17 @@ def _owner_uid_of(st: os.stat_result) -> int | None:
     return st.st_uid if sys.platform != "win32" else None
 
 
-def _parse_yaml(raw: bytes) -> Any:
-    return from_yaml_string(raw.decode("utf-8"))
+def _parse_record(path: Path, raw: bytes) -> Any:
+    """Parse the YAML record read from *path*, or raise :class:`MalformedRunRecordError`."""
+    try:
+        return from_yaml_string(raw.decode("utf-8"))
+    except (ValueError, YAMLError) as exc:  # ValueError: UnicodeDecodeError
+        raise MalformedRunRecordError(path, exc) from exc
+
+
+def _one_line(reason: object) -> str:
+    """Collapse *reason*'s text (a parser's message spans lines) into one line."""
+    return " ".join(str(reason).split())
 
 
 @dataclass
@@ -424,6 +485,9 @@ class KillResult:
     pool_signal: str | None = None
     """How the backup ``SIGTERM`` to the pool process went (``None`` in drain mode):
     ``signaled``, ``already_exited``, ``permission_denied``, or a NOT_SIGNALED status."""
+    pool_gone: bool = False
+    """Whether the pool process was gone, so that ``--force`` judged its running workers
+    on their recorded starts alone and left those without one as ``unverified_owner``."""
 
     @property
     def signaled_count(self) -> int:
@@ -432,7 +496,7 @@ class KillResult:
 
     @property
     def left_unsignaled(self) -> bool:
-        """Whether a recorded process was left alone that ``--force`` would signal."""
+        """Whether a recorded process was left alone with a NOT_SIGNALED status."""
         return self.pool_signal in NOT_SIGNALED_STATUSES or any(
             kp.status in NOT_SIGNALED_STATUSES for kp in self.killed_processes
         )
@@ -494,6 +558,7 @@ def judge_target(
     create_time: object,
     record_uid: int | None,
     force: bool,
+    require_identity: bool = False,
 ) -> TargetVerdict:
     """Decide whether ``metaproc kill`` may signal the recorded process *pid*.
 
@@ -501,7 +566,8 @@ def judge_target(
       or a later one reuses it.
     - ``unverified_owner``: a process has *pid*, but the record's scope is not this
       host, machine, boot and namespaces, or records no start, or the start cannot be
-      read. ``--force`` signals it anyway.
+      read. ``--force`` signals it anyway, unless *require_identity* is set: then only a
+      recorded start that matches lets ``--force`` signal it.
     - ``foreign_owner``: the process runs as a different user from the one who owns the
       record. Whoever can write a run directory could otherwise point a more privileged
       operator at any process. ``--force`` signals it anyway.
@@ -519,10 +585,10 @@ def judge_target(
         )
     if identity is False:
         return "already_exited"
+    if identity is None and (require_identity or not force):
+        return "unverified_owner"
     if force:
         return "verified"
-    if identity is None:
-        return "unverified_owner"
     if record_uid is None or sys.platform == "win32":
         return "verified"
     uid = process_real_uid(pid)
@@ -711,13 +777,15 @@ def kill_pool(
     `force` sends SIGKILL immediately (no SIGTERM grace period), and also signals a
     process that cannot be verified or that another user owns. When the pool process is
     gone but its status, written in this scope, lists running children, `force` also
-    judges and signals those children; without it the pool is reported as not running.
+    signals those whose recorded start matches, and reports the rest as
+    ``unverified_owner``; without it the pool is reported as not running.
     `drain` writes the sentinel but does not kill running processes.
 
     Raises :class:`FileNotFoundError` when no status file exists,
     :class:`UntrustedRunRecordError` for a symlinked entry, a run directory reached
-    through another user's symbolic link, a PID out of range, or (without ``force``) a
-    record that another user wrote, and :class:`RuntimeError` when the pool is not
+    through another user's symbolic link, a PID out of range, (without ``force``) a
+    record that another user wrote, or (:class:`MalformedRunRecordError`) a record that
+    cannot be parsed or validated, and :class:`RuntimeError` when the pool is not
     running or ran elsewhere, or the sentinel cannot be written.
     """
     now = datetime.now(UTC)
@@ -733,10 +801,24 @@ def kill_pool(
         if record is None:
             raise missing
         run.check_record_owner(record, force=force)
-        pool_status = RunPoolStatus.model_validate(record.data)
+        try:
+            pool_status = RunPoolStatus.model_validate(record.data)
+        except ValidationError as exc:
+            raise MalformedRunRecordError(record.path, _validation_reason(exc)) from exc
         return _kill_recorded_pool(
             run, record, pool_status, now=now, variant=variant, sig=sig, drain=drain, force=force
         )
+
+
+def _validation_reason(exc: ValidationError) -> str:
+    """Name the first field that failed validation, and why, without pydantic's URL."""
+    errors = exc.errors(include_url=False)
+    if not errors:
+        return str(exc)
+    first = errors[0]
+    where = ".".join(str(part) for part in first["loc"]) or "the record"
+    more = f" (and {len(errors) - 1} more)" if len(errors) > 1 else ""
+    return f"{where}: {first['msg']}{more}"
 
 
 def _kill_recorded_pool(
@@ -761,8 +843,9 @@ def _kill_recorded_pool(
     scope = _pool_scope(pool_status)
     verdict = "exited" if pool_status.stopped_at is not None else _judge_pool(pool_status, scope)
     # Children run in their own sessions, so they can outlive a pool that was SIGKILLed
-    # or OOM-killed. With `force`, those whose start the status recorded in this scope
-    # are judged and signaled as a live pool's are.
+    # or OOM-killed. With `force`, a child is signaled only when its start, recorded in
+    # this scope, matches: with the pool gone nothing else vouches for the status, so
+    # `force` does not stand in for a missing or unreadable start (`require_identity`).
     orphans = (
         verdict == "exited"
         and pool_status.stopped_at is None
@@ -832,6 +915,7 @@ def _kill_recorded_pool(
                 create_time=proc_status.create_time,
                 record_uid=record.owner_uid,
                 force=force,
+                require_identity=orphans,
             )
 
         if force:
@@ -848,6 +932,7 @@ def _kill_recorded_pool(
 
     if orphans:
         result.pool_signal = "already_exited"
+        result.pool_gone = True
         return result
 
     owner = pool_status.owner

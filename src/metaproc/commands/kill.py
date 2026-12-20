@@ -16,6 +16,7 @@ import typer
 from metaproc.cli import app, get_output
 from metaproc.io.orchestrator_lease import (
     LEASE_SCHEMA_VERSION,
+    LeaseLockTimeoutError,
     clear_orchestrator_lease,
     clear_orchestrator_lease_in,
 )
@@ -45,6 +46,11 @@ log = logging.getLogger(__name__)
 _FORCE_HINT = (
     "Check the processes listed as unverified_owner or foreign_owner, then rerun with "
     "--force to send SIGKILL anyway."
+)
+_POOL_GONE_HINT = (
+    "The pool process is gone, so --force signaled only the processes whose recorded "
+    "start matches. Check the processes listed as unverified_owner, and stop any that "
+    "belong to the pool by PID."
 )
 
 
@@ -82,7 +88,7 @@ def _format_text(result: KillResult) -> str:
     else:
         lines.append("Pool shutdown confirmed.")
     if result.left_unsignaled:
-        lines.append(_FORCE_HINT)
+        lines.append(_POOL_GONE_HINT if result.pool_gone else _FORCE_HINT)
 
     return "\n".join(lines)
 
@@ -206,36 +212,46 @@ def _kill_lease_owner(
         require_evidence=owner_create_time is not None or owner_start_ticks is not None,
     )
     if identity is False:
-        lease_cleared = _clear_lease(run, owner_token)
-        return {
-            "scope": "orchestrator",
-            "status": "already_exited",
-            "owner_host": owner_host,
-            "owner_pid": owner_pid,
-            "signal_sent": effective_sig,
-            "lease_cleared": lease_cleared,
-            "message": (
-                "Orchestrator PID was recycled by a newer process; skipped signaling and "
-                + ("cleared the stale lease." if lease_cleared else _LEASE_KEPT)
-            ),
-        }
+        lease_cleared, lease_error = _clear_lease(run, owner_token)
+        return _with_lease_error(
+            {
+                "scope": "orchestrator",
+                "status": "already_exited",
+                "owner_host": owner_host,
+                "owner_pid": owner_pid,
+                "signal_sent": effective_sig,
+                "lease_cleared": lease_cleared,
+                "message": (
+                    "Orchestrator PID was recycled by a newer process; skipped signaling and "
+                    + ("cleared the stale lease." if lease_cleared else _lease_kept(lease_error))
+                ),
+            },
+            lease_error,
+        )
     if identity is None and not force and not is_local_pid_alive(owner_pid):
         # The usual reason a start cannot be read: the orchestrator already exited
         # (SIGKILL, OOM kill, or a crash) and left its lease behind.
-        lease_cleared = _clear_lease(run, owner_token)
-        return {
-            "scope": "orchestrator",
-            "status": "already_exited",
-            "owner_host": owner_host,
-            "owner_pid": owner_pid,
-            "signal_sent": effective_sig,
-            "lease_cleared": lease_cleared,
-            "message": (
-                f"No process has PID {owner_pid}: the orchestrator already exited. "
-                "Nothing was signaled, and "
-                + ("its stale lease was cleared." if lease_cleared else _LEASE_KEPT)
-            ),
-        }
+        lease_cleared, lease_error = _clear_lease(run, owner_token)
+        return _with_lease_error(
+            {
+                "scope": "orchestrator",
+                "status": "already_exited",
+                "owner_host": owner_host,
+                "owner_pid": owner_pid,
+                "signal_sent": effective_sig,
+                "lease_cleared": lease_cleared,
+                "message": (
+                    f"No process has PID {owner_pid}: the orchestrator already exited. "
+                    "Nothing was signaled, and "
+                    + (
+                        "its stale lease was cleared."
+                        if lease_cleared
+                        else _lease_kept(lease_error)
+                    )
+                ),
+            },
+            lease_error,
+        )
     if identity is None and not force:
         return {
             "scope": "orchestrator",
@@ -287,44 +303,72 @@ def _kill_lease_owner(
         status = _wait_for_exit(
             owner_pid, create_time=owner_create_time, start_ticks=owner_start_ticks
         )
-    lease_cleared = status in {"terminated", "already_exited"} and _clear_lease(run, owner_token)
+    lease_cleared, lease_error = False, None
+    if status in {"terminated", "already_exited"}:
+        lease_cleared, lease_error = _clear_lease(run, owner_token)
+    message = "No runpool exists; targeted the local orchestrator lease owner."
+    if lease_error is not None:
+        message += f" The lease was left in place: {lease_error}"
 
-    return {
-        "scope": "orchestrator",
-        "status": status,
-        "owner_host": owner_host,
-        "owner_pid": owner_pid,
-        "signal_sent": effective_sig,
-        "lease_cleared": lease_cleared,
-        "message": "No runpool exists; targeted the local orchestrator lease owner.",
-    }
+    return _with_lease_error(
+        {
+            "scope": "orchestrator",
+            "status": status,
+            "owner_host": owner_host,
+            "owner_pid": owner_pid,
+            "signal_sent": effective_sig,
+            "lease_cleared": lease_cleared,
+            "message": message,
+        },
+        lease_error,
+    )
 
 
 _LEASE_KEPT = "left the lease in place: it has no token, or it changed or moved since it was read."
 
 
-def _clear_lease(run: RunDirectory, owner_token: str) -> bool:
+def _lease_kept(lease_error: str | None) -> str:
+    return _LEASE_KEPT if lease_error is None else f"left the lease in place: {lease_error}"
+
+
+def _with_lease_error(result: dict[str, object], lease_error: str | None) -> dict[str, object]:
+    """Add ``lease_error`` to *result* when clearing the lease failed, not just declined."""
+    if lease_error is not None:
+        result["lease_error"] = lease_error
+    return result
+
+
+def _clear_lease(run: RunDirectory, owner_token: str) -> tuple[bool, str | None]:
     """Clear the lease that was judged, by its token, in the ``.state/`` that was opened.
 
-    A lease without a token is left in place. Where ``.state/`` cannot be held open (no
-    ``dir_fd`` support), the lease is cleared by path only while ``<run>/.state`` still
-    names the directory it was read from.
+    Returns whether the lease was cleared, and why not when an error prevented it (the
+    lease lock was not free in time, or the file system refused). A lease without a
+    token, or one that changed or moved since it was read, is left in place without an
+    error. Where ``.state/`` cannot be held open (no ``dir_fd`` support), the lease is
+    cleared by path only while ``<run>/.state`` still names the directory it was read
+    from.
     """
     if not owner_token:
-        return False
+        return False, None
     try:
         handle = run.state_dir_handle()
         if handle is not None:
             state_fd, state_dir = handle
-            return clear_orchestrator_lease_in(
+            cleared = clear_orchestrator_lease_in(
                 run.path, state_fd, state_dir, owner_token=owner_token
             )
+            return cleared, None
         if run.opened_by_fd or not run.state_dir_unchanged():
-            return False
-        return clear_orchestrator_lease(run.path, owner_token=owner_token)
+            return False, None
+        return clear_orchestrator_lease(run.path, owner_token=owner_token), None
+    except LeaseLockTimeoutError as exc:
+        # The message names the run's own lock path, not the `/proc/self/fd` alias the
+        # lock was taken by, which means nothing once `kill` has exited.
+        log.warning("Could not clear the orchestrator lease in %s: %s", run.path, exc)
+        return False, str(exc)
     except OSError as exc:
         log.warning("Could not clear the orchestrator lease in %s: %s", run.path, exc)
-        return False
+        return False, _error_text(exc)
 
 
 def _parse_pid(value: Any) -> int | None:
@@ -363,7 +407,8 @@ def _format_orchestrator_text(result: dict[str, object]) -> str:
     ]
     message = result.get("message")
     if message:
-        lines.append(str(message))
+        # A lease error can quote a lock owner's record, which another user may write.
+        lines.append(terminal_safe(message))
     return "\n".join(lines)
 
 

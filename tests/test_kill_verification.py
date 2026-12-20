@@ -1125,3 +1125,251 @@ def test_kill_force_leaves_the_children_of_a_dead_pool_from_an_earlier_release(
     assert code == 1, output
     assert "not running" in output, output
     assert stand_ins.alive()["leader"] and stand_ins.alive()["member"]
+
+
+# ── Review J: one lookup per link, dead pools, the lease lock, malformed records ──
+
+
+def _swap_after_the_links_owner_is_read(
+    monkeypatch: pytest.MonkeyPatch, link: Path, replacement: Path
+) -> list[str]:
+    """Replace *link* with *replacement* right after the walk first reads *link*'s owner.
+
+    The walk reads a link's owner with `fstat` on a descriptor of the link (with O_PATH)
+    or with `lstat` by name (without it). Whichever comes first, the swap follows it, so
+    a target read by name afterwards is *replacement*'s.
+    """
+    swaps: list[str] = []
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def swap_once(result: os.stat_result) -> os.stat_result:
+        if not swaps and stat_is_link(result) and os.path.lexists(link):
+            os.replace(replacement, link)
+            swaps.append(str(link))
+        return result
+
+    def stat_is_link(result: os.stat_result) -> bool:
+        import stat as stat_mod  # noqa: PLC0415 -- local to the hook
+
+        return stat_mod.S_ISLNK(result.st_mode)
+
+    def stat_hook(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        result = real_stat(path, *args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        if kwargs.get("follow_symlinks") is False and path == link.name:
+            return swap_once(result)
+        return result
+
+    def fstat_hook(fd: int) -> os.stat_result:
+        return swap_once(real_fstat(fd))
+
+    monkeypatch.setattr("metaproc.runpool.kill.os.stat", stat_hook)
+    monkeypatch.setattr("metaproc.runpool.kill.os.fstat", fstat_hook)
+    return swaps
+
+
+requires_o_path = pytest.mark.skipif(
+    not hasattr(os, "O_PATH"), reason="reads a link through O_PATH (Linux)"
+)
+
+
+@requires_o_path
+def test_a_links_owner_and_target_come_from_the_same_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review J1: a rename between the owner check and the target read changes nothing.
+
+    `current` is swapped for another link right after its owner is read. The walk must
+    follow the link whose owner it checked, not the one that replaced it.
+    """
+    from metaproc.runpool.kill import open_run_dir  # noqa: PLC0415 -- unit test
+
+    checked = tmp_path / "runs" / "mine"
+    other = tmp_path / "runs" / "theirs"
+    checked.mkdir(parents=True)
+    other.mkdir()
+    (tmp_path / "current").symlink_to(Path("runs") / "mine")
+    (tmp_path / "current.swapped").symlink_to(Path("runs") / "theirs")
+    swaps = _swap_after_the_links_owner_is_read(
+        monkeypatch, tmp_path / "current", tmp_path / "current.swapped"
+    )
+
+    fd = open_run_dir(tmp_path / "current")
+    try:
+        opened = os.fstat(fd)
+    finally:
+        os.close(fd)
+
+    assert swaps, "the hook never swapped the link"
+    assert (opened.st_dev, opened.st_ino) == (checked.stat().st_dev, checked.stat().st_ino)
+
+
+def test_the_walk_without_o_path_still_judges_links_by_their_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where O_PATH is missing (macOS), links are still followed or refused by owner."""
+    from metaproc.runpool.kill import (  # noqa: PLC0415 -- unit test
+        UntrustedRunRecordError,
+        open_run_dir,
+    )
+
+    run_dir = tmp_path / "runs" / "2026-12-20"
+    run_dir.mkdir(parents=True)
+    (tmp_path / "latest").symlink_to(Path("runs") / "2026-12-20")
+    monkeypatch.setattr("metaproc.runpool.kill._O_PATH", 0)
+
+    fd = open_run_dir(tmp_path / "latest")
+    try:
+        assert os.fstat(fd).st_ino == run_dir.stat().st_ino
+    finally:
+        os.close(fd)
+
+    _distrust_every_link(monkeypatch)
+    with pytest.raises(UntrustedRunRecordError, match="symbolic link"):
+        open_run_dir(tmp_path / "latest")
+
+
+@requires_root
+@requires_o_path
+def test_kill_as_root_follows_the_link_it_checked_when_another_user_swaps_it(
+    tmp_path: Path, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review J1's deterministic repro: root's link sits in a directory uid 65534 owns.
+
+    uid 65534 swaps its own link to root's run in for root's link right after the walk
+    reads the owner. Root's run must be left alone.
+    """
+    victim = tmp_path / "victim" / "run"
+    _verified_pool_run(victim, stand_ins)
+    shared = tmp_path / "shared"
+    (shared / "myrun").mkdir(parents=True)
+    os.chown(shared, NOBODY, NOBODY)
+    (shared / "current").symlink_to("myrun")  # root's link
+    (shared / "current.evil").symlink_to(victim)
+    os.lchown(shared / "current.evil", NOBODY, NOBODY)
+    swaps = _swap_after_the_links_owner_is_read(
+        monkeypatch, shared / "current", shared / "current.evil"
+    )
+
+    code, _payload, output = _kill(shared / "current")
+
+    assert swaps, "the hook never swapped the link"
+    assert code == 1, output
+    # The pool walk opens `myrun`, which has no status; the lease walk then finds
+    # uid 65534's link in place and refuses it.
+    assert f"owned by uid {NOBODY}" in output, output
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+    assert not (victim / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+
+
+def test_kill_force_leaves_a_worker_of_a_dead_pool_that_has_no_recorded_start(
+    tmp_path: Path, stand_ins: StandIns
+) -> None:
+    """Review J3: with the pool gone, `--force` signals only a worker whose start matches.
+
+    The worker's start was not recorded, so nothing vouches for its PID. It is reported
+    as `unverified_owner`, its group is left alone, and the command exits 1.
+    """
+    run_dir = tmp_path / "run"
+    _write(
+        run_dir,
+        _status(
+            stand_ins.pool.pid,
+            stand_ins.leader.pid,
+            owner=_owner_of(stand_ins.pool.pid),
+            child_start=(None, None),
+        ),
+    )
+    stand_ins.pool.kill()
+    stand_ins.pool.wait()
+
+    code, _payload, output = _kill(run_dir)
+    assert code == 1, output
+    assert "Rerun with --force to stop those that can still be verified" in output, output
+
+    code, payload, output = _kill(run_dir, "--force")
+
+    assert code == 1, output
+    assert payload is not None
+    assert payload["pool_signal"] == "already_exited"
+    assert payload["pool_gone"] is True
+    assert payload["left_unsignaled"] is True
+    assert _child_statuses(payload) == ["unverified_owner"]
+    alive = stand_ins.alive()
+    assert alive["leader"] and alive["member"]
+
+    result = runner.invoke(app, ["kill", str(run_dir), "--force"])
+    assert result.exit_code == 1, result.output
+    assert "The pool process is gone, so --force signaled only" in result.output
+    assert "rerun with --force" not in result.output
+
+
+def test_kill_reports_a_lease_it_could_not_clear_by_the_runs_own_lock_path(
+    tmp_path: Path, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review J4: the lease lock is held while `kill` stops the lease owner.
+
+    The owner is stopped and the result is still printed, with `lease_cleared: false`
+    and a `lease_error` that names `<run>/.state/...`, not the `/proc/self/fd` alias.
+    """
+    from metaproc.io import orchestrator_lease  # noqa: PLC0415 -- patched below
+
+    run_dir = tmp_path / "run"
+    lease = _write_lease(run_dir, _lease_naming(stand_ins.pool.pid))
+    monkeypatch.setattr(orchestrator_lease, "LEASE_LOCK_TIMEOUT_S", 0.3)
+    lease_lock = orchestrator_lease._LeaseWriteLock  # pyright: ignore[reportPrivateUsage]
+
+    with lease_lock(run_dir):
+        code, payload, output = _kill(run_dir)
+
+    assert code == 0, output
+    assert payload is not None, output
+    assert payload["status"] == "terminated"
+    assert stand_ins.pool.wait(timeout=5) == -signal.SIGTERM
+    assert payload["lease_cleared"] is False
+    lease_error = str(payload["lease_error"])
+    assert str(run_dir / STATE_DIR / "orchestrator-lease.lock") in lease_error, lease_error
+    assert "/proc/self/fd" not in output
+    assert "left in place" in str(payload["message"])
+    assert lease.exists()
+
+
+def _status_text(pool_pid: int, child_pid: int, **changes: object) -> str:
+    data = _status(pool_pid, child_pid, owner=None).model_dump(mode="json")
+    data.update(changes)
+    return to_yaml_string(data)
+
+
+@pytest.mark.parametrize(
+    ("record", "content"),
+    [
+        pytest.param(POOL_STATUS_FILE, b"pool_id: [unclosed\n", id="status: invalid YAML"),
+        pytest.param(POOL_STATUS_FILE, b"- 1\n- 2\n", id="status: a list"),
+        pytest.param(POOL_STATUS_FILE, None, id="status: pid is text"),
+        pytest.param(POOL_STATUS_FILE, b"pool_id: \xff\xfe\n", id="status: not UTF-8"),
+        pytest.param(ORCHESTRATOR_LEASE_FILE, b"owner_pid: [unclosed\n", id="lease: invalid YAML"),
+    ],
+)
+def test_kill_reports_a_malformed_record_without_a_traceback(
+    tmp_path: Path, stand_ins: StandIns, record: str, content: bytes | None
+) -> None:
+    """Review J5: each record is reported as an error, in JSON too, and nothing is signaled."""
+    run_dir = tmp_path / "run"
+    (run_dir / STATE_DIR).mkdir(parents=True)
+    if content is None:
+        content = _status_text(stand_ins.pool.pid, stand_ins.leader.pid, pid="pool").encode()
+    (run_dir / STATE_DIR / record).write_bytes(content)
+
+    for args in ((), ("--force",)):
+        result = runner.invoke(app, ["kill", str(run_dir), "--format", "json", *args])
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        payload = json.loads(result.stdout)
+        assert str(payload["error"]).startswith(f"Cannot parse {run_dir / STATE_DIR / record}")
+        assert "Nothing was signaled" in str(payload["error"])
+
+    text = runner.invoke(app, ["kill", str(run_dir)])
+    assert text.exit_code == 1, text.output
+    assert isinstance(text.exception, SystemExit), text.exception
+    assert "Traceback" not in text.output
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+    assert not (run_dir / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
