@@ -39,7 +39,8 @@ development series.
   recorded start (clock ticks on Linux, so a wall-clock step never makes a live owner
   look dead) when the record names this host, machine id, boot, PID namespace and time
   namespace, and as dead without a probe after a reboot of the same machine in its
-  initial PID namespace.
+  initial PID namespace (a lease from an earlier boot is still taken over only once its
+  heartbeat has expired).
   Any other owner is unknown and is never reclaimed automatically: a slot or lock left
   on another host, in a container, or by an unreadable record stays until an operator
   removes it (see
@@ -55,6 +56,20 @@ development series.
   output gives `null` for `owner_alive` or `child_alive` that cannot be judged.
   An orchestrator that loses its lease to another process stops instead of writing over
   the new owner’s run status.
+- **`metaproc kill` signals a pool’s processes only once it has verified them.** A pool
+  now records its own host, machine id, boot, namespaces and start in
+  `runpool-status.yaml` (`owner`), and each running process’s start, and `metaproc kill`
+  checks them before it signals a PID, as it already did for the orchestrator lease.
+  After a crash or a reboot, a PID that a newer process holds is reported as
+  `already_exited` and left alone, and a pool from another host or an earlier boot is
+  not signaled. A status file written by an earlier release records no starts, so its
+  processes are reported as `unverified_owner` and the command exits 1; check them, then
+  use `--force`. `metaproc kill` also refuses a `.state/`, status file or lease that is
+  a symbolic link, and, without `--force`, a status file or lease owned by a user other
+  than the run directory’s owner, or a process (reported as `foreign_owner`, exit 1)
+  that runs as a user other than the record’s owner.
+  Control characters in recorded host names and labels are printed escaped.
+  See [Stopping Runs](src/metaproc/docs/metaproc-operator-reference.md#stopping-runs).
 
 ### Fixed
 

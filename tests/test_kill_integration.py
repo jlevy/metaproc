@@ -10,6 +10,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from typing import NoReturn
 from unittest.mock import patch
 
 import psutil
@@ -296,11 +297,11 @@ def test_kill_cli_dead_pool(tmp_path: Path) -> None:
 def test_kill_cli_json_output(tmp_path: Path) -> None:
     _write_pool_status(tmp_path)
 
-    alive_seq = iter([True, False, False])
     with (
+        patch("metaproc.runpool.kill._judge_pool", return_value="verified"),
         patch("metaproc.runpool.kill._kill_with_escalation", return_value="killed"),
-        patch("metaproc.runpool.kill.is_pool_alive", side_effect=lambda _: next(alive_seq)),
-        patch("metaproc.runpool.kill.os.kill"),
+        patch("metaproc.runpool.kill.signal_verified", return_value="killed"),
+        patch("metaproc.runpool.kill.judge_target", return_value="already_exited"),
     ):
         result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
 
@@ -319,13 +320,13 @@ def test_kill_cli_drain_mode(tmp_path: Path) -> None:
 
     with (
         patch("metaproc.runpool.kill._kill_with_escalation") as mock_kill,
-        patch("metaproc.runpool.kill._kill_process_group") as mock_kill_pg,
+        patch("metaproc.runpool.kill.signal_verified") as mock_signal,
     ):
         result = runner.invoke(app, ["kill", str(tmp_path), "--drain"])
 
     assert result.exit_code == 0
     mock_kill.assert_not_called()
-    mock_kill_pg.assert_not_called()
+    mock_signal.assert_not_called()
     assert "Drain mode" in result.output
 
 
@@ -334,16 +335,20 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
 ) -> None:
     from metaproc.commands.kill import _kill_local_orchestrator  # noqa: PLC0415 -- unit test
 
-    # 1. Concurrent FileNotFoundError during read_yaml_file returns None cleanly.
+    # 1. A lease removed concurrently, after `.state` was opened, returns None cleanly.
+    from metaproc.runpool.kill import RunDirectory  # noqa: PLC0415 -- unit test
+
     state_dir = tmp_path / STATE_DIR
     state_dir.mkdir(parents=True)
     lease_path = state_dir / ORCHESTRATOR_LEASE_FILE
     lease_path.write_text("owner_pid: 1\n", encoding="utf-8")
+    original_read = RunDirectory.read
 
-    def vanish(_p: Path) -> object:
-        raise FileNotFoundError("vanished")
+    def vanish(self: RunDirectory, name: str, *, in_state: bool = True) -> object:
+        lease_path.unlink(missing_ok=True)
+        return original_read(self, name, in_state=in_state)
 
-    monkeypatch.setattr("metaproc.commands.kill.read_yaml_file", vanish)
+    monkeypatch.setattr(RunDirectory, "read", vanish)
     assert _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False) is None
     monkeypatch.undo()
 
@@ -391,14 +396,19 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
     assert out3 is not None and out3["status"] == "remote_orchestrator"
     mock_kill.assert_not_called()
 
-    # 5. _kill_process_group rejects non-positive and boolean PIDs without signaling.
-    from metaproc.runpool.kill import _kill_process_group  # noqa: PLC0415 -- PID safety test
+    # 5. signal_verified rejects non-positive and boolean PIDs without judging or signaling.
+    from metaproc.runpool.kill import signal_verified  # noqa: PLC0415 -- PID safety test
+
+    def judge() -> NoReturn:
+        raise AssertionError("a bad PID must not be judged")
 
     with (
         patch("metaproc.runpool.kill.os.getpgid") as mock_getpgid,
         patch("metaproc.runpool.kill.os.killpg") as mock_killpg,
+        patch("metaproc.runpool.kill.os.kill") as mock_os_kill,
     ):
         for bad_pid in (0, -1, -12345, True, False):
-            assert _kill_process_group(bad_pid, signal.SIGTERM) == "already_exited"
+            assert signal_verified(bad_pid, signal.SIGTERM, judge, group=True) == "already_exited"
     mock_getpgid.assert_not_called()
     mock_killpg.assert_not_called()
+    mock_os_kill.assert_not_called()
