@@ -72,6 +72,10 @@ class OrchestratorLeaseLostError(CLIError):
     """Raised when an active orchestrator loses ownership of its run lease."""
 
 
+class LeaseLockTimeoutError(CLIError):
+    """Raised when the lease mutation lock is not free within ``LEASE_LOCK_TIMEOUT_S``."""
+
+
 def _reset_after_fork() -> None:
     """Clear inherited lease ownership in a forked child process."""
     global _owned_lease_tokens_lock
@@ -282,7 +286,9 @@ def clear_orchestrator_lease_in(
     *state_dir* names the same directory for the lease lock: ``/proc/self/fd/<state_fd>``
     on Linux, which follows the opened directory too. Under that lock, the lease is read
     without following links, its token is compared, and the same file (by device and
-    inode) is unlinked. A lease without a token is never removed.
+    inode) is unlinked. A lease without a token is never removed. Raises
+    :class:`LeaseLockTimeoutError`, naming the lock as ``<run_dir>/.state/...``, when the
+    lock is not free in time.
     """
     if not owner_token:
         return False
@@ -409,10 +415,15 @@ def _read_lease_mapping_strict(
 
 
 class _LeaseWriteLock:
-    """Serialize lease mutations across hosts using the shared hardened mkdir lock."""
+    """Serialize lease mutations across hosts using the shared hardened mkdir lock.
+
+    *lock_path* takes the lock by another name for the same directory, such as
+    ``/proc/self/fd/<fd>/...``; errors still name the run's own lock path.
+    """
 
     def __init__(self, run_dir: Path, *, lock_path: Path | None = None) -> None:
-        self._path = _lease_lock_path(run_dir) if lock_path is None else lock_path
+        self._shown = _lease_lock_path(run_dir)
+        self._path = self._shown if lock_path is None else lock_path
         self._lease: MkdirLockLease | None = None
 
     @property
@@ -428,9 +439,13 @@ class _LeaseWriteLock:
                 stale_after=LEASE_LOCK_STALE_S,
             )
         except MkdirLockTimeoutError as exc:
-            msg = f"Timed out waiting for lease lock {self._path}: {exc}"
-            raise CLIError(msg) from exc
+            msg = f"Timed out waiting for lease lock {self._shown}: {self._describe(exc)}"
+            raise LeaseLockTimeoutError(msg) from exc
         return self
+
+    def _describe(self, exc: Exception) -> str:
+        """Return *exc*'s text, naming the run's own lock path where it names the alias."""
+        return str(exc).replace(str(self._path), str(self._shown))
 
     def __exit__(self, *exc: object) -> None:
         if self._lease is None:
