@@ -279,6 +279,14 @@ status:
   killed_count: 0
   lanes: []
   max_concurrency: 15
+  owner:
+    boot_id: NORMALIZED
+    create_time: NORMALIZED
+    host: NORMALIZED
+    machine_id: NORMALIZED
+    pidns: NORMALIZED
+    start_ticks: NORMALIZED
+    timens: NORMALIZED
   pending_code_count: 0
   pending_count: 0
   pending_retries: 0
@@ -300,6 +308,7 @@ status:
   processes: []
   recent_completions:
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -312,8 +321,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -326,8 +337,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: failed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -340,8 +353,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -354,8 +369,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -368,8 +385,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -382,8 +401,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -396,8 +417,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -410,8 +433,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -424,8 +449,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -438,8 +465,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -452,8 +481,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -466,8 +497,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: failed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -480,8 +513,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: failed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -494,8 +529,10 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   - backend: mock
+    create_time: null
     descendants: 0
     elapsed_s: 0.0
     execution_profile: null
@@ -508,5 +545,6 @@ status:
     peak_rss_bytes: 0
     pid: 0
     rss_bytes: 0
+    start_ticks: null
     status: completed
   stopped_at: NORMALIZED

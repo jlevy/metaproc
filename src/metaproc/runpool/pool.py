@@ -26,6 +26,11 @@ from typing import Any, Self
 from pydantic import BaseModel, Field
 
 from metaproc.io import read_yaml_file
+from metaproc.io.process_liveness import (
+    current_process_identity,
+    process_create_time,
+    process_start_ticks,
+)
 from metaproc.models.lane import ExecutionLane
 from metaproc.osutils.memory_pressure import (
     MemoryPressure,
@@ -66,6 +71,7 @@ from metaproc.runpool.status import (
     ControllerStatus,
     FailureCounts,
     LaneStatus,
+    PoolOwner,
     PressureStatus,
     ProcessStatus,
     RunPoolStatus,
@@ -503,6 +509,10 @@ class _ActiveProcess:
     last_log_change_time: float = 0.0  # monotonic; set to start_time initially
     killed: bool = False
     kill_reason: str | None = None
+    # The child's recorded start, so `metaproc kill` can tell it from a later process
+    # that reuses its PID.
+    start_ticks: int | None = None
+    create_time: float | None = None
 
 
 # ── RunPool ─────────────────────────────────────────────────────
@@ -538,6 +548,7 @@ class RunPool:
             f"pool-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
             f"-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         )
+        self._owner: PoolOwner | None = None
         configured_host_limit = self._config.host_admission_limit or self._config.max_concurrency
         self._host_admission: HostAdmissionGate | None = (
             HostAdmissionGate(
@@ -1566,6 +1577,8 @@ class RunPool:
             start_time=now_mono,
             started_at=datetime.now(UTC).isoformat(timespec="seconds"),
             last_log_change_time=now_mono,
+            start_ticks=process_start_ticks(handle.pid),
+            create_time=process_create_time(handle.pid),
         )
         self._active[key] = active
         self._increment_lane_counter(config.lane_id, "active", 1)
@@ -2513,6 +2526,8 @@ class RunPool:
                     status="running",
                     lane_id=active.config.lane_id,
                     execution_profile=active.config.execution_profile,
+                    start_ticks=active.start_ticks,
+                    create_time=active.create_time,
                 )
             )
 
@@ -2567,7 +2582,23 @@ class RunPool:
             processes=processes,
             recent_completions=list(self._recent_completions),
             lanes=lane_statuses,
+            owner=self._pool_owner(),
         )
+
+    def _pool_owner(self) -> PoolOwner:
+        """Return this process's scope and start, read once, for the status file."""
+        if self._owner is None:
+            identity = current_process_identity()
+            self._owner = PoolOwner(
+                host=identity.host,
+                machine_id=identity.machine_id,
+                boot_id=identity.boot_id,
+                pidns=identity.pidns,
+                timens=identity.timens,
+                start_ticks=identity.start_ticks,
+                create_time=identity.create_time,
+            )
+        return self._owner
 
     def _build_lane_statuses(self) -> list[LaneStatus]:
         """Render the registered lanes (and their counters) as status rows."""

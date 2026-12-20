@@ -1660,13 +1660,24 @@ class HostAdmissionGate:
                 lease, on_released
             )
 
-    def adopt_pending_releases(self, other: HostAdmissionGate) -> None:
-        """Move the releases *other* still has to finish onto this gate."""
-        if other is self:
+    def share_pending_releases(self, other: HostAdmissionGate) -> None:
+        """Keep this gate's releases to finish in one set with *other*'s from now on.
+
+        Either gate then retries every release in the set before each scan of its
+        ``acquire()``, and :meth:`defer_release` on either adds to it, so a release
+        that one admission could not finish is retried by every concurrent admission
+        that shares the set. Releases this gate already holds move into the set. Both
+        gates must use the same namespace directory.
+        """
+        if other is self or other._pending_releases is self._pending_releases:
             return
-        with other._pending_releases_lock:
-            pending = dict(other._pending_releases)
-            other._pending_releases.clear()
+        if other.namespace_dir != self.namespace_dir:
+            raise ValueError("gates can share pending releases only within one namespace")
+        with self._pending_releases_lock:
+            pending = dict(self._pending_releases)
+            self._pending_releases.clear()
+        self._pending_releases = other._pending_releases
+        self._pending_releases_lock = other._pending_releases_lock
         with self._pending_releases_lock:
             for key, entry in pending.items():
                 self._pending_releases.setdefault(key, entry)

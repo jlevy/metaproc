@@ -12,6 +12,7 @@ parses as neither YAML nor JSON.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from enum import StrEnum
 
@@ -23,6 +24,28 @@ class OutputFormat(StrEnum):
     TEXT = "text"
     YAML = "yaml"
     JSON = "json"
+
+
+# C0 and C1 controls, DEL, lone surrogates, and the characters that reorder or break
+# lines: the characters strif's lock records forbid in their text fields.
+_TERMINAL_UNSAFE_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def terminal_safe(value: object) -> str:
+    """Return *value* as one line of text that cannot drive the terminal it is printed to.
+
+    Control and bidirectional characters become ``\\xNN`` or ``\\uNNNN`` escapes, so a
+    field read from a file that someone else wrote, such as a lease's host name, cannot
+    send escape sequences to the operator's terminal or reorder what it shows.
+    """
+
+    def escape(match: re.Match[str]) -> str:
+        code = ord(match.group())
+        return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+    return _TERMINAL_UNSAFE_RE.sub(escape, str(value))
 
 
 def _yaml_dump(obj: object) -> str:

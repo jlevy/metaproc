@@ -37,12 +37,22 @@ def _held(root: Path, namespace: str) -> int:
     return len([s for s in slots if s.status == "alive"])
 
 
+def _pending(root: Path) -> int:
+    """Count scalar releases under *root* that this process still has to finish."""
+    from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+
+    return sum(
+        gate.pending_release_count
+        for namespace_dir, gate in scalar_admission._scalar_release_sets.items()  # pyright: ignore[reportPrivateUsage]
+        if namespace_dir.is_relative_to(root.resolve())
+    )
+
+
 class TestFailedReleaseIsRetried:
     def test_the_next_scalar_admission_retries_a_failed_release(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Review D7: a failed scalar release does not hold the slot for the whole run."""
-        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
 
         real_release = HostAdmissionGate.release
         failures_left = 1
@@ -65,11 +75,11 @@ class TestFailedReleaseIsRetried:
 
         namespace = asyncio.run(launch())
         assert _held(tmp_path, namespace) == 1
-        assert len(scalar_admission._deferred_scalar_gates) == 1
+        assert _pending(tmp_path) == 1
 
         asyncio.run(launch())
         assert _held(tmp_path, namespace) == 0
-        assert scalar_admission._deferred_scalar_gates == []
+        assert _pending(tmp_path) == 0
 
     def test_a_release_that_keeps_failing_is_retried_while_the_next_launch_waits(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -111,13 +121,12 @@ class TestFailedReleaseIsRetried:
         assert elapsed < 2.0, elapsed
         assert failures_left == 0
         assert _held(tmp_path, namespace) == 0
-        assert scalar_admission._deferred_scalar_gates == []
+        assert _pending(tmp_path) == 0
 
     def test_a_launch_cancelled_while_it_waits_keeps_the_release_it_took_over(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A cancelled wait hands the earlier failed release on to the next launch."""
-        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+        """A cancelled wait leaves the earlier failed release for the next launch to retry."""
 
         real_release = HostAdmissionGate.release
         releases_fail = True
@@ -141,12 +150,109 @@ class TestFailedReleaseIsRetried:
 
         with pytest.raises(TimeoutError):
             asyncio.run(cancelled_launch())
-        assert sum(g.pending_release_count for g in scalar_admission._deferred_scalar_gates) == 1
+        assert _pending(tmp_path) == 1
 
         releases_fail = False
         assert asyncio.run(launch()) == namespace
         assert _held(tmp_path, namespace) == 0
-        assert scalar_admission._deferred_scalar_gates == []
+        assert _pending(tmp_path) == 0
+
+    def test_a_concurrent_launch_retries_a_release_that_an_earlier_launch_left(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review G1: a failed release is not parked on one running launch.
+
+        L1's release of slot 0 fails. L2 takes slot 1 and is still running when the fault
+        clears and L3 starts. L3 must retry L1's release and take slot 0 at once, rather
+        than wait out its timeout while slot 0 is held only by this process's own
+        unreleased lease.
+        """
+        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+
+        real_release = HostAdmissionGate.release
+        fault = {"on": True}
+
+        def flaky_release(gate: HostAdmissionGate, lease: Any) -> bool:
+            if fault["on"] and lease.slot_dir.name == "slot-0":
+                return False  # as release() returns after logging an EIO
+            return real_release(gate, lease)
+
+        monkeypatch.setattr(HostAdmissionGate, "release", flaky_release)
+        monkeypatch.setattr(scalar_admission, "SCALAR_ACQUIRE_TIMEOUT_S", 2.0)
+
+        def launch(label: str) -> Any:
+            return admitted_launch(
+                enabled=True, limit=2, label=label, pool_id="p", root_dir=tmp_path
+            )
+
+        async def run() -> tuple[int | None, int | None, float]:
+            async with launch("L1") as l1:
+                assert l1 is not None and l1.slot_id == 0
+            async with launch("L2") as l2:
+                assert l2 is not None and l2.slot_id == 1
+                fault["on"] = False  # the fault clears while L2 runs
+                started = time.monotonic()
+                async with launch("L3") as l3:
+                    waited = time.monotonic() - started
+                    return l2.slot_id, None if l3 is None else l3.slot_id, waited
+
+        _l2, l3_slot, waited = asyncio.run(run())
+        assert l3_slot == 0, (l3_slot, waited)
+        assert waited < 1.5, waited
+        slots = list_host_admission_slots(root_dir=tmp_path)
+        assert [s.slot_id for s in slots if s.status == "alive"] == []
+
+    def test_a_launch_already_waiting_retries_a_release_that_fails_meanwhile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review G1: a launch waiting at limit 1 retries a release that fails meanwhile.
+
+        L2 starts waiting while L1 holds the only slot. L1's release then fails, and the
+        fault clears later. L2 must retry that release and be admitted at its next poll,
+        not launch without a slot after its timeout.
+        """
+        from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
+
+        real_release = HostAdmissionGate.release
+        fault = {"on": True}
+
+        def flaky_release(gate: HostAdmissionGate, lease: Any) -> bool:
+            return False if fault["on"] else real_release(gate, lease)
+
+        monkeypatch.setattr(HostAdmissionGate, "release", flaky_release)
+        monkeypatch.setattr(scalar_admission, "SCALAR_ACQUIRE_TIMEOUT_S", 4.0)
+
+        def launch(label: str) -> Any:
+            return admitted_launch(
+                enabled=True, limit=1, label=label, pool_id="p", root_dir=tmp_path
+            )
+
+        async def run() -> tuple[int | None, float]:
+            holder_in = asyncio.Event()
+
+            async def holder() -> None:
+                async with launch("L1") as l1:
+                    assert l1 is not None
+                    holder_in.set()
+                    await asyncio.sleep(0.5)  # L2 is waiting by now
+                # L1's release has failed and been deferred while L2 waits.
+                await asyncio.sleep(0.5)
+                fault["on"] = False
+
+            async def contender() -> tuple[int | None, float]:
+                await holder_in.wait()
+                started = time.monotonic()
+                async with launch("L2") as l2:
+                    return (None if l2 is None else l2.slot_id), time.monotonic() - started
+
+            hold = asyncio.create_task(holder())
+            result = await contender()
+            await hold
+            return result
+
+        slot, waited = asyncio.run(run())
+        assert slot == 0, (slot, waited)
+        assert waited < 3.0, waited
 
 
 class TestSlotIsHeld:

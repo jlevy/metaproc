@@ -14,7 +14,6 @@ from typing import Any
 import typer
 
 from metaproc.cli import app, get_output
-from metaproc.io import read_yaml_file
 from metaproc.io.orchestrator_lease import (
     LEASE_SCHEMA_VERSION,
     clear_orchestrator_lease,
@@ -27,16 +26,27 @@ from metaproc.io.process_liveness import (
     parse_start_ticks,
     process_identity_matches,
 )
-from metaproc.output import OutputFormat
-from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
-from metaproc.runpool.kill import KillResult, kill_pool
+from metaproc.output import OutputFormat, terminal_safe
+from metaproc.paths import ORCHESTRATOR_LEASE_FILE
+from metaproc.runpool.kill import (
+    KillResult,
+    RunDirectory,
+    UntrustedRunRecordError,
+    kill_pool,
+    process_real_uid,
+)
+
+_FORCE_HINT = (
+    "Check the processes listed as unverified_owner or foreign_owner, then rerun with "
+    "--force to send SIGKILL anyway."
+)
 
 
 def _format_text(result: KillResult) -> str:
     """Format KillResult as a human-readable summary."""
     lines: list[str] = []
 
-    lines.append(f"Pool: {result.pool_id}")
+    lines.append(f"Pool: {terminal_safe(result.pool_id)}")
     lines.append(f"Kill requested at {result.requested_at:%Y-%m-%d %H:%M:%S}")
     lines.append("")
 
@@ -54,13 +64,17 @@ def _format_text(result: KillResult) -> str:
     if result.killed_processes:
         lines.append("")
         for kp in result.killed_processes:
-            lines.append(f"  PID {kp.pid:<7} {kp.label:<50} {kp.status}")
+            lines.append(f"  PID {kp.pid:<7} {terminal_safe(kp.label):<50} {kp.status}")
+    if result.pool_signal is not None:
+        lines.append(f"  Pool process: {result.pool_signal}")
 
     lines.append("")
     if result.pool_alive_after:
         lines.append("Pool still running (drain in progress or waiting for cleanup).")
     else:
         lines.append("Pool shutdown confirmed.")
+    if result.left_unsignaled:
+        lines.append(_FORCE_HINT)
 
     return "\n".join(lines)
 
@@ -70,6 +84,7 @@ def _format_json(result: KillResult) -> dict[str, object]:
     d = asdict(result)
     d["requested_at"] = result.requested_at.isoformat()
     d["scope"] = "pool"
+    d["left_unsignaled"] = result.left_unsignaled
     return d
 
 
@@ -79,13 +94,33 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     Early code steps and bundle stages can be running under only the
     orchestrator lease. In that window there is no ``runpool-status.yaml`` for
     :func:`kill_pool` to target, but the lease still gives us a same-host owner
-    PID.
+    PID. The lease is read through :class:`RunDirectory`, which refuses symbolic links,
+    and a lease that a user other than the run directory's owner wrote is refused
+    without ``--force``.
     """
-    lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
     try:
-        raw = read_yaml_file(lease_path)
-    except FileNotFoundError:
+        run = RunDirectory(run_dir)
+    except FileNotFoundError, NotADirectoryError:
         return None
+    with run:
+        record = run.read(ORCHESTRATOR_LEASE_FILE)
+        if record is None:
+            return None
+        run.check_record_owner(record, force=force)
+        return _kill_lease_owner(
+            run, record.data, record_uid=record.owner_uid, sig=sig, force=force
+        )
+
+
+def _kill_lease_owner(
+    run: RunDirectory, raw: object, *, record_uid: int | None, sig: str, force: bool
+) -> dict[str, object] | None:
+    """Signal the process that the lease *raw* names, once it is verified.
+
+    The lease's owner is signaled only when its scope is this host, machine, boot and
+    namespaces, its recorded start matches the process that holds the PID, and that
+    process runs as the user who owns the lease file; ``--force`` skips the last two.
+    """
     if not isinstance(raw, dict):
         return None
 
@@ -154,7 +189,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
         require_evidence=owner_create_time is not None or owner_start_ticks is not None,
     )
     if identity is False:
-        lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
+        lease_cleared = _clear_lease(run, owner_token)
         return {
             "scope": "orchestrator",
             "status": "already_exited",
@@ -170,7 +205,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
     if identity is None and not force and not is_local_pid_alive(owner_pid):
         # The usual reason a start cannot be read: the orchestrator already exited
         # (SIGKILL, OOM kill, or a crash) and left its lease behind.
-        lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
+        lease_cleared = _clear_lease(run, owner_token)
         return {
             "scope": "orchestrator",
             "status": "already_exited",
@@ -197,6 +232,21 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
                 "Check the process, then rerun with --force to send SIGKILL anyway."
             ),
         }
+    owner_uid = None if force or record_uid is None else process_real_uid(owner_pid)
+    if owner_uid is not None and owner_uid != record_uid:
+        return {
+            "scope": "orchestrator",
+            "status": "foreign_owner",
+            "owner_host": owner_host,
+            "owner_pid": owner_pid,
+            "signal_sent": effective_sig,
+            "lease_cleared": False,
+            "message": (
+                f"PID {owner_pid} runs as uid {owner_uid}, but the lease is owned by uid "
+                f"{record_uid}, so nothing was signaled and the lease was left in place. "
+                "Check the process, then rerun with --force to send SIGKILL anyway."
+            ),
+        }
 
     os_sig = signal_mod.SIGKILL if force else _parse_signal(effective_sig)
     status = _send_signal(owner_pid, os_sig)
@@ -204,9 +254,7 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
         status = _wait_for_exit(
             owner_pid, create_time=owner_create_time, start_ticks=owner_start_ticks
         )
-    lease_cleared = status in {"terminated", "already_exited"} and clear_orchestrator_lease(
-        run_dir, owner_token=owner_token or None
-    )
+    lease_cleared = status in {"terminated", "already_exited"} and _clear_lease(run, owner_token)
 
     return {
         "scope": "orchestrator",
@@ -217,6 +265,13 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
         "lease_cleared": lease_cleared,
         "message": "No runpool exists; targeted the local orchestrator lease owner.",
     }
+
+
+def _clear_lease(run: RunDirectory, owner_token: str) -> bool:
+    """Clear the lease by its token, unless ``.state/`` was replaced since it was read."""
+    if not run.state_dir_unchanged():
+        return False
+    return clear_orchestrator_lease(run.path, owner_token=owner_token or None)
 
 
 def _parse_pid(value: Any) -> int | None:
@@ -258,7 +313,7 @@ def _wait_for_exit(
 def _format_orchestrator_text(result: dict[str, object]) -> str:
     lines = [
         "No runpool status file found; targeted the orchestrator lease instead.",
-        f"Orchestrator: {result.get('owner_host')} PID {result.get('owner_pid')}",
+        f"Orchestrator: {terminal_safe(result.get('owner_host'))} PID {result.get('owner_pid')}",
         f"Signal: {result.get('signal_sent')}",
         f"Status: {result.get('status')}",
         f"Lease cleared: {result.get('lease_cleared')}",
@@ -285,8 +340,9 @@ def kill(
         False,
         "--force",
         help=(
-            "SIGKILL immediately, skip graceful SIGTERM phase; also signal a local "
-            "orchestrator whose recorded process start cannot be verified"
+            "SIGKILL immediately, skip graceful SIGTERM phase; also signal a process whose "
+            "recorded start or owner cannot be verified, and act on records that a user "
+            "other than the run directory's owner wrote"
         ),
     ),
     format: str | None = typer.Option(  # noqa: UP007
@@ -303,9 +359,9 @@ def kill(
         error: Exception = pool_error
         try:
             orchestrator_result = _kill_local_orchestrator(run_dir, sig=signal, force=force)
-        except ValueError as signal_error:
+        except (ValueError, UntrustedRunRecordError) as orchestrator_error:
             orchestrator_result = None
-            error = signal_error
+            error = orchestrator_error
         if orchestrator_result is not None:
             if use_json:
                 json.dump(orchestrator_result, sys.stdout, default=str, indent=2)
@@ -318,6 +374,7 @@ def kill(
                 "missing_owner_pid",
                 "still_running",
                 "unverified_owner",
+                "foreign_owner",
             }:
                 raise SystemExit(1) from None
             return
@@ -340,3 +397,5 @@ def kill(
         sys.stdout.write("\n")
     else:
         out.data(_format_text(result))
+    if result.left_unsignaled:
+        raise SystemExit(1)

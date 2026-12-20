@@ -2672,6 +2672,25 @@ def test_retry_pending_releases_keeps_what_still_fails(
     assert not lease.slot_dir.exists()
 
 
+def test_gates_that_share_pending_releases_retry_one_set(tmp_path: Path) -> None:
+    """A release either gate defers is retried by the other; other namespaces are refused."""
+    holder = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, acquire_timeout_s=0.2)
+    lease = asyncio.run(holder.acquire(label="held", pool_id="p"))
+    holder.defer_release(lease)
+    joiner = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, acquire_timeout_s=0.2)
+    joiner.share_pending_releases(holder)
+    assert joiner.pending_release_count == holder.pending_release_count == 1
+    assert joiner.retry_pending_releases() is True
+    assert holder.pending_release_count == 0
+    assert not lease.slot_dir.exists()
+
+    elsewhere = HostAdmissionGate(
+        root_dir=tmp_path / "slots", namespace="other", limit=1, acquire_timeout_s=0.2
+    )
+    with pytest.raises(ValueError, match="one namespace"):
+        elsewhere.share_pending_releases(holder)
+
+
 @pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")
 def test_reconciliation_that_stays_inconclusive_raises(tmp_path: Path) -> None:
     """Review D2: three inconclusive looks at our own inode raise instead of guessing."""
