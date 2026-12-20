@@ -482,20 +482,33 @@ The rule has limits:
   Machines cloned from one image without regenerating `/etc/machine-id` break it: each
   would take the other’s live slots and locks for leftovers of an earlier boot.
   Give each clone its own machine id (`systemd-machine-id-setup`) or host name.
-  The orchestrator lease does not rely on this: it takes over a lease from an earlier
-  boot only once the lease’s heartbeat has also expired.
+  A process that runs in the initial PID namespace but reads an image’s machine id (a
+  container started with the host’s PID namespace, as with `--pid=host`) is such a clone
+  too. The orchestrator lease does not rely on this: it takes over a lease from an
+  earlier boot only once the lease’s heartbeat has also expired.
   A slot has no heartbeat, since its record is written only at acquisition and when a
   child is recorded, so its age cannot tell a live holder from a dead boot.
 - It assumes that the boot-session id is the kernel’s. A container shown a private boot
   id that shares the host’s PID namespace would look like an earlier boot; one with its
   own PID namespace, the usual case, is safe, because the rule requires the initial PID
   namespace.
-- Containers never prove an earlier boot.
-  Containers started from one image share a machine id, and a container recreated after
-  a reboot can get the same PID namespace number, so the host name would be the only
-  evidence left, and a live container could lose its slot or lock to another.
-  An owner in any PID namespace but the initial one, such as a container or a WSL2
-  distribution, therefore stays unknown after a reboot.
+- **Containers never reclaim across a reboot.** A container reads its image’s machine
+  id, not its host’s, and an image that installed `systemd` or `dbus` ships one, so
+  every container from that image has the same machine id on every host; its host name
+  is often fixed too (`--hostname`, a StatefulSet pod name).
+  On Linux the earlier-boot rule therefore applies only in the initial PID namespace:
+  every boot’s initial namespace has the same fixed number (`pid:[4026531836]`), while
+  any other namespace is numbered when it is created, from numbers the kernel recycles,
+  so an equal number on another boot or host proves nothing.
+  A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
+  reclaims a slot or lock across a reboot of its host: an operator removes it.
+  Its orchestrator lease is still taken over once the heartbeat has expired.
+  Within one boot, a container’s dead holders are reclaimed as usual, because the boot
+  id differs on every other host.
+  Processes that share a PID namespace but read different machine ids (containers in a
+  pod with `shareProcessNamespace`, a `--pid=host` tool and its host) are outside each
+  other’s scope, so neither reclaims the other’s dead slots or locks, which fails
+  closed.
 - These owners stay unknown after a reboot and need manual cleanup: one on another host;
   one in a container or a WSL2 distribution; one on a machine with a generic host name,
   without a machine id, or whose machine id changed; and one on a platform without an
