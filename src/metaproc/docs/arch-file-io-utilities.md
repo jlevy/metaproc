@@ -253,6 +253,8 @@ path and the token as arguments, never inside the Python code: whoever can write
 lock’s directory chooses what `lock_info.json` holds and can plant files beside it.
 `--no-config` keeps uv from reading a `uv.toml` or `.python-version` from the working
 directory or its parents, and `python -I` keeps Python from importing modules from it.
+No flag stops uv from running a `.venv/bin/python` that it finds in the working
+directory or a parent, which is why the block starts with `cd ~`.
 
 ```bash
 cd ~    # run this from a directory only you can write, never from the lock's directory

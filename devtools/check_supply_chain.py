@@ -27,6 +27,13 @@ UV_COOL_OFF = "14 days"
 # Every locked Python package comes from PyPI, as every npm package comes from
 # NPM_REGISTRY_PREFIX. A local directory or flat index also locks as a `registry`.
 UV_REGISTRY = "https://pypi.org/simple"
+# Where every sdist and wheel that uv.lock records must be downloaded from. A lock entry
+# keeps its PyPI `source` when only an artifact URL is edited, and `uv sync --locked`
+# then installs whatever that URL serves under the recorded hash.
+PYPI_FILES_PREFIX = "https://files.pythonhosted.org/packages/"
+# uv adds these build requirements without recording them in uv.lock, so neither the
+# lock rules below nor `uv lock --check` would see a source from outside PyPI there.
+UV_UNLOCKED_BUILD_DEPENDENCIES = "extra-build-dependencies"
 # A uv source other than PyPI gets no cool-off and ships nothing a user installs, so one
 # is allowed only as a git commit, and only while a comment line directly above the
 # `[tool.uv.sources]` header names its package and the tracked issue that removes it,
@@ -41,8 +48,9 @@ UV_SOURCES_HEADER = "[tool.uv.sources]"
 # An array-of-tables header that no pyproject.toml uses, written in place of a line to
 # learn whether TOML reads that line as a comment rather than as part of a string.
 _COMMENT_PROBE = "supply-chain-comment-probe"
+# `name==version`, where the version has no `*`: `==1.*` is a prefix match, a range.
 EXACT_BUILD_REQUIREMENT = re.compile(
-    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[0-9][^\s,;@]*$"
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[0-9][^\s,;@*]*$"
 )
 TOOLCHAIN_SCRIPT = "devtools/ensure-toolchain.sh"
 AGENT_HOOK_CONFIGS = (".claude/settings.json", ".codex/hooks.json")
@@ -121,7 +129,19 @@ def _check_uv(root: Path, errors: list[str]) -> None:
     config = tomllib.loads((root / "uv.toml").read_text(encoding="utf-8"))
     if config.get("exclude-newer") != UV_COOL_OFF:
         errors.append(f"uv.toml must set exclude-newer to {UV_COOL_OFF}")
+    _check_unlocked_build_dependencies("uv.toml", config, errors)
     _check_uv_sources(root, errors)
+
+
+def _check_unlocked_build_dependencies(
+    where: str, uv_settings: dict[str, object], errors: list[str]
+) -> None:
+    """Fail on build requirements that uv adds without recording them in ``uv.lock``."""
+    if uv_settings.get(UV_UNLOCKED_BUILD_DEPENDENCIES):
+        errors.append(
+            f"{where} {UV_UNLOCKED_BUILD_DEPENDENCIES} must be empty: uv does not lock "
+            "these build requirements, so no lock check covers where they come from"
+        )
 
 
 def _check_uv_sources(root: Path, errors: list[str]) -> None:
@@ -131,9 +151,11 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
     package other than this project whose source is not ``registry = UV_REGISTRY``, fails
     unless an allow comment directly above ``[tool.uv.sources]`` names the package (see
     ``ALLOW_NON_REGISTRY_SOURCE``). An allowed package passes only as a git source pinned
-    to a full commit SHA, locked at that commit, or as a PyPI package. Build requirements
-    must be exact ``name==version`` pins. The check does not ask the registry whether a
-    release exists, so it needs no network.
+    to a full commit SHA, locked at that commit, or as a PyPI package. Every sdist and
+    wheel the lock records must come from ``PYPI_FILES_PREFIX``. Build requirements must
+    be exact ``name==version`` pins, and ``[tool.uv]`` may add none that uv leaves out of
+    the lock (``extra-build-dependencies``). The check does not ask the registry whether
+    a release exists, so it needs no network.
     """
     pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
     pyproject = tomllib.loads(pyproject_text)
@@ -145,6 +167,7 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
     )
     tool = cast(dict[str, object], pyproject.get("tool", {}))
     uv = cast(dict[str, object], tool.get("uv", {}))
+    _check_unlocked_build_dependencies("pyproject.toml [tool.uv]", uv, errors)
     sources = cast(dict[str, object], uv.get("sources", {}))
     # The uv.lock source each allowed git pin must lock as.
     pinned: dict[str, str] = {}
@@ -166,6 +189,11 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
         source = package.get("source", {})
         if name == project.get("name"):
             continue
+        errors.extend(
+            f"uv.lock {name} {kind} {location!r} must be downloaded from {PYPI_FILES_PREFIX}"
+            for kind, location in _artifact_locations(package)
+            if not (isinstance(location, str) and location.startswith(PYPI_FILES_PREFIX))
+        )
         if source == {"registry": UV_REGISTRY}:
             continue
         if name in pinned and source == {"git": pinned[name]}:
@@ -181,6 +209,27 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
                 f"pyproject.toml [build-system] requires {requirement!r} must be an exact "
                 "name==version pin"
             )
+
+
+def _artifact_locations(package: dict[str, object]) -> list[tuple[str, object]]:
+    """Each sdist and wheel a ``uv.lock`` package records, with its URL (or other locator).
+
+    An artifact recorded by ``path`` or without a ``url`` yields its whole table, which
+    no URL prefix matches.
+    """
+    artifacts: list[tuple[str, object]] = []
+    sdist = package.get("sdist")
+    if sdist is not None:
+        artifacts.append(("sdist", sdist))
+    wheels = package.get("wheels", [])
+    artifacts.extend(("wheel", wheel) for wheel in cast(list[object], wheels or []))
+    return [
+        (
+            kind,
+            cast(dict[str, object], entry).get("url", entry) if isinstance(entry, dict) else entry,
+        )
+        for kind, entry in artifacts
+    ]
 
 
 def _git_pin(entry: object) -> str | None:
@@ -208,9 +257,12 @@ def _allowed_non_registry_sources(pyproject_text: str) -> set[str]:
     """The package names that allow comments directly above ``[tool.uv.sources]`` name.
 
     Only the run of comment lines that ends at the header counts, and only a line that
-    TOML reads as a comment: text inside a multi-line string allows nothing.
+    TOML reads as a comment: text inside a multi-line string allows nothing. Lines end
+    only where TOML's do, at LF or CRLF: ``str.splitlines`` would also split at U+0085,
+    U+2028 and U+2029, which TOML reads as ordinary characters, and so let allow text
+    that follows a key on the same line pass as a comment line.
     """
-    lines = pyproject_text.splitlines()
+    lines = [line.removesuffix("\r") for line in pyproject_text.split("\n")]
     allowed: set[str] = set()
     for header, line in enumerate(lines):
         if line.strip() != UV_SOURCES_HEADER:

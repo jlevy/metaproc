@@ -392,10 +392,12 @@ fall back to pure parsing; see
 
 `devtools/check_supply_chain.py` checks only safeguards that span configuration files:
 npm safety settings, exact direct npm specifications, npm registry and integrity data,
-the uv cool-off, matching nvm and fnm versions, agreement between the toolchain
-bootstrap’s pins and their canonical files, both agents running that bootstrap first,
-each agent’s copy of a generated hook script matching its twin, full-SHA action
-references, and trusted publishing controls.
+the uv cool-off, Python lock sources and artifact URLs (PyPI and its file host only,
+apart from an allowed git pin), exact `[build-system]` pins, no
+`extra-build-dependencies` (which uv leaves out of `uv.lock`), matching nvm and fnm
+versions, agreement between the toolchain bootstrap’s pins and their canonical files,
+both agents running that bootstrap first, each agent’s copy of a generated hook script
+matching its twin, full-SHA action references, and trusted publishing controls.
 
 The configuration files own dependency versions, build behavior, lint and type ratchets,
 workflows, and documentation.

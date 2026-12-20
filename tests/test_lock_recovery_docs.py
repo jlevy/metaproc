@@ -10,6 +10,8 @@ this interpreter (which has strif installed) instead of resolving `strif==4.0.0r
   hands after that check keeps its successor.
 - D2: files planted in the working directory (`json.py`, `strif.py`, and uv's
   `uv.toml` and `.python-version`) never run.
+- E1: a `.venv` planted in the working directory runs whatever uv's flags, so only the
+  block's `cd ~` keeps it from running.
 """
 
 from __future__ import annotations
@@ -242,7 +244,11 @@ def test_a_lock_that_changed_hands_after_the_check_keeps_its_successor(
 def test_modules_planted_beside_the_lock_never_run(
     block: str, operator: Operator, shared: Path, tmp_path: Path, cd_home: bool
 ) -> None:
-    """Review D2: `json.py` and `strif.py` in the working directory are not imported."""
+    """Review D2: `json.py` and `strif.py` in the working directory are not imported.
+
+    This plants only modules. The stand-in uv looks for no interpreter, so a planted
+    `.venv` is covered by the real-uv test below instead.
+    """
     markers = {name: tmp_path / f"{name}-ran" for name in ("json", "strif")}
     for name, marker in markers.items():
         (shared / f"{name}.py").write_text(PLANTED_MODULE.format(marker=str(marker)))
@@ -301,9 +307,39 @@ def test_uv_reads_no_uv_toml_from_the_working_directory(
         assert result.returncode != 0 and "uv.toml" in result.stderr
 
 
+@pytest.mark.parametrize("cd_home", [True, False], ids=["as documented", "run from the lock dir"])
+def test_uv_runs_a_venv_beside_the_lock_unless_the_block_leaves_for_home(
+    block: str, tmp_path: Path, shared: Path, cd_home: bool
+) -> None:
+    """Review E1: uv runs a `.venv/bin/python` in the working directory, whatever its flags.
+
+    uv runs that interpreter to query it, and `python -I` is only an argument the planted
+    program can ignore. The block's first line, `cd ~`, is what keeps it from running;
+    the control without it shows that it would.
+    """
+    marker = tmp_path / "venv-ran"
+    real = Path(sys.executable).resolve()
+    venv = shared / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(f"home = {real.parent}\n")
+    planted = venv / "bin" / "python"
+    planted.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(marker))}\nexec {real} "$@"\n')
+    planted.chmod(0o755)
+    first_line = block.splitlines()[0] if cd_home else None
+    result = _run_real_uv(block, tmp_path, shared, documented=True, first_line=first_line)
+    assert (result.returncode, result.stdout.strip()) == (0, "ran"), result.stderr
+    assert marker.exists() is not cd_home
+
+
 def _run_real_uv(
-    block: str, tmp_path: Path, cwd: Path, *, documented: bool
+    block: str,
+    tmp_path: Path,
+    cwd: Path,
+    *,
+    documented: bool,
+    first_line: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run the block's uv command with real uv, from *cwd*, after *first_line* if given."""
     uv = _real_uv()
     args = _uv_args(block)
     with_index = args.index("--with")
@@ -324,8 +360,11 @@ def _run_real_uv(
         "UV_PYTHON_DOWNLOADS": "never",
         "LC_ALL": "C.UTF-8",
     }
+    command = [uv, *args, "-c", "print('ran')"]
+    if first_line is not None:
+        command = ["bash", "-c", f"{first_line}\nexec {shlex.join(command)}\n"]
     return subprocess.run(
-        [uv, *args, "-c", "print('ran')"],
+        command,
         cwd=cwd,
         env=env,
         capture_output=True,
