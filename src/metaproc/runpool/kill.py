@@ -33,6 +33,7 @@ import psutil
 
 from metaproc.io import atomic_output_file, from_yaml_string, new_dump_yaml, read_yaml_file
 from metaproc.io.process_liveness import (
+    OwnerScope,
     is_local_pid_alive,
     owner_scope,
     parse_float,
@@ -508,7 +509,7 @@ def _kill_with_escalation(pid: int, judge: Callable[[], TargetVerdict]) -> str:
 PoolVerdict = Literal["verified", "exited", "unverified", "remote"]
 
 
-def _pool_scope(status: RunPoolStatus) -> Literal["local", "earlier_boot", "unknown", "absent"]:
+def _pool_scope(status: RunPoolStatus) -> OwnerScope | Literal["absent"]:
     owner = status.owner
     if owner is None:
         return "absent"
@@ -523,7 +524,7 @@ def _pool_scope(status: RunPoolStatus) -> Literal["local", "earlier_boot", "unkn
 
 def _judge_pool(status: RunPoolStatus, scope: str) -> PoolVerdict:
     """Judge the pool PID: verified, exited, unverified (a live PID), or remote."""
-    if scope == "earlier_boot":
+    if scope in ("earlier_boot", "earlier_run"):
         return "exited"
     if scope == "unknown":
         return "remote"
