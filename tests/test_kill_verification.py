@@ -13,6 +13,7 @@ The processes signaled here are stand-ins started by each test, never the test p
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -21,7 +22,7 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 
 import pytest
 from strif import atomic_output_file
@@ -48,7 +49,7 @@ from metaproc.paths import (
     STATE_DIR,
 )
 from metaproc.runpool.backend import PreparedLaunch
-from metaproc.runpool.kill import judge_target
+from metaproc.runpool.kill import TargetVerdict, judge_target
 from metaproc.runpool.pool import ProcessConfig, RunPool, RunPoolConfig
 from metaproc.runpool.status import (
     PoolOwner,
@@ -293,7 +294,6 @@ def test_kill_skips_a_child_pid_that_a_later_process_reuses(
 @pytest.mark.parametrize(
     "overrides",
     [
-        pytest.param({"start_ticks": "recorded-earlier"}, id="pool PID reused"),
         pytest.param({"boot_id": "00000000-0000-4000-8000-000000000000"}, id="another boot"),
         pytest.param({"host": "another-host.example"}, id="another host"),
     ],
@@ -302,10 +302,6 @@ def test_kill_signals_nothing_when_the_recorded_pool_is_not_this_process(
     tmp_path: Path, stand_ins: StandIns, overrides: dict[str, object]
 ) -> None:
     run_dir = tmp_path / "run"
-    if overrides.get("start_ticks") == "recorded-earlier":
-        ticks = process_start_ticks(stand_ins.pool.pid)
-        assert ticks is not None
-        overrides = {"start_ticks": ticks - 1, "create_time": None}
     _write(
         run_dir,
         _status(
@@ -322,6 +318,45 @@ def test_kill_signals_nothing_when_the_recorded_pool_is_not_this_process(
     assert "not running" in output or "different host" in output, output
     assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
     assert not (run_dir / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+
+
+def test_kill_never_signals_a_pool_pid_that_a_later_process_reuses(
+    tmp_path: Path, stand_ins: StandIns
+) -> None:
+    """The recorded pool started before the process that holds its PID now.
+
+    Without `--force` the pool is reported as not running and nothing is signaled. With
+    it, the pool's verified children are stopped (review I7), and the process that
+    reuses the pool's PID is still left alone.
+    """
+    run_dir = tmp_path / "run"
+    ticks = process_start_ticks(stand_ins.pool.pid)
+    assert ticks is not None
+    _write(
+        run_dir,
+        _status(
+            stand_ins.pool.pid,
+            stand_ins.leader.pid,
+            owner=_owner_of(stand_ins.pool.pid, start_ticks=ticks - 1, create_time=None),
+            child_start=_child_start(stand_ins.leader.pid),
+        ),
+    )
+
+    code, _payload, output = _kill(run_dir)
+
+    assert code == 1, output
+    assert "not running" in output, output
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+    assert not (run_dir / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+
+    code, payload, output = _kill(run_dir, "--force")
+
+    assert code == 0, output
+    assert payload is not None
+    assert payload["pool_signal"] == "already_exited"
+    assert _child_statuses(payload) == ["killed"]
+    assert stand_ins.leader.wait(timeout=5) == -signal.SIGKILL
+    assert stand_ins.alive()["pool"]
 
 
 # ── G2: links and other users' records ───────────────────────────────────
@@ -635,3 +670,461 @@ def test_a_running_pool_records_identities_that_kill_can_verify(tmp_path: Path) 
         )
         == "already_exited"
     )
+
+
+# ── Review I: the run directory itself, the lease clear, pinned signals ──
+
+
+def _verified_pool_run(run_dir: Path, stand_ins: StandIns) -> None:
+    _write(
+        run_dir,
+        _status(
+            stand_ins.pool.pid,
+            stand_ins.leader.pid,
+            owner=_owner_of(stand_ins.pool.pid),
+            child_start=_child_start(stand_ins.leader.pid),
+        ),
+    )
+
+
+def _distrust_every_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every symbolic link look owned by another user, as a CI runner cannot chown."""
+    monkeypatch.setattr("metaproc.runpool.kill.trusted_link_owners", frozenset)
+
+
+@pytest.mark.parametrize("where", ["run directory", "directory above it"])
+@pytest.mark.parametrize("variant", ["pool", "lease"])
+def test_kill_refuses_a_run_reached_through_another_users_link(
+    tmp_path: Path,
+    stand_ins: StandIns,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+    where: str,
+) -> None:
+    """Review I1: whoever owns a link on the way to the run would choose which run is stopped."""
+    victim = tmp_path / "victim" / "run"
+    lease: Path | None = None
+    if variant == "pool":
+        _verified_pool_run(victim, stand_ins)
+    else:
+        lease = _write_lease(victim, _lease_naming(stand_ins.pool.pid))
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+    if where == "run directory":
+        (attacker / "run").symlink_to(victim)
+        named = attacker / "run"
+    else:
+        (attacker / "runs").symlink_to(victim.parent)
+        named = attacker / "runs" / "run"
+    _distrust_every_link(monkeypatch)
+
+    code, payload, output = _kill(named)
+
+    assert code == 1, output
+    assert payload is not None and "symbolic link" in str(payload["error"]), output
+    assert "Nothing was signaled" in str(payload["error"])
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+    assert not (victim / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+    if lease is not None:
+        assert lease.exists()
+
+
+def test_kill_follows_a_link_that_the_caller_owns(tmp_path: Path, stand_ins: StandIns) -> None:
+    run_dir = tmp_path / "runs" / "2026-12-20"
+    _verified_pool_run(run_dir, stand_ins)
+    (tmp_path / "latest").symlink_to(Path("runs") / "2026-12-20")
+
+    code, payload, output = _kill(tmp_path / "latest")
+
+    assert code == 0, output
+    assert payload is not None and _child_statuses(payload) == ["killed"]
+    assert stand_ins.leader.wait(timeout=5) == -signal.SIGTERM
+    assert (run_dir / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+
+
+@requires_root
+@pytest.mark.parametrize("variant", ["pool", "lease"])
+def test_kill_as_root_refuses_a_link_that_another_user_planted(
+    tmp_path: Path, stand_ins: StandIns, variant: str
+) -> None:
+    """Review I1's repro: uid 65534 links a path it owns to a root-owned run."""
+    victim = tmp_path / "victim" / "run"
+    lease: Path | None = None
+    if variant == "pool":
+        _verified_pool_run(victim, stand_ins)
+    else:
+        lease = _write_lease(victim, _lease_naming(stand_ins.pool.pid))
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+    os.chown(attacker, NOBODY, NOBODY)
+    (attacker / "run").symlink_to(victim)
+    os.lchown(attacker / "run", NOBODY, NOBODY)
+
+    code, _payload, output = _kill(attacker / "run")
+
+    assert code == 1, output
+    assert f"owned by uid {NOBODY}" in output, output
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+    assert not (victim / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+    if lease is not None:
+        assert lease.exists()
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def _swap_state_dir_for_a_link(run_dir: Path, target: Path) -> None:
+    """Move the run's real `.state` aside and put a link to *target* in its place."""
+    (run_dir / STATE_DIR).rename(run_dir / ".real-state")
+    (run_dir / STATE_DIR).symlink_to(target)
+
+
+@pytest.mark.parametrize("lock", ["by descriptor", "by path"])
+@pytest.mark.parametrize("swap", ["before the lease lock", "under the lease lock"])
+def test_kill_clears_only_the_lease_in_the_state_dir_it_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str, lock: str
+) -> None:
+    """Review I2's deterministic repro: `.state` becomes a link to another run's `.state`.
+
+    The attacker's lease names a dead PID and carries the victim's token, which any local
+    user can read. Whenever the swap happens, the victim's lease is never removed. With
+    the lock taken by path (the fallback where `/proc` is not available), the lock may be
+    the victim's, but every lease file operation still goes through the opened `.state/`.
+    """
+    from metaproc.io import orchestrator_lease  # noqa: PLC0415 -- patched below
+    from metaproc.runpool.kill import RunDirectory  # noqa: PLC0415 -- patched below
+
+    victim_lease = _write_lease(
+        tmp_path / "victim", {"lease_schema": 2, "owner_pid": 1, "owner_token": "victim-token"}
+    )
+    attacker = tmp_path / "attacker"
+    forged = _lease_naming(_dead_pid())
+    forged["owner_start_ticks"] = 12345
+    forged["owner_create_time"] = None
+    forged["owner_token"] = "victim-token"
+    _write_lease(attacker, forged)
+
+    lease_lock = orchestrator_lease._LeaseWriteLock  # pyright: ignore[reportPrivateUsage]
+    original_enter = lease_lock.__enter__
+
+    def racing_enter(self: object) -> object:
+        if swap == "before the lease lock":
+            _swap_state_dir_for_a_link(attacker, victim_lease.parent)
+            return original_enter(self)  # pyright: ignore[reportArgumentType]
+        entered = original_enter(self)  # pyright: ignore[reportArgumentType]
+        _swap_state_dir_for_a_link(attacker, victim_lease.parent)
+        return entered
+
+    monkeypatch.setattr(lease_lock, "__enter__", racing_enter)
+    if lock == "by path":
+        original_handle = RunDirectory.state_dir_handle
+
+        def by_path(self: RunDirectory) -> tuple[int, Path] | None:
+            handle = original_handle(self)
+            return None if handle is None else (handle[0], self.path / STATE_DIR)
+
+        monkeypatch.setattr(RunDirectory, "state_dir_handle", by_path)
+
+    code, payload, output = _kill(attacker)
+
+    assert code == 0, output
+    assert payload is not None and payload["status"] == "already_exited", output
+    assert victim_lease.exists(), "the victim's lease was removed"
+    assert not (attacker / ".real-state" / ORCHESTRATOR_LEASE_FILE).exists()
+    # A lock taken by path and then moved is reported lost by strif when it is released,
+    # so the clear is not confirmed.
+    lock_moved = lock == "by path" and swap == "under the lease lock"
+    assert payload["lease_cleared"] is not lock_moved
+
+
+def test_kill_never_clears_a_lease_without_a_token(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    data = _lease_naming(_dead_pid())
+    data["owner_start_ticks"] = 12345
+    data["owner_create_time"] = None
+    del data["owner_token"]
+    lease = _write_lease(run_dir, data)
+
+    code, payload, output = _kill(run_dir)
+
+    assert code == 0, output
+    assert payload is not None and payload["status"] == "already_exited", output
+    assert payload["lease_cleared"] is False
+    assert lease.exists()
+
+
+def _pidfd_signals_process_groups() -> bool:
+    """Whether this kernel accepts `PIDFD_SIGNAL_PROCESS_GROUP` (Linux 6.9 and later)."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        return False
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    try:
+        pidfd = pidfd_open(proc.pid)
+        try:
+            signal.pidfd_send_signal(pidfd, 0, None, 4)  # pyright: ignore[reportAttributeAccessIssue]
+        except OSError:
+            return False
+        finally:
+            os.close(pidfd)
+        return True
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+requires_pidfd_groups = pytest.mark.skipif(
+    not _pidfd_signals_process_groups(), reason="needs PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9+)"
+)
+
+
+def _never_by_number(*_args: object) -> NoReturn:
+    raise AssertionError("a verified group was signaled by number")
+
+
+@requires_pidfd_groups
+def test_kill_signals_a_child_group_through_its_pidfd(
+    tmp_path: Path, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review I3: the child's group is signaled through the pidfd that pinned its leader."""
+    run_dir = tmp_path / "run"
+    _verified_pool_run(run_dir, stand_ins)
+    monkeypatch.setattr("metaproc.runpool.kill.os.killpg", _never_by_number)
+
+    code, payload, output = _kill(run_dir)
+
+    assert code == 0, output
+    assert payload is not None and _child_statuses(payload) == ["killed"]
+    assert stand_ins.leader.wait(timeout=5) == -signal.SIGTERM
+    deadline = time.monotonic() + 5
+    while is_local_pid_alive(stand_ins.member) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not is_local_pid_alive(stand_ins.member), "the child's group was not signaled"
+
+
+@requires_pidfd_groups
+def test_a_group_whose_leader_exited_after_verification_is_not_signaled_by_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review I3: between the check and the signal, the verified group ends and its number
+    is taken by a new session leader (simulated with `getpgid`). Nothing is signaled."""
+    from metaproc.runpool.kill import signal_verified  # noqa: PLC0415 -- unit test
+
+    leader = subprocess.Popen(["sleep", "600"], start_new_session=True)
+    signaled_by_number: list[int] = []
+
+    def judge() -> TargetVerdict:
+        leader.kill()
+        leader.wait()
+        return "verified"
+
+    monkeypatch.setattr("metaproc.runpool.kill.os.getpgid", lambda pid: pid)
+    monkeypatch.setattr(
+        "metaproc.runpool.kill.os.killpg", lambda pid, _sig: signaled_by_number.append(pid)
+    )
+    try:
+        assert signal_verified(leader.pid, signal.SIGTERM, judge, group=True) == "already_exited"
+        assert signaled_by_number == []
+    finally:
+        if leader.poll() is None:
+            leader.kill()
+            leader.wait()
+
+
+def test_a_group_is_signaled_by_number_where_the_kernel_lacks_the_pidfd_flag(
+    stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented fallback for kernels before 6.9, which reject the flag with EINVAL."""
+    from metaproc.runpool.kill import signal_verified  # noqa: PLC0415 -- unit test
+
+    real = signal.pidfd_send_signal  # pyright: ignore[reportAttributeAccessIssue]
+
+    def old_kernel(pidfd: int, sig: int, siginfo: None = None, flags: int = 0) -> None:
+        if flags:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        real(pidfd, sig, siginfo, flags)
+
+    monkeypatch.setattr("metaproc.runpool.kill.signal.pidfd_send_signal", old_kernel)
+
+    status = signal_verified(stand_ins.leader.pid, signal.SIGTERM, lambda: "verified", group=True)
+
+    assert status == "killed"
+    assert stand_ins.leader.wait(timeout=5) == -signal.SIGTERM
+    deadline = time.monotonic() + 5
+    while is_local_pid_alive(stand_ins.member) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not is_local_pid_alive(stand_ins.member)
+
+
+def test_kill_signals_the_lease_owner_through_its_pidfd(
+    tmp_path: Path, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review I3: the verified lease owner is pinned and signaled through a pidfd."""
+    run_dir = tmp_path / "run"
+    lease = _write_lease(run_dir, _lease_naming(stand_ins.pool.pid))
+    real_kill = os.kill
+
+    def kill(pid: int, sig: int) -> None:
+        if pid == stand_ins.pool.pid and sig != 0:
+            raise AssertionError("the lease owner was signaled by number")
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "kill", kill)
+
+    code, payload, output = _kill(run_dir)
+
+    assert code == 0, output
+    assert payload is not None and payload["status"] == "terminated", output
+    assert stand_ins.pool.wait(timeout=5) == -signal.SIGTERM
+    assert payload["lease_cleared"] is True
+    assert not lease.exists()
+
+
+def test_kill_counts_only_the_processes_it_signaled(tmp_path: Path, stand_ins: StandIns) -> None:
+    """Review I4: an old-release status signals nothing, so the summary must not say it did."""
+    run_dir = tmp_path / "run"
+    _write(run_dir, _status(stand_ins.pool.pid, stand_ins.leader.pid, owner=None))
+
+    result = runner.invoke(app, ["kill", str(run_dir)])
+
+    assert result.exit_code == 1, result.output
+    assert "Signaled 0 of 1 processes (SIGTERM)" in result.output, result.output
+    assert "Killed:" not in result.output
+
+
+def test_kill_exits_1_when_a_signal_is_denied(
+    tmp_path: Path, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review I4: `permission_denied` exits 1 on the pool path, as it does on the lease path."""
+    run_dir = tmp_path / "run"
+    _verified_pool_run(run_dir, stand_ins)
+    monkeypatch.setattr(
+        "metaproc.runpool.kill.signal_verified", lambda *_a, **_k: "permission_denied"
+    )
+
+    code, payload, output = _kill(run_dir, "--force")
+
+    assert code == 1, output
+    assert payload is not None and payload["permission_denied"] is True
+    assert _child_statuses(payload) == ["permission_denied"]
+
+
+@pytest.mark.parametrize("pid", [2**31, 2**40])
+@pytest.mark.parametrize("named", ["pool", "child"])
+def test_kill_reports_an_out_of_range_pid_without_writing_anything(
+    tmp_path: Path, stand_ins: StandIns, named: str, pid: int
+) -> None:
+    """Review I6: no traceback, a JSON error, and no sentinel."""
+    run_dir = tmp_path / "run"
+    status = _status(
+        pid if named == "pool" else stand_ins.pool.pid,
+        pid if named == "child" else stand_ins.leader.pid,
+        owner=None,
+    )
+    _write(run_dir, status)
+
+    for args in ((), ("--force",)):
+        code, payload, output = _kill(run_dir, *args)
+        assert code == 1, output
+        assert payload is not None, output
+        assert f"names PID {pid}, which is out of range" in str(payload["error"])
+    assert not (run_dir / STATE_DIR / POOL_KILL_SENTINEL_FILE).exists()
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+
+
+def test_kill_reports_a_lease_with_an_out_of_range_pid(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    data = _lease_naming(os.getpid())
+    data["owner_pid"] = 2**31
+    lease = _write_lease(run_dir, data)
+
+    code, payload, output = _kill(run_dir, "--force")
+
+    assert code == 1, output
+    assert payload is not None and payload["status"] == "missing_owner_pid", output
+    assert "out of range" in str(payload["message"])
+    assert lease.exists()
+
+
+def test_kill_reports_a_state_dir_it_cannot_write(
+    tmp_path: Path, stand_ins: StandIns, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review I6: a caller who cannot write `.state/` gets an error, in JSON too."""
+    from metaproc.runpool.kill import RunDirectory  # noqa: PLC0415 -- patched below
+
+    run_dir = tmp_path / "run"
+    _verified_pool_run(run_dir, stand_ins)
+
+    def denied(self: RunDirectory, name: str, content: str) -> Path:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self.path / name))
+
+    monkeypatch.setattr(RunDirectory, "write_state_file", denied)
+
+    code, payload, output = _kill(run_dir)
+
+    assert code == 1, output
+    assert payload is not None, output
+    assert "Cannot write the kill sentinel" in str(payload["error"])
+    assert "Nothing was signaled" in str(payload["error"])
+    assert stand_ins.alive() == {"pool": True, "leader": True, "member": True}
+
+
+def test_kill_reports_a_run_directory_it_cannot_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(_run_dir: Path) -> int:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(tmp_path))
+
+    monkeypatch.setattr("metaproc.runpool.kill.open_run_dir", denied)
+
+    code, payload, output = _kill(tmp_path)
+
+    assert code == 1, output
+    assert payload is not None and str(payload["error"]).startswith("Permission denied"), output
+
+
+def test_kill_force_stops_the_verified_children_of_a_dead_pool(
+    tmp_path: Path, stand_ins: StandIns
+) -> None:
+    """Review I7: children run in their own sessions, so they outlive a SIGKILLed pool."""
+    run_dir = tmp_path / "run"
+    _verified_pool_run(run_dir, stand_ins)
+    stand_ins.pool.kill()
+    stand_ins.pool.wait()
+
+    code, _payload, output = _kill(run_dir)
+
+    assert code == 1, output
+    assert "is not running; its status lists 1 running processes" in output, output
+    assert "--force" in output
+    alive = stand_ins.alive()
+    assert alive["leader"] and alive["member"]
+
+    code, payload, output = _kill(run_dir, "--force")
+
+    assert code == 0, output
+    assert payload is not None
+    assert payload["pool_signal"] == "already_exited"
+    assert _child_statuses(payload) == ["killed"]
+    assert stand_ins.leader.wait(timeout=5) == -signal.SIGKILL
+    deadline = time.monotonic() + 5
+    while is_local_pid_alive(stand_ins.member) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not is_local_pid_alive(stand_ins.member)
+
+
+def test_kill_force_leaves_the_children_of_a_dead_pool_from_an_earlier_release(
+    tmp_path: Path, stand_ins: StandIns
+) -> None:
+    """A status without the pool's scope cannot vouch for its children's PIDs."""
+    run_dir = tmp_path / "run"
+    _write(run_dir, _status(_dead_pid(), stand_ins.leader.pid, owner=None))
+
+    code, _payload, output = _kill(run_dir, "--force")
+
+    assert code == 1, output
+    assert "not running" in output, output
+    assert stand_ins.alive()["leader"] and stand_ins.alive()["member"]

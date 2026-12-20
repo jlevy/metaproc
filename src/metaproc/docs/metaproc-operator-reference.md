@@ -454,10 +454,11 @@ Admission runs through a disk-backed semaphore under
 `~/.metaproc/runpool/host-slots/<namespace>/`, where each slot is staged with a
 `lease.json` naming the owning process and claimed by one atomic `os.rename` syscall.
 Standalone pools acquire slots inside RunPool and propagate an admission timeout or
-error. Under `run-process`, agent leaves acquire an outer scalar-path gate before
-submitting to the run-owned pool.
-This path fails open after a 60-second wait: it logs the failure, records
-`host_admission_denied` with `decision: bypass` and `waited_s`, and launches without a
+error. Under local `run-process`, the run-owned pool takes an agent leaf’s slot itself,
+once it admits the leaf’s process and just before launch, so a slot is held only while
+an agent runs; an agent leaf without a run-owned pool takes a scalar-path gate instead.
+Both of these paths fail open after a 60-second wait: they log the failure, record
+`host_admission_denied` with `decision: bypass` and `waited_s`, and launch without a
 slot, including when the leaf belongs to a mapped step.
 Count waits and ungoverned launches with
 `metaproc pool events <run-dir> --type host_admission_denied --summary`.
@@ -1589,22 +1590,29 @@ uv run metaproc kill <run-dir>
 
 Either way it signals only a process it can verify: the record (`runpool-status.yaml` or
 the orchestrator lease) must name this host, machine, boot and PID and time namespaces,
-and the process that now holds the PID must have started when the record says.
-A PID that now names a newer process, or that no process has any more, is reported as
-`already_exited` with nothing signaled (a lease is then cleared).
+and the process that now holds the PID must have started when the record says (a lease
+written by v0.7.0 records no start and is signaled by PID). A PID that now names a newer
+process, or that no process has any more, is reported as `already_exited` with nothing
+signaled (a lease is then cleared, if it has a token).
 A pool on another host or boot is refused with nothing signaled.
 A process whose start cannot be verified is reported as `unverified_owner` with nothing
 signaled; this includes every process named by a `runpool-status.yaml` from an earlier
 release, which recorded no starts.
 A process running as a different user from the owner of the record that names it is
 reported as `foreign_owner` with nothing signaled.
-The command exits 1 when it left a process unsignaled for either reason.
+A record that names a PID out of range for a process ID is refused with nothing
+signaled. The command exits 1 when it left a process unsignaled for either reason, or
+when the operating system refused a signal (`permission_denied`).
 
 Who may write a run directory decides what `metaproc kill` acts on.
 Only the run’s owner, the user its orchestrator runs as, should be able to write the run
-directory and its `.state/`. `metaproc kill` refuses a `.state/`, status file or lease
-that is a symbolic link, and, without `--force`, a status file or lease owned by a user
-other than the run directory’s owner.
+directory and its `.state/`. On the way to the run directory, `metaproc kill` follows
+only symbolic links that root or the user running it owns; it refuses a link that anyone
+else owns, since whoever owns the link chooses which run it names, so name the run
+directory itself. Inside the run, it refuses a `.state/`, status file or lease that is a
+symbolic link, and, without `--force`, a status file or lease owned by a user other than
+the run directory’s owner.
+It clears a lease only through the `.state/` it opened.
 Run as root on another user’s run, it then signals only processes that run as that user.
 
 Useful options:
@@ -1612,8 +1620,11 @@ Useful options:
 - `--drain` stops new pool launches and lets active workers finish
 - `--force` escalates to `SIGKILL`, and also signals an `unverified_owner` or
   `foreign_owner` and acts on records that another user wrote; check the processes and
-  the records first. It never signals a PID that a newer process holds, or a pool on
-  another host or boot
+  the records first. It never signals a PID that a newer process holds when the record
+  has a start to compare, or a pool whose status names another host or boot.
+  A status from an earlier release has neither, so check its PIDs before using
+  `--force`. When the pool process is gone but its status, written on this host and
+  boot, lists running workers, `--force` also stops them, with the same checks
 - `--variant <name>` limits a pool stop to matching worker labels
 - `--format json` returns a machine-readable result
 

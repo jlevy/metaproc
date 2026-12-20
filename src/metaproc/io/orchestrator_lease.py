@@ -23,9 +23,11 @@ split-brain.
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import secrets
+import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -34,7 +36,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
-from frontmatter_format import read_yaml_file, to_yaml_string
+from frontmatter_format import from_yaml_string, read_yaml_file, to_yaml_string
 from strif import LockTimeoutError, atomic_write_text, mkdir_lock
 
 from metaproc.errors import CLIError
@@ -56,6 +58,10 @@ HEARTBEAT_INTERVAL_S = 30
 STALE_THRESHOLD_S = 120  # 4x heartbeat — generous for NFS latency
 LEASE_LOCK_TIMEOUT_S = 5.0
 LEASE_LOCK_RETRY_S = 0.05
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 _owned_lease_tokens: dict[Path, str] = {}
 _owned_lease_tokens_lock = threading.Lock()
@@ -267,6 +273,57 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
     return True
 
 
+def clear_orchestrator_lease_in(
+    run_dir: Path, state_fd: int, state_dir: Path, *, owner_token: str
+) -> bool:
+    """Remove *run_dir*'s lease through its opened ``.state/`` if it still carries *owner_token*.
+
+    ``metaproc kill`` uses this on runs that another user may be able to write. Every
+    operation on the lease file goes through *state_fd*, so a ``.state`` swapped for a
+    link after it was opened cannot point the removal at another run's lease.
+    *state_dir* names the same directory for the lease lock: ``/proc/self/fd/<state_fd>``
+    on Linux, which follows the opened directory too. Under that lock, the lease is read
+    without following links, its token is compared, and the same file (by device and
+    inode) is unlinked. A lease without a token is never removed.
+    """
+    if not owner_token:
+        return False
+    lock_path = (state_dir / ORCHESTRATOR_LEASE_FILE).with_suffix(".lock")
+    with _LeaseWriteLock(run_dir, lock_path=lock_path):
+        try:
+            fd = os.open(
+                ORCHESTRATOR_LEASE_FILE,
+                os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                dir_fd=state_fd,
+            )
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno in {errno.ELOOP, errno.EMLINK}:  # a link: not a lease to clear
+                return False
+            raise
+        try:
+            read = os.fstat(fd)
+            if not stat.S_ISREG(read.st_mode):
+                return False
+            with os.fdopen(os.dup(fd), "rb") as handle:
+                raw = handle.read()
+        finally:
+            os.close(fd)
+        try:
+            lease = from_yaml_string(raw.decode("utf-8"))
+        except Exception:
+            log.debug("Not clearing an unreadable orchestrator lease", exc_info=True)
+            return False
+        if not isinstance(lease, dict) or lease.get("owner_token") != owner_token:
+            return False
+        current = os.stat(ORCHESTRATOR_LEASE_FILE, dir_fd=state_fd, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (read.st_dev, read.st_ino):
+            return False
+        os.unlink(ORCHESTRATOR_LEASE_FILE, dir_fd=state_fd)
+    return True
+
+
 def _can_take_over(
     lease: dict[str, object],
     *,
@@ -369,8 +426,8 @@ class _LeaseWriteLock:
     exception propagates.
     """
 
-    def __init__(self, run_dir: Path) -> None:
-        self._path = _lease_lock_path(run_dir)
+    def __init__(self, run_dir: Path, *, lock_path: Path | None = None) -> None:
+        self._path = _lease_lock_path(run_dir) if lock_path is None else lock_path
         self._held = contextlib.ExitStack()
 
     @property

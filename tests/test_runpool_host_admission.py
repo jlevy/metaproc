@@ -2677,18 +2677,64 @@ def test_gates_that_share_pending_releases_retry_one_set(tmp_path: Path) -> None
     holder = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, acquire_timeout_s=0.2)
     lease = asyncio.run(holder.acquire(label="held", pool_id="p"))
     holder.defer_release(lease)
-    joiner = HostAdmissionGate(root_dir=tmp_path / "slots", limit=1, acquire_timeout_s=0.2)
-    joiner.share_pending_releases(holder)
+    joiner = HostAdmissionGate(
+        root_dir=tmp_path / "slots",
+        limit=1,
+        acquire_timeout_s=0.2,
+        pending_releases=holder.pending_releases,
+    )
     assert joiner.pending_release_count == holder.pending_release_count == 1
     assert joiner.retry_pending_releases() is True
     assert holder.pending_release_count == 0
     assert not lease.slot_dir.exists()
 
-    elsewhere = HostAdmissionGate(
-        root_dir=tmp_path / "slots", namespace="other", limit=1, acquire_timeout_s=0.2
-    )
     with pytest.raises(ValueError, match="one namespace"):
-        elsewhere.share_pending_releases(holder)
+        HostAdmissionGate(
+            root_dir=tmp_path / "slots",
+            namespace="other",
+            limit=1,
+            acquire_timeout_s=0.2,
+            pending_releases=holder.pending_releases,
+        )
+
+
+def test_a_set_shared_by_a_chain_of_gates_stays_one_set(tmp_path: Path) -> None:
+    """Review H1: a gate keeps the set it was created with, so sharing is transitive.
+
+    Each gate is created from the one before it, and a release that the first defers,
+    including while later gates are being created from another thread, is retried by
+    the last.
+    """
+    slots = tmp_path / "slots"
+    first = HostAdmissionGate(root_dir=slots, limit=1, acquire_timeout_s=0.2)
+    lease = asyncio.run(first.acquire(label="held", pool_id="p"))
+    stop = threading.Event()
+
+    def defer_repeatedly() -> None:
+        while not stop.is_set():
+            first.defer_release(lease)
+
+    deferrer = threading.Thread(target=defer_repeatedly)
+    deferrer.start()
+    try:
+        chain = [first]
+        for _ in range(50):
+            chain.append(
+                HostAdmissionGate(
+                    root_dir=slots,
+                    limit=1,
+                    acquire_timeout_s=0.2,
+                    pending_releases=chain[-1].pending_releases,
+                )
+            )
+    finally:
+        stop.set()
+        deferrer.join()
+    assert {gate.pending_release_count for gate in chain} == {1}
+    assert all(gate.pending_releases is first.pending_releases for gate in chain)
+    assert chain[-1].retry_pending_releases() is True
+    assert {gate.pending_release_count for gate in chain} == {0}
+    assert not lease.slot_dir.exists()
 
 
 @pytest.mark.skipif(not ha._PINNED_DIR_HANDLES, reason="POSIX pinned-handle protocol")

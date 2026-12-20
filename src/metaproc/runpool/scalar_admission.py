@@ -129,29 +129,33 @@ async def admitted_launch(
             gate.defer_release(lease)
 
 
-# One gate per namespace directory whose set of releases to finish every scalar gate in
-# that namespace shares (`HostAdmissionGate.share_pending_releases`). A slot held only by
-# such a lease reads as alive, so every admission that waits must retry it: a fault that
-# clears during a wait must not cost the whole timeout.
+# The first scalar gate of each namespace directory. Every later scalar gate in that
+# namespace is created with the first one's set of releases to finish
+# (`HostAdmissionGate(..., pending_releases=...)`). A slot held only by such a lease
+# reads as alive, so every admission that waits must retry it: a fault that clears
+# during a wait must not cost the whole timeout.
 _scalar_release_sets: dict[Path, HostAdmissionGate] = {}
 _scalar_release_sets_lock = threading.Lock()
 
 
 def _scalar_gate(*, root_dir: Path | None, namespace: str, limit: int) -> HostAdmissionGate:
-    """Return a gate for one scalar admission that shares its namespace's pending releases.
+    """Return a gate for one scalar admission, created with its namespace's shared set.
 
     Releases left pending in other namespaces are retried once here.
     """
-    gate = HostAdmissionGate(
-        root_dir=root_dir,
-        namespace=namespace,
-        limit=limit,
-        acquire_timeout_s=SCALAR_ACQUIRE_TIMEOUT_S,
-    )
+    namespace_dir = HostAdmissionGate.namespace_dir_for(root_dir, namespace)
     with _scalar_release_sets_lock:
-        shared = _scalar_release_sets.setdefault(gate.namespace_dir, gate)
+        first = _scalar_release_sets.get(namespace_dir)
+        gate = HostAdmissionGate(
+            root_dir=root_dir,
+            namespace=namespace,
+            limit=limit,
+            acquire_timeout_s=SCALAR_ACQUIRE_TIMEOUT_S,
+            pending_releases=None if first is None else first.pending_releases,
+        )
+        if first is None:
+            _scalar_release_sets[gate.namespace_dir] = gate
         others = [g for d, g in _scalar_release_sets.items() if d != gate.namespace_dir]
-    gate.share_pending_releases(shared)
     for other in others:
         if other.pending_release_count:
             other.retry_pending_releases()

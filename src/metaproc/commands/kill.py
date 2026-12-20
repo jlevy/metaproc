@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
+import logging
 import signal as signal_mod
 import sys
 import time
@@ -12,11 +12,13 @@ from pathlib import Path
 from typing import Any
 
 import typer
+from strif import LockLostError
 
 from metaproc.cli import app, get_output
 from metaproc.io.orchestrator_lease import (
     LEASE_SCHEMA_VERSION,
     clear_orchestrator_lease,
+    clear_orchestrator_lease_in,
 )
 from metaproc.io.process_liveness import (
     is_local_pid_alive,
@@ -29,12 +31,17 @@ from metaproc.io.process_liveness import (
 from metaproc.output import OutputFormat, terminal_safe
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE
 from metaproc.runpool.kill import (
+    MAX_PID,
     KillResult,
     RunDirectory,
+    TargetVerdict,
     UntrustedRunRecordError,
     kill_pool,
     process_real_uid,
+    signal_verified,
 )
+
+log = logging.getLogger(__name__)
 
 _FORCE_HINT = (
     "Check the processes listed as unverified_owner or foreign_owner, then rerun with "
@@ -50,12 +57,14 @@ def _format_text(result: KillResult) -> str:
     lines.append(f"Kill requested at {result.requested_at:%Y-%m-%d %H:%M:%S}")
     lines.append("")
 
-    killed_count = len(result.killed_processes)
     if result.drain:
         lines.append(f"  Drain mode: {result.drained_pending} pending items will not be launched")
         lines.append("  Running processes left to finish naturally.")
     else:
-        lines.append(f"  Killed: {killed_count} processes ({result.signal_sent})")
+        lines.append(
+            f"  Signaled {result.signaled_count} of {len(result.killed_processes)} processes "
+            f"({result.signal_sent})"
+        )
         if result.drained_pending > 0:
             lines.append(
                 f"  Drained: {result.drained_pending} pending items (will not be launched)"
@@ -85,6 +94,7 @@ def _format_json(result: KillResult) -> dict[str, object]:
     d["requested_at"] = result.requested_at.isoformat()
     d["scope"] = "pool"
     d["left_unsignaled"] = result.left_unsignaled
+    d["permission_denied"] = result.permission_denied
     return d
 
 
@@ -164,15 +174,23 @@ def _kill_lease_owner(
                 "host, machine, boot session, PID namespace, or time namespace."
             ),
         }
-    if owner_pid is None:
+    if owner_pid is None or owner_pid > MAX_PID:
         return {
             "scope": "orchestrator",
             "status": "missing_owner_pid",
             "owner_host": owner_host,
-            "owner_pid": None,
+            "owner_pid": owner_pid,
             "signal_sent": effective_sig,
             "lease_cleared": False,
-            "message": "No local runpool exists, and the orchestrator lease has no PID.",
+            "message": (
+                "No local runpool exists, and the orchestrator lease has no PID."
+                if owner_pid is None
+                else (
+                    f"No local runpool exists, and the orchestrator lease names PID "
+                    f"{owner_pid}, which is out of range for a process ID. Nothing was "
+                    "signaled."
+                )
+            ),
         }
 
     # Signal only a process whose recorded start identity is verified. `start_ticks` does
@@ -199,7 +217,7 @@ def _kill_lease_owner(
             "lease_cleared": lease_cleared,
             "message": (
                 "Orchestrator PID was recycled by a newer process; skipped signaling and "
-                "cleared the stale lease."
+                + ("cleared the stale lease." if lease_cleared else _LEASE_KEPT)
             ),
         }
     if identity is None and not force and not is_local_pid_alive(owner_pid):
@@ -215,7 +233,8 @@ def _kill_lease_owner(
             "lease_cleared": lease_cleared,
             "message": (
                 f"No process has PID {owner_pid}: the orchestrator already exited. "
-                "Nothing was signaled, and its stale lease was cleared."
+                "Nothing was signaled, and "
+                + ("its stale lease was cleared." if lease_cleared else _LEASE_KEPT)
             ),
         }
     if identity is None and not force:
@@ -249,7 +268,22 @@ def _kill_lease_owner(
         }
 
     os_sig = signal_mod.SIGKILL if force else _parse_signal(effective_sig)
-    status = _send_signal(owner_pid, os_sig)
+
+    def judge() -> TargetVerdict:
+        # Run after the PID is pinned: the pinned process must still be the one judged.
+        again = process_identity_matches(
+            owner_pid,
+            create_time=owner_create_time,
+            start_ticks=owner_start_ticks,
+            require_evidence=owner_create_time is not None or owner_start_ticks is not None,
+        )
+        if again is False or not is_local_pid_alive(owner_pid):
+            return "already_exited"
+        return "verified"
+
+    status = signal_verified(owner_pid, os_sig, judge, group=False)
+    if status == "killed":
+        status = "signaled"
     if status == "signaled":
         status = _wait_for_exit(
             owner_pid, create_time=owner_create_time, start_ticks=owner_start_ticks
@@ -267,11 +301,33 @@ def _kill_lease_owner(
     }
 
 
+_LEASE_KEPT = "left the lease in place: it has no token, or it changed or moved since it was read."
+
+
 def _clear_lease(run: RunDirectory, owner_token: str) -> bool:
-    """Clear the lease by its token, unless ``.state/`` was replaced since it was read."""
-    if not run.state_dir_unchanged():
+    """Clear the lease that was judged, by its token, in the ``.state/`` that was opened.
+
+    A lease without a token is left in place. Where ``.state/`` cannot be held open (no
+    ``dir_fd`` support), the lease is cleared by path only while ``<run>/.state`` still
+    names the directory it was read from.
+    """
+    if not owner_token:
         return False
-    return clear_orchestrator_lease(run.path, owner_token=owner_token or None)
+    try:
+        handle = run.state_dir_handle()
+        if handle is not None:
+            state_fd, state_dir = handle
+            return clear_orchestrator_lease_in(
+                run.path, state_fd, state_dir, owner_token=owner_token
+            )
+        if run.opened_by_fd or not run.state_dir_unchanged():
+            return False
+        return clear_orchestrator_lease(run.path, owner_token=owner_token)
+    except (OSError, LockLostError) as exc:
+        # strif reports the lease lock lost when the path it was taken by no longer
+        # names it, as when `.state` is swapped where the lock is taken by path.
+        log.warning("Could not clear the orchestrator lease in %s: %s", run.path, exc)
+        return False
 
 
 def _parse_pid(value: Any) -> int | None:
@@ -287,16 +343,6 @@ def _parse_signal(value: str) -> signal_mod.Signals:
         return signal_mod.Signals[value]
     except KeyError:
         raise ValueError("Signal must be SIGTERM or SIGKILL") from None
-
-
-def _send_signal(pid: int, sig: signal_mod.Signals) -> str:
-    try:
-        os.kill(pid, sig)
-    except ProcessLookupError:
-        return "already_exited"
-    except PermissionError:
-        return "permission_denied"
-    return "signaled"
 
 
 def _wait_for_exit(
@@ -359,7 +405,7 @@ def kill(
         error: Exception = pool_error
         try:
             orchestrator_result = _kill_local_orchestrator(run_dir, sig=signal, force=force)
-        except (ValueError, UntrustedRunRecordError) as orchestrator_error:
+        except (ValueError, UntrustedRunRecordError, OSError) as orchestrator_error:
             orchestrator_result = None
             error = orchestrator_error
         if orchestrator_result is not None:
@@ -378,18 +424,10 @@ def kill(
             }:
                 raise SystemExit(1) from None
             return
-        if use_json:
-            json.dump({"error": str(error)}, sys.stdout)
-            sys.stdout.write("\n")
-        else:
-            out.error(str(error))
+        _report_error(error, use_json=use_json)
         raise SystemExit(1) from error
-    except RuntimeError as e:
-        if use_json:
-            json.dump({"error": str(e)}, sys.stdout)
-            sys.stdout.write("\n")
-        else:
-            out.error(str(e))
+    except (RuntimeError, OSError) as e:
+        _report_error(e, use_json=use_json)
         raise SystemExit(1) from e
 
     if use_json:
@@ -397,5 +435,23 @@ def kill(
         sys.stdout.write("\n")
     else:
         out.data(_format_text(result))
-    if result.left_unsignaled:
+    if result.left_unsignaled or result.permission_denied:
         raise SystemExit(1)
+
+
+def _error_text(error: Exception) -> str:
+    """Describe *error* in one line; an ``OSError`` without a message of its own is
+    described by its reason and path, so none ends ``metaproc kill`` in a traceback."""
+    if isinstance(error, OSError) and error.strerror and not isinstance(error, FileNotFoundError):
+        path = f": {terminal_safe(error.filename)}" if error.filename is not None else ""
+        return f"{error.strerror}{path}"
+    return str(error)
+
+
+def _report_error(error: Exception, *, use_json: bool) -> None:
+    message = _error_text(error)
+    if use_json:
+        json.dump({"error": message}, sys.stdout)
+        sys.stdout.write("\n")
+    else:
+        get_output().error(message)

@@ -121,7 +121,16 @@ development series.
   a symbolic link, and, without `--force`, a status file or lease owned by a user other
   than the run directory’s owner, or a process (reported as `foreign_owner`, exit 1)
   that runs as a user other than the record’s owner.
-  Control characters in recorded host names and labels are printed escaped.
+  On the way to the run directory it follows only symbolic links that root or the caller
+  owns, and it clears a lease only through the `.state/` it opened, and only a lease
+  with a token. On Linux it signals a verified process, its process group and the lease
+  owner through a pidfd.
+  Its summary counts only the processes it signaled, and it exits 1 when a signal is
+  refused (`permission_denied`). With `--force`, it also stops the verified workers of a
+  pool process that is gone.
+  A record that names an out-of-range PID, or a `.state/` that cannot be written, is
+  reported as an error, also in JSON. Control characters in recorded host names and
+  labels are printed escaped.
   See [Stopping Runs](src/metaproc/docs/metaproc-operator-reference.md#stopping-runs).
 
 ### Fixed
