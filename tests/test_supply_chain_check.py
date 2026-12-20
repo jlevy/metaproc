@@ -76,7 +76,7 @@ source = {{ editable = "." }}
 name = "strif"
 source = {{ {source} }}
 """
-_SHA = "3f0d18987d53fea554525a19c72af4ced50eea36"
+_SHA = "1e8555e365b7ab6d8020053a06229a0e16dad9ad"
 
 
 def _uv_source_errors(tmp_path: Path, *, marker: str, git: bool) -> list[str]:
@@ -163,8 +163,8 @@ def test_a_registry_other_than_pypi_fails(tmp_path: Path, registry: str) -> None
             'git = "https://github.com/jlevy/strif?tag=v4.0.0rc1#' + _SHA + '"',
         ),
         (
-            '{ git = "https://github.com/jlevy/strif", rev = "3f0d189" }',
-            'git = "https://github.com/jlevy/strif?rev=3f0d189#' + _SHA + '"',
+            '{ git = "https://github.com/jlevy/strif", rev = "1e8555e" }',
+            'git = "https://github.com/jlevy/strif?rev=1e8555e#' + _SHA + '"',
         ),
         (
             '{ git = "https://github.com/jlevy/strif", rev = "' + _SHA + '", subdirectory = "x" }',

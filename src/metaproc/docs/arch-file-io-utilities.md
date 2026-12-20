@@ -177,7 +177,7 @@ token, host, PID, boot and a keyed hash of its machine ID) in a sibling
 `.<name>.locktmp/` directory and publishes it to the lock path with one `os.rename`. A
 release or a dead-owner reclaim moves the lock aside first, so a normal release leaves
 nothing behind. The
-[strif reference](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md)
+[strif reference](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md)
 specifies the format, the protocol, the liveness rules and operator recovery.
 
 | Lock | Location | Parent created on demand | Wait before `LockTimeoutError` |
@@ -192,7 +192,7 @@ specifies the format, the protocol, the liveness rules and operator recovery.
 
 The processes that share a lock location must run as one user, or as one group as strif
 describes (umask `002` on a setgid, non-sticky parent; strif’s
-[Same-user participants](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#operational-boundaries-and-non-goals)),
+[Same-user participants](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#operational-boundaries-and-non-goals)),
 and nothing else may write there: a lock directory’s contents decide what a waiter
 reclaims and what an operator releases.
 
@@ -217,13 +217,13 @@ Metaproc records it in leases and host slots and judges them by the same rule.
 A holder recorded under the reader’s own ID in another boot or PID namespace is then
 dead. The setting is a promise that at most one live run uses the ID at a time; read
 strif’s
-[Instance IDs](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)
+[Instance IDs](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)
 contract, and its safe and unsafe sources, before setting it, and see the operator
 reference (Instance IDs) for how.
 Unset, the default, keeps the stricter rule.
 Child processes inherit the variable, and one started in another PID namespace would
 take this run’s live locks (strif’s
-[“The variable is inherited”](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)),
+[“The variable is inherited”](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)),
 so Metaproc does not pass it to the agents it launches, whose tools may run in their own
 PID namespace.
 
@@ -235,7 +235,7 @@ reclaimed, which a retry usually fixes) or `invalid` (not a valid lock).
 A timeout bounds one wait and never expires a lock: a holder that cannot be proven dead
 keeps it until an operator releases it or a process with its instance ID reclaims it
 (strif’s
-[Choosing Timeouts](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#choosing-timeouts)).
+[Choosing Timeouts](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#choosing-timeouts)).
 When a `with mkdir_lock(...)` block exits normally but the lock was released or
 reclaimed by another process meanwhile, the block raises `LockLostError`, since the
 critical section may not have been exclusive; a release that fails raises `OSError`. The
@@ -393,7 +393,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif) and its
-  [directory lock reference](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md)
+  [directory lock reference](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

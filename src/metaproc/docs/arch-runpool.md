@@ -480,7 +480,7 @@ whose resolved limit differs.
 No daemon is required; a later acquisition reclaims a slot once its owner and its
 recorded child are proven dead.
 Host slots, orchestrator leases, and directory locks judge an owner by one rule, the one
-strif’s `dir_lock` applies to the owners of its locks:
+strif’s `mkdir_locking` applies to the owners of its locks:
 
 - **Current boot.** An owner is probed by PID and start time only when its record names
   this host name, machine id, boot-session id, Linux PID namespace, and Linux time
@@ -507,7 +507,7 @@ strif’s `dir_lock` applies to the owners of its locks:
   A record under the reader’s own id is judged without its host name and machine id, and
   is dead without a probe when it names another exact boot-session id or another PID
   namespace: an earlier run of the reader’s instance, which by strif’s
-  [Instance IDs](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)
+  [Instance IDs](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)
   contract has ended. Without that id on both sides, the rules above apply.
   The field is optional within the record formats: a version that predates it ignores it
   and judges the record by host name and machine id, which fails closed.
@@ -612,7 +612,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable mutex is strif’s `mkdir_lock` (`mkdir_lock/v1.0`: a directory holding
 `lock_info.json`, with fail-closed dead-owner reclaim; see the
-[strif reference](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md)).
+[strif reference](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

@@ -6,7 +6,7 @@ cannot see is confirmed with ``os.kill(pid, 0)``, because ``/proc`` can hide ano
 user's live process (``hidepid=2``). Windows never uses ``os.kill(pid, 0)``: CPython
 maps signal ``0`` to ``CTRL_C_EVENT`` there.
 
-The rule is the one strif's ``dir_lock`` applies to lock owners (``mkdir_lock/v1.0``,
+The rule is the one strif's ``mkdir_locking`` applies to lock owners (``mkdir_lock/v1.0``,
 rule 6 of its reference), so locks, orchestrator leases, and host slots judge one
 owner the same way:
 
@@ -42,7 +42,7 @@ records and platforms that have no clock-independent value.
 
 The machine id is never recorded raw (``machine-id(5)`` asks applications not to
 expose it): records hold the first 32 hex digits of HMAC-SHA256 keyed by the
-platform identifier, the same derivation as strif's ``dir_lock``.
+platform identifier, the same derivation as strif's ``mkdir_locking``.
 
 Records written by metaproc v0.7.0 carry none of the scope fields. Callers probe
 them leniently (``require_*=False``), as v0.7.0 did, by PID and wall-clock start time.
@@ -98,7 +98,7 @@ _LINUX_TIMENS_PATH = "/proc/self/ns/time"
 _LINUX_SELF_STATUS_PATH = "/proc/self/status"
 # The recorded machine id: an application-specific keyed hash of the platform's machine
 # identifier, never the identifier itself (the construction of systemd's
-# sd_id128_get_machine_app_specific). The key and message are strif's `dir_lock` ones, so
+# sd_id128_get_machine_app_specific). The key and message are strif's `mkdir_locking` ones, so
 # a lease, a slot, and a strif lock written on one machine record the same value.
 _MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
 _MACHINE_ID_HEX_CHARS = 32
@@ -347,7 +347,7 @@ def _judging_instance_id() -> str | None:
 def _validate_instance_id(value: str) -> str:
     """Return *value* if strif would record it as an instance id, else raise ``ValueError``.
 
-    strif's rule (``strif.dir_lock._resolve_instance_id``): 1 to 255 code points with no
+    strif's rule (``strif.mkdir_locking._resolve_instance_id``): 1 to 255 code points with no
     C0 or C1 control, DEL, surrogate, line or paragraph separator, or bidirectional
     formatting control; not blank (empty after ``str.strip()``); and no unexpanded
     ``$(NAME)`` or ``${NAME}`` reference, which a template leaves when its variable is
@@ -503,7 +503,7 @@ def is_previous_boot_of_local_machine(
     kernel boot ids (:func:`_is_exact_boot_id`) that differ. ``boot:<int>`` fallback ids
     are derived from the wall clock, so a mismatch between them proves nothing, and a
     boot id written in another form may name this very boot. This is strif
-    ``dir_lock``'s earlier-boot rule (rule 6.2).
+    ``mkdir_locking``'s earlier-boot rule (rule 6.2).
 
     Containers started from one image share a machine id, and a container recreated
     after a reboot can show the same PID namespace inode, so a record from any PID
@@ -538,7 +538,7 @@ def _is_earlier_run_of_this_instance(*, boot_id: str | None, pidns: str | None) 
     contract the processes holding one id at the same time share one boot and one PID
     namespace, so a holder outside ours belongs to a run that is over. Host name and
     machine id are not compared: a pod can come back on another node. This is strif
-    ``dir_lock``'s instance-id branch of rule 6.2.
+    ``mkdir_locking``'s instance-id branch of rule 6.2.
     """
     current_boot = local_boot_id()
     if (

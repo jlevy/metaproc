@@ -6,7 +6,7 @@ same rule. Equal recorded fields do not give equal verdicts (review A3 on #141),
 tests feed one owner record to both and assert one verdict.
 
 strif has no public probe over an owner record yet (strif-3l22), so this module, and only
-this module, calls its private ``strif.dir_lock._probe_owner_liveness``, and its private
+this module, calls its private ``strif.mkdir_locking._probe_owner_liveness``, and its private
 ``_resolve_instance_id`` to check that metaproc reads ``STRIF_LOCK_INSTANCE_ID`` by the
 same rule. The records are strif's own: written by a real lock, then varied one field at
 a time.
@@ -25,8 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from strif import LOCK_INFO_FILE_NAME, LOCK_INSTANCE_ID_ENV, mkdir_lock
-from strif import dir_lock as strif_dir_lock
+from strif import LOCK_INFO_FILE_NAME, LOCK_INSTANCE_ID_ENV, mkdir_lock, mkdir_locking
 
 from metaproc.io import process_liveness as pl
 from metaproc.io.process_liveness import probe_process_liveness
@@ -66,8 +65,8 @@ def _verdicts(owner: Owner) -> tuple[Verdict, Verdict]:
 
     Each reader's own instance id is the one ``STRIF_LOCK_INSTANCE_ID`` gives it.
     """
-    reader_instance_id = strif_dir_lock._resolve_instance_id(None)  # pyright: ignore[reportPrivateUsage]
-    lock_verdict = strif_dir_lock._probe_owner_liveness(  # pyright: ignore[reportPrivateUsage]
+    reader_instance_id = mkdir_locking._resolve_instance_id(None)  # pyright: ignore[reportPrivateUsage]
+    lock_verdict = mkdir_locking._probe_owner_liveness(  # pyright: ignore[reportPrivateUsage]
         dict(owner), instance_id=reader_instance_id
     )
     # The host-slot form: every scope field required, an earlier boot or run proves death.
@@ -195,11 +194,11 @@ def _same_local_scope(
 ) -> None:
     """Give strif and metaproc the same local host, machine id, boot and PID namespace."""
     monkeypatch.setattr("platform.node", lambda: host)
-    monkeypatch.setattr(strif_dir_lock, "_local_machine_id", lambda: machine_id)
+    monkeypatch.setattr(mkdir_locking, "_local_machine_id", lambda: machine_id)
     monkeypatch.setattr(pl, "local_machine_id", lambda: machine_id)
-    monkeypatch.setattr(strif_dir_lock, "_local_boot_id", lambda: boot_id)
+    monkeypatch.setattr(mkdir_locking, "_local_boot_id", lambda: boot_id)
     monkeypatch.setattr(pl, "local_boot_id", lambda: boot_id)
-    monkeypatch.setattr(strif_dir_lock, "_local_pidns", lambda **_kw: pidns)
+    monkeypatch.setattr(mkdir_locking, "_local_pidns", lambda **_kw: pidns)
     monkeypatch.setattr(pl, "local_pidns", lambda: pidns)
 
 
@@ -462,7 +461,7 @@ def test_instance_id_setting_is_read_by_one_rule(
             assert LOCK_INSTANCE_ID_ENV in str(exc)
             return ValueError
 
-    strif_outcome = outcome(lambda: strif_dir_lock._resolve_instance_id(None))  # pyright: ignore[reportPrivateUsage]
+    strif_outcome = outcome(lambda: mkdir_locking._resolve_instance_id(None))  # pyright: ignore[reportPrivateUsage]
     assert (strif_outcome, outcome(pl.local_instance_id)) == (expected, expected)
 
 
@@ -556,13 +555,13 @@ _HIDEPID_READER_SCRIPT = textwrap.dedent(
     """
     import json, os, sys
     from pathlib import Path
-    from strif import dir_lock
+    from strif import mkdir_locking
     from metaproc.io.process_liveness import probe_process_liveness
     holder, lock_path = int(sys.argv[1]), Path(sys.argv[2])
     os.setgroups([]); os.setgid(65534); os.setuid(65534)
     owner = json.loads((lock_path / "lock_info.json").read_text())["owner"]
     print("hidden" if not os.path.exists(f"/proc/{holder}") else "visible")
-    print(dir_lock._probe_owner_liveness(owner, instance_id=None))
+    print(mkdir_locking._probe_owner_liveness(owner, instance_id=None))
     print(
         probe_process_liveness(
             pid=owner["pid"], host=owner["host"], machine_id=owner["machine_id"],

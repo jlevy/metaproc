@@ -38,7 +38,7 @@ development series.
   reclaimed as an earlier run’s; an orchestrator lease from such a run is still taken
   over only once its heartbeat has expired.
   Read strif’s
-  [Instance IDs](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)
+  [Instance IDs](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)
   contract first: if two live runs share an id, one can take the other’s locks.
   Unset keeps the stricter default, and a blank value or an unexpanded `$(NAME)`
   reference fails with `ValueError` before anything is written; `metaproc status`,

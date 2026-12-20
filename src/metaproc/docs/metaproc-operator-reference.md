@@ -634,9 +634,9 @@ Child processes inherit it, so Metaproc does not pass it to the agents it launch
 whose tools may run in their own PID namespace; for the same reason, do not set it where
 a sandbox starts commands in their own PID namespace, as Claude Code’s
 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` does on Linux (strif’s
-[“The variable is inherited”](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)).
+[“The variable is inherited”](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)).
 Read strif’s
-[Instance IDs](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)
+[Instance IDs](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)
 contract, and its lists of safe and unsafe sources, before setting it.
 For a StatefulSet whose Metaproc processes run in one container, the pod name is a safe
 id:

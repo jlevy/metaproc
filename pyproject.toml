@@ -131,7 +131,7 @@ vcs = "git"
 style = "pep440"
 bump = true
 
-# TEMPORARY: strif 4.0.0rc1 (the release that adds `strif.dir_lock`) is not on PyPI yet,
+# TEMPORARY: strif 4.0.0rc1 (the release that adds `strif.mkdir_locking`) is not on PyPI yet,
 # so uv builds strif from this exact commit. Switch to strif==4.0.0rc1 from PyPI before
 # merge: delete this table and the allow comment below, add the package-scoped `strif`
 # entry to `uv.toml` `[exclude-newer-package]`, relock, and record in
@@ -144,7 +144,7 @@ bump = true
 # from PyPI.
 # supply-chain: allow-non-registry-source strif until strif-559n
 [tool.uv.sources]
-strif = { git = "https://github.com/jlevy/strif", rev = "3f0d18987d53fea554525a19c72af4ced50eea36" }
+strif = { git = "https://github.com/jlevy/strif", rev = "1e8555e365b7ab6d8020053a06229a0e16dad9ad" }
 
 # ---- Ruff ----
 
