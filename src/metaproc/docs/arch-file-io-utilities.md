@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: File I/O Utilities (`metaproc.io`)
 
-**Date:** 2026-07-26 (last updated 2026-12-19) **Status:** Approved
+**Date:** 2026-07-26 (last updated 2026-12-20) **Status:** Approved
 
 `metaproc.io` is the curated public import surface for downstream callers and shared
 internal use. Every helper documented here is importable directly from `metaproc.io`:
@@ -194,9 +194,14 @@ A holder proven dead on this machine (the same host name and machine ID) and in 
 PID and time namespace is reclaimed automatically, whether it died in this boot or,
 where the machine ID and exact boot IDs show it and the holder ran in the host’s own PID
 namespace, an earlier one.
-A holder in a container or a WSL2 distribution is therefore not reclaimed after a reboot
-and needs the recovery below.
-Metaproc’s lease and host-slot records use the same rule.
+**Containers never reclaim across a reboot.** A container reads its image’s machine ID,
+its host name is often fixed, and only the initial PID namespace (`pid:[4026531836]`)
+keeps one number across boots, so a container, an LXC or `systemd-nspawn` system
+container, or a WSL2 distribution never reclaims a lock across a reboot of its host: an
+operator releases it (below).
+Within one boot, a container’s dead holders are reclaimed as usual.
+Metaproc’s lease and host-slot records use the same rule; `metaproc help arch-runpool`
+(Host Coordination) states it with its limits.
 Anything else fails closed: a waiter times out with `LockTimeoutError`, whose message
 and `holder_token` name the holder.
 When a `with mkdir_lock(...)` block exits normally but the lock was released or
