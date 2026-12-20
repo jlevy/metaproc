@@ -400,6 +400,38 @@ class TestVehicleBLockReleasedOnMaterializeFailure:
 
 
 class TestVehicleBLockHardening:
+    def test_timeout_on_a_lock_without_a_valid_record_does_not_say_wait(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review A6: waiting never frees a lock that strif will not reclaim."""
+        monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_TIMEOUT_S", "0")
+        c, _pool, runs_dir = coord
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
+        # Debris of an unreleased development build: another format's record.
+        lock_path.mkdir(parents=True)
+        (lock_path / "owner.json").write_text(
+            '{"version": 2, "token": "earlier-format", "pid": 2147483647}', encoding="utf-8"
+        )
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+        with pytest.raises(LockTimeoutError) as exc_info:
+            c.acquire_slot(
+                "claude-code-cli",
+                runs_dir=runs_dir,
+                run_id="r",
+                step="s",
+                item="i1",
+                attempt=0,
+                strategy=strategy,
+            )
+        assert exc_info.value.holder_token is None
+        msg = str(exc_info.value)
+        assert msg.startswith("V-B safe-mode: ")
+        assert "not a valid" in msg
+        assert "wait" not in msg
+        assert "fan-out-saturated" not in msg
+
     def test_displaced_lease_teardown_cannot_release_successor_lock(
         self,
         coord: tuple[SlotCoordinator, _InMemoryPool, Path],
@@ -518,6 +550,9 @@ class TestVehicleBLockHardening:
             assert f"pid={os.getpid()}" in msg
             assert f"host={platform.node()!r}" in msg
             assert "token=" in msg
+            # A live holder: waiting can help, and the hint says when.
+            assert "If the holder named above is a live dispatch" in msg
+            assert "fan-out-saturated: wait" in msg
         finally:
             c.teardown(lease1, failure=None)
 
