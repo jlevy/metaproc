@@ -71,6 +71,29 @@ class ProcessStatus(BaseModel):
     peak_rss_bytes: int | None = None
     lane_id: str | None = None
     execution_profile: str | None = None
+    start_ticks: int | None = None
+    """The process's start in clock ticks since boot (Linux), read when it was launched."""
+    create_time: float | None = None
+    """The process's start time in seconds since the epoch, read when it was launched."""
+
+
+class PoolOwner(BaseModel):
+    """Where the pool process runs and when it started.
+
+    `metaproc kill` signals a PID from the status file only when this scope is the
+    reader's own and the process that holds the PID started when the record says
+    (:func:`metaproc.io.process_liveness.owner_scope` and
+    :func:`metaproc.io.process_liveness.process_identity_matches`). Its running
+    processes share this scope and record their own start.
+    """
+
+    host: str | None = None
+    machine_id: str | None = None
+    boot_id: str | None = None
+    pidns: str | None = None
+    timens: str | None = None
+    start_ticks: int | None = None
+    create_time: float | None = None
 
 
 class LaneStatus(BaseModel):
@@ -154,6 +177,8 @@ class RunPoolStatus(BaseModel):
     processes: list[ProcessStatus] = Field(default_factory=list)
     recent_completions: list[ProcessStatus] = Field(default_factory=list)
     lanes: list[LaneStatus] = Field(default_factory=list)
+    owner: PoolOwner | None = None
+    """The pool process's scope and start; ``None`` in a status file from an earlier release."""
 
 
 class ScaleState(BaseModel):

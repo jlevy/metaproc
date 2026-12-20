@@ -1476,21 +1476,39 @@ uv run metaproc kill <run-dir>
 
 `metaproc kill` handles both local stop windows:
 
-- if a fan-out pool has initialized, it writes the pool kill sentinel and signals active
-  worker subprocesses
+- if a fan-out pool has initialized, it writes the pool kill sentinel, signals the
+  process group of each running worker subprocess, and sends `SIGTERM` to the pool
+  process
 - if the run is still in an early code or bundle stage before the first pool exists, it
-  targets the same-host orchestrator lease owner and clears the lease after termination.
-  It signals only a process whose start matches the lease’s recorded start: a PID that
-  now names a newer process, or that no process has any more (the orchestrator already
-  exited), is reported as `already_exited` with nothing signaled and its lease cleared,
-  and a recorded start it cannot verify against a running process is reported as
-  `unverified_owner` with nothing signaled
+  targets the same-host orchestrator lease owner and clears the lease after termination
+
+Either way it signals only a process it can verify: the record (`runpool-status.yaml` or
+the orchestrator lease) must name this host, machine, boot and PID and time namespaces,
+and the process that now holds the PID must have started when the record says.
+A PID that now names a newer process, or that no process has any more, is reported as
+`already_exited` with nothing signaled (a lease is then cleared).
+A pool on another host or boot is refused with nothing signaled.
+A process whose start cannot be verified is reported as `unverified_owner` with nothing
+signaled; this includes every process named by a `runpool-status.yaml` from an earlier
+release, which recorded no starts.
+A process running as a different user from the owner of the record that names it is
+reported as `foreign_owner` with nothing signaled.
+The command exits 1 when it left a process unsignaled for either reason.
+
+Who may write a run directory decides what `metaproc kill` acts on.
+Only the run’s owner, the user its orchestrator runs as, should be able to write the run
+directory and its `.state/`. `metaproc kill` refuses a `.state/`, status file or lease
+that is a symbolic link, and, without `--force`, a status file or lease owned by a user
+other than the run directory’s owner.
+Run as root on another user’s run, it then signals only processes that run as that user.
 
 Useful options:
 
 - `--drain` stops new pool launches and lets active workers finish
-- `--force` escalates to `SIGKILL`, and also signals an `unverified_owner`; check the
-  process first
+- `--force` escalates to `SIGKILL`, and also signals an `unverified_owner` or
+  `foreign_owner` and acts on records that another user wrote; check the processes and
+  the records first. It never signals a PID that a newer process holds, or a pool on
+  another host or boot
 - `--variant <name>` limits a pool stop to matching worker labels
 - `--format json` returns a machine-readable result
 
