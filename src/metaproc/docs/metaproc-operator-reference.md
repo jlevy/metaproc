@@ -541,6 +541,8 @@ Machines that share a slot directory must not share both a host name and a machi
 Give machines cloned from one image their own `/etc/machine-id`
 (`systemd-machine-id-setup`) or their own host names; otherwise each takes the other’s
 live slots for leftovers of an earlier boot.
+A container started in the host’s PID namespace (`--pid=host`) that reads its image’s
+machine id counts as such a clone.
 
 Hidden entries next to the slots (`.slot-N.stage-*`, `.slot-N.stale-*`,
 `.slot-N.clean-*`, and `.slot-N.guard-*`) are pruned automatically after the retention
