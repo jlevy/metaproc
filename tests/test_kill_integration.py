@@ -6,6 +6,9 @@ import json
 import os
 import platform
 import signal
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 from unittest.mock import patch
 
@@ -170,6 +173,95 @@ def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) ->
     assert payload["status"] == "already_exited"
     assert payload["lease_cleared"] is True
     assert not lease_path.exists()
+
+
+_LEASE_HOLDER = textwrap.dedent(
+    """
+    import sys, time
+    from pathlib import Path
+    from metaproc.io import orchestrator_lease as ol
+    ol.acquire_lease(Path(sys.argv[1]))
+    print("HELD", flush=True)
+    time.sleep(60)
+    """
+)
+
+
+def _dead_owner_lease(run_dir: Path) -> Path:
+    """Leave the lease of an orchestrator that was SIGKILLed, as an OOM kill or crash does."""
+    owner = subprocess.Popen(
+        [sys.executable, "-c", _LEASE_HOLDER, str(run_dir)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert owner.stdout is not None and owner.stdout.readline().strip() == "HELD"
+    finally:
+        owner.kill()  # SIGKILL: no finally block runs, so the lease stays behind
+        owner.wait()
+    lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
+    assert lease_path.exists()
+    return lease_path
+
+
+def test_kill_cli_exits_zero_for_a_dead_owner(tmp_path: Path) -> None:
+    """Review F1: an orchestrator that already exited is `already_exited`, and its lease cleared.
+
+    The lease records a start, so the owner's identity cannot be verified once no process
+    has the PID. That is not a process the record cannot describe (`unverified_owner`).
+    """
+    run_dir = tmp_path / "run"
+    lease_path = _dead_owner_lease(run_dir)
+    result = runner.invoke(app, ["kill", str(run_dir), "--format", "json"])
+    payload = json.loads(result.output)
+    assert payload["status"] == "already_exited", payload
+    assert payload["lease_cleared"] is True
+    assert result.exit_code == 0
+    assert not lease_path.exists()
+
+
+def test_kill_local_orchestrator_reports_a_dead_owner_as_already_exited(
+    tmp_path: Path,
+) -> None:
+    """Review F1, at the function level: nothing is signaled, and the lease is cleared."""
+    from metaproc.commands.kill import _kill_local_orchestrator  # noqa: PLC0415 -- unit test
+
+    run_dir = tmp_path / "run"
+    lease_path = _dead_owner_lease(run_dir)
+    with patch("metaproc.commands.kill._send_signal") as send_signal:
+        result = _kill_local_orchestrator(run_dir, sig="SIGTERM", force=False)
+    send_signal.assert_not_called()
+    assert result is not None
+    assert result["status"] == "already_exited", result
+    assert result["lease_cleared"] is True
+    assert not lease_path.exists()
+
+
+def test_kill_keeps_unverified_owner_for_a_process_hidden_from_the_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review F1 with F2: a live process that ``/proc`` hides (``hidepid=2``) is not gone.
+
+    Its start cannot be read and psutil cannot see it, but ``kill(pid, 0)`` reports
+    ``EPERM``, so the lease stays and nothing is signaled without ``--force``.
+    """
+    from metaproc.commands.kill import _kill_local_orchestrator  # noqa: PLC0415 -- unit test
+
+    run_dir = tmp_path / "run"
+    lease_path = _dead_owner_lease(run_dir)
+
+    class HiddenProcess:
+        def __init__(self, pid: int) -> None:
+            raise psutil.NoSuchProcess(pid)
+
+    def eperm(_pid: int, _sig: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(psutil, "Process", HiddenProcess)
+    monkeypatch.setattr(os, "kill", eperm)
+    result = _kill_local_orchestrator(run_dir, sig="SIGTERM", force=False)
+    assert result is not None
+    assert result["status"] == "unverified_owner", result
+    assert result["lease_cleared"] is False
+    assert lease_path.exists()
 
 
 def test_kill_cli_dead_pool(tmp_path: Path) -> None:
