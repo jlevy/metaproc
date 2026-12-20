@@ -34,6 +34,27 @@ development series.
 
 ### Changed
 
+- **Leases, host slots and directory locks reclaim an owner only when it is proven
+  dead.** One rule, the one strif’s `mkdir_lock` applies, judges every owner: by PID and
+  recorded start (clock ticks on Linux, so a wall-clock step never makes a live owner
+  look dead) when the record names this host, machine id, boot, PID namespace and time
+  namespace, and as dead without a probe after a reboot of the same machine in its
+  initial PID namespace.
+  Any other owner is unknown and is never reclaimed automatically: a slot or lock left
+  on another host, in a container, or by an unreadable record stays until an operator
+  removes it (see
+  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)),
+  and an orchestrator lease is taken over once its heartbeat expires.
+  Machines that share a run, lock or slot directory must not share both a host name and
+  a machine id; give cloned machines their own `/etc/machine-id`. `metaproc kill`
+  reports `remote_orchestrator` for a lease from another host, machine, boot or
+  namespace, `already_exited` when the orchestrator is gone, and `unverified_owner`
+  (exit 1) when the PID’s process cannot be verified as the recorded one; `--force`
+  sends `SIGKILL` to such a process anyway.
+  `metaproc pool host-slots` lists slots as `unknown` or `unreadable`, and its `--json`
+  output gives `null` for `owner_alive` or `child_alive` that cannot be judged.
+  An orchestrator that loses its lease to another process stops instead of writing over
+  the new owner’s run status.
 - **Directory locks now come from strif, and upgrading from v0.7.0 is not rolling.**
   Metaproc’s own lock module, `metaproc.io.mkdir_lock`, is removed; import `mkdir_lock`,
   `acquire_mkdir_lock`, `release_mkdir_lock`, `MkdirLock` and `LockTimeoutError` from

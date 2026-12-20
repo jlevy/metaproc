@@ -30,6 +30,7 @@ from strif import (
 )
 
 from metaproc.errors import CLIError
+from metaproc.io import process_liveness as pl_rules
 from metaproc.io import read_yaml_file, to_yaml_string
 from metaproc.io.orchestrator_lease import (
     STALE_THRESHOLD_S,
@@ -841,7 +842,12 @@ class TestLeaseHeartbeat:
 
 # --- Clock steps, earlier boots, displaced writes, and the final release ---
 
-_EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
+# An earlier boot id in the form this platform's kernel writes it (upper case on macOS).
+_EARLIER_BOOT = (
+    "11111111-2222-4333-8444-555555555555".upper()
+    if sys.platform == "darwin"
+    else "11111111-2222-4333-8444-555555555555"
+)
 
 
 def _spawn_lease_owner(run_dir: Path) -> subprocess.Popen[str]:
@@ -919,10 +925,10 @@ def test_kill_signals_a_live_orchestrator_after_a_wall_clock_step(
 
 def _skip_without_earlier_boot_rule() -> None:
     boot_id = local_boot_id()
-    if boot_id is None or boot_id.startswith("boot:"):
-        pytest.skip("needs a boot-session UUID (Linux or macOS)")
-    if platform.node().lower().startswith("localhost"):
-        pytest.skip("a generic host name never proves an earlier boot")
+    if boot_id is None or not pl_rules._is_exact_boot_id(boot_id):
+        pytest.skip("needs an exact kernel boot id (Linux or macOS)")
+    if not platform.node() or platform.node().lower() in pl_rules._GENERIC_HOST_NAMES:
+        pytest.skip("an empty or generic host name never proves an earlier boot")
     if local_machine_id() is None:
         pytest.skip("an unknown machine id never proves an earlier boot")
 

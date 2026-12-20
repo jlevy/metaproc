@@ -509,9 +509,10 @@ operator host.
 
 A slot is reclaimed automatically once its owner and recorded child are proven dead.
 After a reboot that holds for a slot whose owner ran in the host’s own PID namespace on
-a machine with a machine id and a host name other than `localhost`. The full rule and
-its limits are in `metaproc help arch-runpool` under Host Coordination.
-`metaproc pool host-slots` shows the slots that are never reclaimed automatically:
+a machine with a machine id and a specific host name (not empty, `localhost` or
+`(none)`). The full rule and its limits are in `metaproc help arch-runpool` under Host
+Coordination. `metaproc pool host-slots` shows the slots that are never reclaimed
+automatically:
 
 - `unknown`: the owner cannot be proven dead.
   It ran on another host or machine, in another PID namespace (for example a container
@@ -1501,8 +1502,10 @@ uv run metaproc kill <run-dir>
 - if the run is still in an early code or bundle stage before the first pool exists, it
   targets the same-host orchestrator lease owner and clears the lease after termination.
   It signals only a process whose start matches the lease’s recorded start: a PID that
-  now names a newer process is skipped and its lease cleared, and a recorded start it
-  cannot verify is reported as `unverified_owner` with nothing signaled
+  now names a newer process, or that no process has any more (the orchestrator already
+  exited), is reported as `already_exited` with nothing signaled and its lease cleared,
+  and a recorded start it cannot verify against a running process is reported as
+  `unverified_owner` with nothing signaled
 
 Useful options:
 

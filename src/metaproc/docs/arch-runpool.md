@@ -485,15 +485,21 @@ strif’s `dir_lock` applies to the owners of its locks:
   this host name, machine id, boot-session id, Linux PID namespace, and Linux time
   namespace, and `/proc` belongs to the reader’s own PID namespace.
   It is dead when its PID is gone or now names a process that started later.
+  A PID that `/proc` hides from the reader (`hidepid=2`) is confirmed with
+  `kill(pid, 0)`, a process the reader cannot inspect is alive, and on Linux a
+  thread-group leader that exited while its other threads run is alive.
   Process identity is the start time in clock ticks since boot on Linux, which is
   comparable only within one time namespace, and the kernel’s stored start time on
   macOS, so a wall-clock step never makes a live holder look dead.
 - **Earlier boot.** An owner is dead without a probe when its record names this host
-  name, which must not be generic (`localhost` and its variants), this machine id, and
-  this PID namespace, which on Linux must be the initial one (`pid:[4026531836]`, the
-  host’s own), with a boot-session id other than the current one.
-  So a slot that a host process held when the machine went down is reclaimed after a
-  reboot.
+  name, which must be non-empty and not generic (`localhost` and its variants, or
+  `(none)`, the Linux kernel’s default), this machine id, and this PID namespace, which
+  on Linux must be the initial one (`pid:[4026531836]`, the host’s own), with a
+  boot-session id other than the current one.
+  Both boot-session ids must be in the kernel’s own form (a lower-case hyphenated UUID
+  on Linux, an upper-case one on macOS): the same boot written another way proves
+  nothing. So a slot that a host process held when the machine went down is reclaimed
+  after a reboot.
 - Anything else is **unknown**, and an unknown owner is never reclaimed automatically.
 
 The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
@@ -510,8 +516,10 @@ The rule has limits:
   Give each clone its own machine id (`systemd-machine-id-setup`) or host name.
   A process that runs in the initial PID namespace but reads an image’s machine id (a
   container started with the host’s PID namespace, as with `--pid=host`) is such a clone
-  too. The orchestrator lease does not rely on this: it takes over a lease from an
-  earlier boot only once the lease’s heartbeat has also expired.
+  too. Snapshot-cloned VMs (microVM snapshots, instant clones, CRIU restores) can share a
+  boot-session id as well, and are then in each other’s current-boot scope.
+  For a lease from an earlier boot, the orchestrator lease does not rely on this: it
+  takes such a lease over only once its heartbeat has also expired.
   A slot has no heartbeat, since its record is written only at acquisition and when a
   child is recorded, so its age cannot tell a live holder from a dead boot.
 - It assumes that the boot-session id is the kernel’s. A container shown a private boot

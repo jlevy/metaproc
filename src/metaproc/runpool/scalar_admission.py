@@ -68,21 +68,21 @@ async def admitted_launch(
     """Hold a host admission slot around one scalar-path launch.
 
     Yields the lease, or ``None`` when admission is disabled or unavailable. Release is
-    attempted on exit regardless of launch outcome. A release that fails is retried at
-    the next scalar admission in this process, so a long ``run-process`` orchestrator
-    does not hold the slot for the rest of the run.
+    attempted on exit regardless of launch outcome. A release that fails is retried by
+    the next scalar admission in this process, before every scan of its wait, so a long
+    ``run-process`` orchestrator does not hold the slot for the rest of the run.
     """
     if not enabled or limit <= 0:
         yield None
         return
 
-    _retry_deferred_scalar_releases()
     gate = HostAdmissionGate(
         root_dir=root_dir,
         namespace=namespace,
         limit=limit,
         acquire_timeout_s=SCALAR_ACQUIRE_TIMEOUT_S,
     )
+    _hand_deferred_scalar_releases_to(gate)
     lease: HostAdmissionLease | None = None
 
     def record_wait() -> None:
@@ -123,6 +123,10 @@ async def admitted_launch(
             limit,
             exc,
         )
+    except BaseException:
+        # Cancelled while waiting: the releases this gate took over go to the next one.
+        _keep_deferred_scalar_releases(gate)
+        raise
 
     try:
         yield lease
@@ -131,9 +135,7 @@ async def admitted_launch(
         # and the next scalar admission retries it.
         if lease is not None and not gate.release(lease):
             gate.defer_release(lease)
-        if gate.pending_release_count:
-            with _deferred_scalar_gates_lock:
-                _deferred_scalar_gates.append(gate)
+        _keep_deferred_scalar_releases(gate)
 
 
 # Gates of finished scalar admissions that still hold leases they could not release.
@@ -141,12 +143,30 @@ _deferred_scalar_gates: list[HostAdmissionGate] = []
 _deferred_scalar_gates_lock = threading.Lock()
 
 
-def _retry_deferred_scalar_releases() -> None:
-    """Retry the releases that earlier scalar admissions in this process left behind."""
+def _keep_deferred_scalar_releases(gate: HostAdmissionGate) -> None:
+    """Keep *gate* for the next scalar admission while it still has releases to finish."""
+    if gate.pending_release_count:
+        with _deferred_scalar_gates_lock:
+            _deferred_scalar_gates.append(gate)
+
+
+def _hand_deferred_scalar_releases_to(gate: HostAdmissionGate) -> None:
+    """Pass the releases that earlier scalar admissions left behind to *gate*.
+
+    Leases in *gate*'s namespace move onto it, so its ``acquire()`` retries them before
+    every scan: a slot held only by such a lease reads as alive, and a fault that clears
+    during the wait must not cost the whole timeout. Leases in other namespaces are
+    retried once here.
+    """
     with _deferred_scalar_gates_lock:
         gates = list(_deferred_scalar_gates)
         _deferred_scalar_gates.clear()
-    remaining = [gate for gate in gates if not gate.retry_pending_releases()]
+    remaining: list[HostAdmissionGate] = []
+    for earlier in gates:
+        if earlier.namespace_dir == gate.namespace_dir:
+            gate.adopt_pending_releases(earlier)
+        elif not earlier.retry_pending_releases():
+            remaining.append(earlier)
     if remaining:
         with _deferred_scalar_gates_lock:
             _deferred_scalar_gates.extend(remaining)

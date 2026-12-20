@@ -142,10 +142,11 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
 
     # Signal only a process whose recorded start identity is verified. `start_ticks` does
     # not move when the wall clock is stepped; `create_time` is only the fallback for
-    # leases without it. A recycled PID is skipped and its stale lease cleared. A recorded
-    # start that cannot be verified (the live start cannot be read, or the recorded start
-    # is later than the live process's) is left alone unless `--force` is given. A lease
-    # written by v0.7.0 records no start at all and is signaled by PID, as v0.7.0 did.
+    # leases without it. A recycled PID is skipped and its stale lease cleared, and so is
+    # a PID that no process has any more. A recorded start that cannot be verified against
+    # a process that exists (its start cannot be read, or the recorded start is later than
+    # the live process's) is left alone unless `--force` is given. A lease written by
+    # v0.7.0 records no start at all and is signaled by PID, as v0.7.0 did.
     identity = process_identity_matches(
         owner_pid,
         create_time=owner_create_time,
@@ -164,6 +165,22 @@ def _kill_local_orchestrator(run_dir: Path, *, sig: str, force: bool) -> dict[st
             "message": (
                 "Orchestrator PID was recycled by a newer process; skipped signaling and "
                 "cleared the stale lease."
+            ),
+        }
+    if identity is None and not force and not is_local_pid_alive(owner_pid):
+        # The usual reason a start cannot be read: the orchestrator already exited
+        # (SIGKILL, OOM kill, or a crash) and left its lease behind.
+        lease_cleared = clear_orchestrator_lease(run_dir, owner_token=owner_token or None)
+        return {
+            "scope": "orchestrator",
+            "status": "already_exited",
+            "owner_host": owner_host,
+            "owner_pid": owner_pid,
+            "signal_sent": effective_sig,
+            "lease_cleared": lease_cleared,
+            "message": (
+                f"No process has PID {owner_pid}: the orchestrator already exited. "
+                "Nothing was signaled, and its stale lease was cleared."
             ),
         }
     if identity is None and not force:

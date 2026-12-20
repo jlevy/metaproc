@@ -188,6 +188,8 @@ python_functions = ["test_*"]
 testpaths = ["tests"]
 norecursedirs = []
 filterwarnings = []
+# Print why each test was skipped, beside failures and errors (pytest's default `fE`).
+addopts = "-rfEs"
 # Per-test backstop so a hung test can't burn a CI run (see review postmortem:
 # a test built RunPool with MagicMock() as config and yaml.safe_load looped
 # forever on the resulting stream, stalling CI for 46 minutes).

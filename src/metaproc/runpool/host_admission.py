@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import functools
 import hashlib
@@ -69,6 +70,19 @@ from metaproc.io.process_liveness import (
 )
 
 log = logging.getLogger(__name__)
+
+# Set while acquire() retries the same pending releases before each scan, so a fault that
+# outlasts the wait is logged once per acquisition rather than on every poll.
+_QUIET_RELEASE_RETRY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "metaproc_quiet_release_retry", default=False
+)
+
+
+def _release_warning(msg: str, *args: object, exc_info: bool = False) -> None:
+    """Log a release problem: a warning, or a debug record during a repeated quiet retry."""
+    level = logging.DEBUG if _QUIET_RELEASE_RETRY.get() else logging.WARNING
+    log.log(level, msg, *args, exc_info=exc_info, stacklevel=2)
+
 
 DEFAULT_HOST_ADMISSION_NAMESPACE = "local-agents"
 DEFAULT_HOST_ADMISSION_TIMEOUT_S = 300.0
@@ -154,6 +168,14 @@ class HostAdmissionLease:
     @property
     def lease_file(self) -> Path:
         return self.slot_dir / _LEASE_FILE_NAME
+
+
+@dataclass(frozen=True)
+class _PendingRelease:
+    """A lease a gate still has to release, and what to run once it is released."""
+
+    lease: HostAdmissionLease
+    on_released: Callable[[HostAdmissionLease], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1597,10 +1619,10 @@ class HostAdmissionGate:
         self.namespace_dir: Path = self.root_dir / self.namespace
         self._last_contention_prune_mono: float | None = None
         # Leases this gate could not release, or may have committed without confirming
-        # it, keyed by (slot path, token). Retried before every acquisition and by
-        # retry_pending_releases(); release() checks token and inode, so a retry never
-        # touches a successor.
-        self._pending_releases: dict[tuple[str, str], HostAdmissionLease] = {}
+        # it, keyed by (slot path, token), each with the callback to run once it is
+        # released. Retried before every scan of acquire() and by retry_pending_releases();
+        # release() checks token and inode, so a retry never touches a successor.
+        self._pending_releases: dict[tuple[str, str], _PendingRelease] = {}
         self._pending_releases_lock = threading.Lock()
 
     def _quarantine_retention_s(self) -> float:
@@ -1618,35 +1640,74 @@ class HostAdmissionGate:
         with self._pending_releases_lock:
             return len(self._pending_releases)
 
-    def defer_release(self, lease: HostAdmissionLease) -> None:
-        """Keep *lease* for a later release attempt (see :meth:`retry_pending_releases`)."""
+    def defer_release(
+        self,
+        lease: HostAdmissionLease,
+        *,
+        on_released: Callable[[HostAdmissionLease], None] | None = None,
+    ) -> None:
+        """Keep *lease* for a later release attempt (see :meth:`retry_pending_releases`).
+
+        *on_released* runs once a retry finds that the slot no longer holds the lease.
+        """
         with self._pending_releases_lock:
-            self._pending_releases[(str(lease.slot_dir), lease.token)] = lease
+            self._pending_releases[(str(lease.slot_dir), lease.token)] = _PendingRelease(
+                lease, on_released
+            )
+
+    def adopt_pending_releases(self, other: HostAdmissionGate) -> None:
+        """Move the releases *other* still has to finish onto this gate."""
+        if other is self:
+            return
+        with other._pending_releases_lock:
+            pending = dict(other._pending_releases)
+            other._pending_releases.clear()
+        with self._pending_releases_lock:
+            for key, entry in pending.items():
+                self._pending_releases.setdefault(key, entry)
 
     def retry_pending_releases(self) -> bool:
         """Retry the releases this gate could not finish; return whether none remain.
 
         A lease lands here when the cleanup of a failed acquisition could not release
         a slot it may have committed, for example when an I/O error outlasts the
-        commit. Each retry is :meth:`release`, which verifies token and inode.
+        commit, or when a caller's own release failed. Each retry is :meth:`release`,
+        which verifies token and inode.
         """
         with self._pending_releases_lock:
             pending = list(self._pending_releases.items())
             self._pending_releases.clear()
-        failed: list[tuple[tuple[str, str], HostAdmissionLease]] = []
-        for key, lease in pending:
+        failed: list[tuple[tuple[str, str], _PendingRelease]] = []
+        for key, entry in pending:
             released = False
             try:
-                released = self.release(lease)
+                released = self.release(entry.lease)
             except OSError:
-                log.warning("Retrying release of host admission slot %s failed", lease.slot_dir)
-            if released:
-                log.info("Released host admission slot %s on retry", lease.slot_dir)
-            else:
-                failed.append((key, lease))
+                _release_warning(
+                    "Retrying release of host admission slot %s failed",
+                    entry.lease.slot_dir,
+                    exc_info=True,
+                )
+            if not released:
+                failed.append((key, entry))
+                continue
+            # release() is True once the slot no longer holds the lease: released now,
+            # already gone, or since taken over by another lease.
+            log.info(
+                "Retried release of host admission slot %s: it no longer holds this lease",
+                entry.lease.slot_dir,
+            )
+            if entry.on_released is not None:
+                try:
+                    entry.on_released(entry.lease)
+                except Exception:  # noqa: BLE001 -- a callback must not strand other leases
+                    log.exception(
+                        "Callback after releasing host admission slot %s failed",
+                        entry.lease.slot_dir,
+                    )
         with self._pending_releases_lock:
-            for key, lease in failed:
-                self._pending_releases.setdefault(key, lease)
+            for key, entry in failed:
+                self._pending_releases.setdefault(key, entry)
             return not self._pending_releases
 
     async def acquire(
@@ -1659,11 +1720,9 @@ class HostAdmissionGate:
     ) -> HostAdmissionLease:
         """Wait until a host slot is available and return its lease.
 
-        Releases that failed earlier on this gate are retried first.
+        Releases that failed earlier on this gate are retried before every scan.
         """
         self.namespace_dir.mkdir(parents=True, exist_ok=True)
-        if self.pending_release_count:
-            self.retry_pending_releases()
         ident = current_process_identity()
         fs_clock: tuple[float, float] | None = None
 
@@ -1680,7 +1739,19 @@ class HostAdmissionGate:
         # Each slot that cannot be reclaimed safely is logged once per acquisition,
         # not on every poll.
         refusals_logged: set[Path] = set()
+        pending_retry_failed = False
         while True:
+            # A slot held only by this gate's own pending lease reads as alive, so retry
+            # those releases before every scan: a fault that clears while this call waits
+            # frees the slot at the next poll, not after the timeout. A retry that keeps
+            # failing is logged once per acquisition.
+            if self.pending_release_count:
+                quiet = _QUIET_RELEASE_RETRY.set(pending_retry_failed)
+                try:
+                    if not self.retry_pending_releases():
+                        pending_retry_failed = True
+                finally:
+                    _QUIET_RELEASE_RETRY.reset(quiet)
             for slot_id in range(self.limit):
                 lease = self._try_acquire_slot(
                     slot_id,
@@ -1721,7 +1792,7 @@ class HostAdmissionGate:
             try:
                 inspection = _inspect_slot_dir(lease.slot_dir, raise_on_error=True)
             except OSError:
-                log.warning(
+                _release_warning(
                     "Failed to inspect host admission slot %s during release",
                     lease.slot_dir,
                     exc_info=True,
@@ -1730,7 +1801,7 @@ class HostAdmissionGate:
             if inspection.kind == "absent":
                 return True
             if inspection.kind != "valid" or inspection.payload is None:
-                log.warning(
+                _release_warning(
                     "Refusing to release host admission slot %s (%s)",
                     lease.slot_dir,
                     inspection.detail,
@@ -1741,13 +1812,13 @@ class HostAdmissionGate:
                 and lease.ino is not None
                 and (inspection.dev, inspection.ino) != (lease.dev, lease.ino)
             ):
-                log.warning(
+                _release_warning(
                     "Host admission slot inode changed on release; leaving slot intact: %s",
                     lease.slot_dir,
                 )
                 return True
             if inspection.payload.get("token") != lease.token:
-                log.warning(
+                _release_warning(
                     "Host admission slot token mismatch on release; leaving slot intact: %s",
                     lease.slot_dir,
                 )
@@ -1755,7 +1826,7 @@ class HostAdmissionGate:
 
             suffix = lease.token if _SAFE_TOKEN_RE.fullmatch(lease.token) else inspection.safe_token
             if suffix is None:
-                log.warning(
+                _release_warning(
                     "Refusing to release host admission slot %s (invalid token)",
                     lease.slot_dir,
                 )
@@ -1780,7 +1851,7 @@ class HostAdmissionGate:
                     lease.slot_dir, suffix, deadline=effective_deadline
                 )
             except OSError:
-                log.warning(
+                _release_warning(
                     "Failed to publish reclaim guard for host admission slot %s",
                     lease.slot_dir,
                     exc_info=True,
@@ -1791,7 +1862,7 @@ class HostAdmissionGate:
                     try:
                         cur_insp = _inspect_slot_dir(lease.slot_dir, raise_on_error=True)
                     except OSError:
-                        log.warning(
+                        _release_warning(
                             "Failed to verify host admission slot %s during release",
                             lease.slot_dir,
                             exc_info=True,
@@ -1800,7 +1871,7 @@ class HostAdmissionGate:
                     if cur_insp.kind == "absent":
                         return True
                     if cur_insp.kind != "valid" or cur_insp.payload is None:
-                        log.warning(
+                        _release_warning(
                             "Refusing to release host admission slot %s (%s)",
                             lease.slot_dir,
                             cur_insp.detail,
@@ -1819,14 +1890,14 @@ class HostAdmissionGate:
                     except FileNotFoundError:
                         pass
                     except OSError:
-                        log.warning(
+                        _release_warning(
                             "Failed to stat tombstone %s during slot release",
                             tombstone,
                             exc_info=True,
                         )
                         return False
                     else:
-                        log.warning(
+                        _release_warning(
                             "Cannot release host admission slot %s: tombstone %s already exists",
                             lease.slot_dir,
                             tombstone,
@@ -1842,7 +1913,7 @@ class HostAdmissionGate:
                             raise_on_error=True,
                         )
                     except OSError:
-                        log.warning(
+                        _release_warning(
                             "Failed to refresh host admission slot %s during release",
                             lease.slot_dir,
                             exc_info=True,
@@ -1851,7 +1922,7 @@ class HostAdmissionGate:
                     if refresh in {"absent", "changed"}:
                         return True
                     if refresh != "ok":
-                        log.warning(
+                        _release_warning(
                             "Failed to refresh host admission slot %s during release",
                             lease.slot_dir,
                         )
@@ -1865,7 +1936,7 @@ class HostAdmissionGate:
                             sys.platform != "win32"
                             or (remaining := effective_deadline - time.monotonic()) <= 0
                         ):
-                            log.warning(
+                            _release_warning(
                                 "Failed to release host admission slot %s",
                                 lease.slot_dir,
                                 exc_info=True,
@@ -1876,7 +1947,7 @@ class HostAdmissionGate:
                     except OSError:
                         # Includes FileExistsError, ENOTEMPTY and EEXIST: the tombstone
                         # appeared after the check above.
-                        log.warning(
+                        _release_warning(
                             "Failed to release host admission slot %s",
                             lease.slot_dir,
                             exc_info=True,
@@ -1905,7 +1976,7 @@ class HostAdmissionGate:
                     except FileNotFoundError:
                         return True
                     except OSError:
-                        log.warning(
+                        _release_warning(
                             "Failed to detach released host admission slot %s",
                             tombstone,
                             exc_info=True,
@@ -1919,7 +1990,7 @@ class HostAdmissionGate:
                             allow_empty=False,
                         )
                     except OSError:
-                        log.warning(
+                        _release_warning(
                             "Failed to remove detached host admission slot %s",
                             cleanup_path,
                             exc_info=True,
@@ -2262,6 +2333,11 @@ class HostAdmissionGate:
                         self._quarantine_retention_s(),
                         now_s=fs_now,
                     )
+                    # No earlier stage of this call can still reach the slot: a rename onto
+                    # a non-empty slot fails, so none was there when this commit
+                    # succeeded, and a stage that vanished is gone. Deferring one would
+                    # only make a later retry warn about this live lease.
+                    earlier_stages.clear()
                     return committed_lease
             except BaseException:
                 # The caller never receives a lease for a slot this call may hold, so a
