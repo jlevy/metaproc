@@ -62,7 +62,7 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   which Metaproc uses only in memory.
   Softschema, metabrowser, kpress and prettyfmt accept it without a version cap.
   Until the release candidate is on PyPI, uv builds it from the reviewed commit
-  `45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1` through `[tool.uv.sources]` in
+  `462e2b2062db2594fa16babfdee35c9a18626bdf` through `[tool.uv.sources]` in
   `pyproject.toml`, which the cool-off does not cover; the package-scoped `uv.toml`
   entry replaces that pin with the PyPI upload;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption

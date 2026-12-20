@@ -177,7 +177,7 @@ token, host, PID, boot and a keyed hash of its machine ID) in a sibling
 `.<name>.locktmp/` directory and publishes it to the lock path with one `os.rename`. A
 release or a dead-owner reclaim moves the lock aside first, so a normal release leaves
 nothing behind. The
-[strif reference](https://github.com/jlevy/strif/blob/45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1/docs/mkdir-lock-reference.md)
+[strif reference](https://github.com/jlevy/strif/blob/462e2b2062db2594fa16babfdee35c9a18626bdf/docs/mkdir-lock-reference.md)
 specifies the format, the protocol, the liveness rules and operator recovery.
 
 | Lock | Location | Parent created on demand |
@@ -338,7 +338,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif) and its
-  [directory lock reference](https://github.com/jlevy/strif/blob/45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1/docs/mkdir-lock-reference.md)
+  [directory lock reference](https://github.com/jlevy/strif/blob/462e2b2062db2594fa16babfdee35c9a18626bdf/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.
