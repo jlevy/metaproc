@@ -39,7 +39,8 @@ development series.
   recorded start (clock ticks on Linux, so a wall-clock step never makes a live owner
   look dead) when the record names this host, machine id, boot, PID namespace and time
   namespace, and as dead without a probe after a reboot of the same machine in its
-  initial PID namespace.
+  initial PID namespace (a lease from an earlier boot is still taken over only once its
+  heartbeat has expired).
   Any other owner is unknown and is never reclaimed automatically: a slot or lock left
   on another host, in a container, or by an unreadable record stays until an operator
   removes it (see
