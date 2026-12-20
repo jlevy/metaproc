@@ -25,6 +25,7 @@ from metaproc.dispatch.retry_later import (
     write_checkpoint,
 )
 from metaproc.dispatch.slot_coordinator import StartupFailureCircuit
+from metaproc.io.mkdir_lock import mkdir_lock
 
 # ── P2c.3 retry_later checkpoint writer/reader ─────────────────
 
@@ -255,23 +256,23 @@ class TestResumeDaemon:
         assert len(pending) == 1
         # Simulate a peer holding the lock.
         lock = pending[0].with_suffix(".yaml.lock")
-        lock.mkdir()
-        # The second scan should see the lock and not crash.
-        runner_ = CliRunner()
-        result = runner_.invoke(
-            app,
-            [
-                "resume-daemon",
-                "--runs-dir",
-                str(tmp_path),
-                "--once",
-                "--dry-run",
-            ],
-        )
-        assert result.exit_code == 0
-        # Checkpoint + lock still there.
-        assert pending[0].exists()
-        assert lock.exists()
+        with mkdir_lock(lock):
+            # The second scan should see the lock and not crash.
+            runner_ = CliRunner()
+            result = runner_.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--once",
+                    "--dry-run",
+                ],
+            )
+            assert result.exit_code == 0
+            # Checkpoint + lock still there.
+            assert pending[0].exists()
+            assert lock.exists()
 
     def test_max_iters_limit_honored(self, tmp_path, runner):
         # Fresh runs dir with NO checkpoints → daemon just polls and

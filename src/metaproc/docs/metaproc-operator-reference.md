@@ -451,13 +451,14 @@ Create a new run ID only when a clean duplicate run is intentional.
 
 Local agent launches contend for shared host slots.
 Admission runs through a disk-backed semaphore under
-`~/.metaproc/runpool/host-slots/<namespace>/`, where a slot is claimed by atomic `mkdir`
-and holds a lease naming the owning process.
+`~/.metaproc/runpool/host-slots/<namespace>/`, where each slot is staged with a
+`lease.json` naming the owning process and claimed by one atomic `os.rename` syscall.
 Standalone pools acquire slots inside RunPool and propagate an admission timeout or
-error. Under `run-process`, agent leaves acquire an outer scalar-path gate before
-submitting to the run-owned pool.
-This path fails open after a 60-second wait: it logs the failure, records
-`host_admission_denied` with `decision: bypass` and `waited_s`, and launches without a
+error. Under local `run-process`, the run-owned pool takes an agent leaf’s slot itself,
+once it admits the leaf’s process and just before launch, so a slot is held only while
+an agent runs; an agent leaf without a run-owned pool takes a scalar-path gate instead.
+Both of these paths fail open after a 60-second wait: they log the failure, record
+`host_admission_denied` with `decision: bypass` and `waited_s`, and launch without a
 slot, including when the leaf belongs to a mapped step.
 Count waits and ungoverned launches with
 `metaproc pool events <run-dir> --type host_admission_denied --summary`.
@@ -525,6 +526,11 @@ automatically:
   was mounted from another PID namespace.
 - `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the
   `--json` output says why.
+  An empty slot directory, one that holds only an unfinished lease temp file, or a
+  `lease.json` that is empty, not a JSON object, or without a token, is reclaimed
+  automatically once it is 10 minutes old.
+  Other cases (an I/O or permission error, a symlink, an unexpected entry) stay until
+  removed.
 
 To clear one, first make sure its owner and child are gone: check `owner_pid` and
 `child_pid` on the host and in the container that recorded them.
@@ -539,6 +545,22 @@ Give machines cloned from one image their own `/etc/machine-id`
 live slots for leftovers of an earlier boot.
 A container started in the host’s PID namespace (`--pid=host`) that reads its image’s
 machine id counts as such a clone.
+
+Hidden entries next to the slots (`.slot-N.stage-*`, `.slot-N.stale-*`,
+`.slot-N.clean-*`, and `.slot-N.guard-*`) are pruned automatically after the retention
+period, `max(300, acquire_timeout + 300)` seconds.
+Three kinds stay:
+
+- A `.guard-` file that cannot be read, or that is a JSON object in a format this
+  version does not read, stops tombstone pruning for the namespace; the launcher logs a
+  warning that names it.
+  Delete it when no launcher is running.
+- A valid `.guard-` file whose process cannot be proven dead (it ran on another host or
+  in another PID namespace) keeps the tombstone it names, without a log line.
+  Delete it once that process is gone.
+- After an upgrade from a released version, a slot reclaimed from the old format leaves
+  a `.slot-N.stale-<32 hex digits>` tombstone that is never pruned.
+  Delete these when no launcher is running.
 
 ## Iterating on a Single Step
 

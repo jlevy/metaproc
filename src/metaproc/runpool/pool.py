@@ -1449,6 +1449,7 @@ class RunPool:
                 self._monitor_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._monitor_task
+            self._retry_unreleased_host_slots()
 
             if not self._code_tasks and not self._submission_tasks:
                 self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -1660,6 +1661,7 @@ class RunPool:
         if self._host_admission is None:
             return None
         gate = self._host_admission
+        self._retry_unreleased_host_slots()
 
         def record_wait() -> None:
             if self._event_logger is not None:
@@ -1714,15 +1716,34 @@ class RunPool:
                 )
         except BaseException:
             # The caller cannot release a lease that has not been returned yet.
-            self._host_admission.release(lease)
+            self._release_host_slot(lease)
             raise
         return lease
 
     def _release_host_slot(self, lease: HostAdmissionLease | None) -> None:
-        """Release host-wide launch admission when configured."""
+        """Release host-wide launch admission when configured.
+
+        A lease whose release fails is kept on the gate, which retries it before every
+        scan of a later acquisition and at shutdown; ``host_slot_released`` is recorded
+        only once a release succeeds.
+        """
         if self._host_admission is None or lease is None:
             return
-        self._host_admission.release(lease)
+        if not self._host_admission.release(lease):
+            self._host_admission.defer_release(lease, on_released=self._record_host_slot_released)
+            return
+        self._record_host_slot_released(lease)
+
+    def _retry_unreleased_host_slots(self) -> None:
+        """Retry releasing host slots whose earlier release failed.
+
+        The gate keeps the pool's own leases and the slots that a failed acquisition may
+        have committed but could not release.
+        """
+        if self._host_admission is not None and self._host_admission.pending_release_count:
+            self._host_admission.retry_pending_releases()
+
+    def _record_host_slot_released(self, lease: HostAdmissionLease) -> None:
         if self._event_logger is not None:
             try:
                 self._event_logger.host_slot_released(

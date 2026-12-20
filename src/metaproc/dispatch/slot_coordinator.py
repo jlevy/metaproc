@@ -227,10 +227,10 @@ def _vehicle_b_lock_timeout_s() -> float:
 def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLockLease:
     """Acquire the Vehicle B per-label lock via the shared mkdir-lock helper.
 
-    Polls until acquired or the timeout elapses. Uses ``stale_after=None`` so
-    long LLM runs (10–22+ minutes) are never evicted by age while dead local
-    holders are still reclaimed immediately via ``mkdir_lock``'s scoped
-    owner-liveness check.
+    Polls until acquired or the timeout elapses. ``mkdir_lock`` is fail-closed
+    by design so long LLM runs (10–22+ minutes) are never evicted by age while
+    dead local holders are still reclaimed immediately via scoped
+    owner-liveness checks.
     The release side is :func:`_release_vehicle_b_label_lock` (called
     from teardown). Acquisition and release are split across two coordinator
     calls (``acquire_slot`` and ``teardown``), so this path uses
@@ -241,7 +241,6 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLockLease:
         return acquire_mkdir_lock(
             lock_path,
             timeout=timeout_s,
-            stale_after=None,
         )
     except MkdirLockTimeoutError as exc:
         msg = (

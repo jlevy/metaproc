@@ -23,6 +23,7 @@ seconds spent waiting, so ungoverned launches can be counted from the event log.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
@@ -67,19 +68,17 @@ async def admitted_launch(
     """Hold a host admission slot around one scalar-path launch.
 
     Yields the lease, or ``None`` when admission is disabled or unavailable. Release is
-    attempted on exit regardless of launch outcome. Release I/O failure can leave the
-    lease in place until later stale reclamation.
+    attempted on exit regardless of launch outcome. A release that fails stays in a set
+    that every scalar admission in this process shares with the others in its namespace,
+    and each of them retries the whole set before every scan of its wait: one already
+    waiting, one that starts while another launch runs, or the next one. A long
+    ``run-process`` orchestrator therefore does not hold the slot for the rest of the run.
     """
     if not enabled or limit <= 0:
         yield None
         return
 
-    gate = HostAdmissionGate(
-        root_dir=root_dir,
-        namespace=namespace,
-        limit=limit,
-        acquire_timeout_s=SCALAR_ACQUIRE_TIMEOUT_S,
-    )
+    gate = _scalar_gate(root_dir=root_dir, namespace=namespace, limit=limit)
     lease: HostAdmissionLease | None = None
 
     def record_wait() -> None:
@@ -124,8 +123,44 @@ async def admitted_launch(
     try:
         yield lease
     finally:
-        if lease is not None:
-            try:
-                gate.release(lease)
-            except OSError as exc:
-                logger.warning("could not release host admission slot for %s: %s", label, exc)
+        # release() logs its own failures and returns False. The lease then stays in the
+        # namespace's shared set, which every scalar admission retries.
+        if lease is not None and not gate.release(lease):
+            gate.defer_release(lease)
+
+
+# The first scalar gate of each namespace directory. Every later scalar gate in that
+# namespace is created with the first one's set of releases to finish
+# (`HostAdmissionGate(..., pending_releases=...)`). A slot held only by such a lease
+# reads as alive, so every admission that waits must retry it: a fault that clears
+# during a wait must not cost the whole timeout.
+_scalar_release_sets: dict[Path, HostAdmissionGate] = {}
+_scalar_release_sets_lock = threading.Lock()
+
+
+def _scalar_gate(*, root_dir: Path | None, namespace: str, limit: int) -> HostAdmissionGate:
+    """Return a gate for one scalar admission, created with its namespace's shared set.
+
+    The namespace directory is computed once, before the registry lock, and the gate is
+    built from it (its parent is already anchored, so the constructor keeps it), so the
+    lookup key, the gate's directory and the registry key are one value even if ``HOME``
+    or the working directory changes meanwhile. Releases left pending in other
+    namespaces are retried once here.
+    """
+    namespace_dir = HostAdmissionGate.namespace_dir_for(root_dir, namespace)
+    with _scalar_release_sets_lock:
+        first = _scalar_release_sets.get(namespace_dir)
+        gate = HostAdmissionGate(
+            root_dir=namespace_dir.parent,
+            namespace=namespace,
+            limit=limit,
+            acquire_timeout_s=SCALAR_ACQUIRE_TIMEOUT_S,
+            pending_releases=None if first is None else first.pending_releases,
+        )
+        if first is None:
+            _scalar_release_sets[namespace_dir] = gate
+        others = [g for d, g in _scalar_release_sets.items() if d != namespace_dir]
+    for other in others:
+        if other.pending_release_count:
+            other.retry_pending_releases()
+    return gate

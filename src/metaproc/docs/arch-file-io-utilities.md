@@ -111,8 +111,8 @@ helper expresses each one here.
 | Contract | What a reader may observe | Helper |
 | --- | --- | --- |
 | **Publish, replacement allowed** | No file, the old contents, or the complete new contents | `atomic_write_text`, `atomic_write_bytes`, `atomic_output_file`, `write_yaml_file`, `fmf_write`, `write_secret_text` |
-| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new file appears in one step | Stage the file, then use a no-replace commit primitive; no general helper is exported here |
-| **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `mkdir_lock.acquire_mkdir_lock` for directory claims, `path.open("x")` for files |
+| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new entry appears in one step | `mkdir_lock.acquire_mkdir_lock` for exclusive directory locks (stages `owner.json`, commits via 1-syscall `os.rename`); no general single-file helper is exported here |
+| **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `path.open("x")` for files |
 | **Append** | Records accumulate; concurrent writers do not race on the file position | `path.open("a")` |
 | **Live stream** | Output as the producer writes it, incomplete by design | `path.open("w")` handed to a subprocess or a tailing reader |
 | **Private staging** | Nothing — the file has no published destination | `temp_output_file`, `temp_output_dir` |
@@ -126,6 +126,16 @@ Exclusive creation is a separate contract: `open("x")` prevents overwriting an e
 file, but exposes the new name before its contents are written.
 It is suitable for claims whose readers already handle incomplete initialization, not
 for publishing a completed document atomically.
+
+**Directory lock cutover note (`mkdir_lock`):** `acquire_mkdir_lock` stages a populated
+directory containing `owner.json` and commits it to `lock_path` via a single `os.rename`
+syscall.
+Because POSIX `rename(non_empty_dir, empty_dir)` atomically replaces an existing
+**empty** directory, this protocol requires exclusive ownership of `lock_path` and is
+**not rolling-upgrade compatible** with pre-v2 processes that still acquire locks via
+bare `os.mkdir(lock_path)`. Drain or cut over workers together when upgrading
+shared-filesystem deployments (such as NFS or Filestore) rather than running pre-v2 and
+v2 `metaproc` binaries concurrently against the same lock directories.
 
 Routing an append or a live stream through replacement **weakens** it.
 An append forced through replace-the-whole-file has to read and rewrite the file, which
