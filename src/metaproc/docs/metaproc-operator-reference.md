@@ -1606,19 +1606,28 @@ signaled; this includes every process named by a `runpool-status.yaml` from an e
 release, which recorded no starts.
 A process running as a different user from the owner of the record that names it is
 reported as `foreign_owner` with nothing signaled.
-A record that names a PID out of range for a process ID is refused with nothing
-signaled. The command exits 1 when it left a process unsignaled for either reason, or
-when the operating system refused a signal (`permission_denied`).
+A record that names a PID out of range for a process ID, or that cannot be parsed, is
+refused with nothing signaled.
+The command exits 1 when it left a process unsignaled for either reason, or when the
+operating system refused a signal (`permission_denied`). On Linux it pins each verified
+process with a pidfd and signals it through that pidfd, and on Linux 6.9 and later its
+process group too. Older kernels signal the group by number after checking that the
+pinned process is still alive, so a new group could take the number only if that process
+was its group’s last member and exited in between.
 
 Who may write a run directory decides what `metaproc kill` acts on.
 Only the run’s owner, the user its orchestrator runs as, should be able to write the run
-directory and its `.state/`. On the way to the run directory, `metaproc kill` follows
-only symbolic links that root or the user running it owns; it refuses a link that anyone
-else owns, since whoever owns the link chooses which run it names, so name the run
-directory itself. Inside the run, it refuses a `.state/`, status file or lease that is a
-symbolic link, and, without `--force`, a status file or lease owned by a user other than
-the run directory’s owner.
-It clears a lease only through the `.state/` it opened.
+directory and its `.state/`. Whoever can rename entries in a directory on the path to
+the run also decides which run the path names: in a directory that others can write and
+that lacks the sticky bit, such as a shared runs directory, any of them can rename
+another run into the name you give, so each directory on the path should be writable
+only by its owner, or sticky.
+On the way to the run directory, `metaproc kill` follows only symbolic links that root
+or the user running it owns; it refuses a link that anyone else owns, since whoever owns
+the link chooses which run it names, so name the run directory itself.
+Inside the run, it refuses a `.state/`, status file or lease that is a symbolic link,
+and, without `--force`, a status file or lease owned by a user other than the run
+directory’s owner. It clears a lease only through the `.state/` it opened.
 Run as root on another user’s run, it then signals only processes that run as that user.
 
 Useful options:
@@ -1630,9 +1639,14 @@ Useful options:
   has a start to compare, or a pool whose status names another host or boot.
   A status from an earlier release has neither, so check its PIDs before using
   `--force`. When the pool process is gone but its status, written on this host and
-  boot, lists running workers, `--force` also stops them, with the same checks
+  boot, lists running workers, `--force` also stops those whose recorded start matches.
+  With the pool gone nothing else vouches for the status, so a worker whose start was
+  not recorded or cannot be read is left alone as `unverified_owner`
 - `--variant <name>` limits a pool stop to matching worker labels
-- `--format json` returns a machine-readable result
+- `--format json` returns a machine-readable result.
+  When the lease owner stopped but its lease could not be cleared, for example because
+  the lease lock was not free, the result says `lease_cleared: false` and gives the
+  reason, with the run’s own lock path, in `lease_error`
 
 For cloud runs:
 

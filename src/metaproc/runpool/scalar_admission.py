@@ -141,21 +141,25 @@ _scalar_release_sets_lock = threading.Lock()
 def _scalar_gate(*, root_dir: Path | None, namespace: str, limit: int) -> HostAdmissionGate:
     """Return a gate for one scalar admission, created with its namespace's shared set.
 
-    Releases left pending in other namespaces are retried once here.
+    The namespace directory is computed once, before the registry lock, and the gate is
+    built from it (its parent is already anchored, so the constructor keeps it), so the
+    lookup key, the gate's directory and the registry key are one value even if ``HOME``
+    or the working directory changes meanwhile. Releases left pending in other
+    namespaces are retried once here.
     """
     namespace_dir = HostAdmissionGate.namespace_dir_for(root_dir, namespace)
     with _scalar_release_sets_lock:
         first = _scalar_release_sets.get(namespace_dir)
         gate = HostAdmissionGate(
-            root_dir=root_dir,
+            root_dir=namespace_dir.parent,
             namespace=namespace,
             limit=limit,
             acquire_timeout_s=SCALAR_ACQUIRE_TIMEOUT_S,
             pending_releases=None if first is None else first.pending_releases,
         )
         if first is None:
-            _scalar_release_sets[gate.namespace_dir] = gate
-        others = [g for d, g in _scalar_release_sets.items() if d != gate.namespace_dir]
+            _scalar_release_sets[namespace_dir] = gate
+        others = [g for d, g in _scalar_release_sets.items() if d != namespace_dir]
     for other in others:
         if other.pending_release_count:
             other.retry_pending_releases()
