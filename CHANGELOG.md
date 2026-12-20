@@ -42,8 +42,10 @@ development series.
   initial PID namespace.
   Any other owner is unknown and is never reclaimed automatically: a slot or lock left
   on another host, in a container, or by an unreadable record stays until an operator
-  removes it (see
-  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)),
+  clears it (see
+  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)
+  and
+  [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)),
   and an orchestrator lease is taken over once its heartbeat expires.
   Machines that share a run, lock or slot directory must not share both a host name and
   a machine id; give cloned machines their own `/etc/machine-id`. `metaproc kill`
@@ -70,14 +72,21 @@ development series.
   Empty lock directories left by v0.7.0 need no cleanup.
   A lock whose holder cannot be proven dead, such as one held on another host or by a
   preempted VM, is released with `strif.release_mkdir_lock(lock_path, token=...)` using
-  the token from the timeout error or `<lock>/lock_info.json`. Deployments that ran
-  unreleased development builds may also have `owner.json` or `.owner/` inside lock
-  directories, and `.<name>.stage-*`, `.<name>.stale-*`, `.<name>.clean-*` or
-  `.<name>.guard-*` entries beside them; strif never reclaims or prunes these, so remove
-  them while no Metaproc process is running.
+  the token from the timeout error or `<lock>/lock_info.json`;
+  [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)
+  gives a command that runs it from a shell.
+  Deployments that ran unreleased development builds may also have `owner.json` or
+  `.owner/` inside lock directories, and `.<name>.stage-*`, `.<name>.stale-*`,
+  `.<name>.clean-*` or `.<name>.guard-*` entries beside them; strif never reclaims or
+  prunes these, so remove them while no Metaproc process is running.
   A `with` block whose lock another process released or reclaimed now fails with
   `LockLostError` on exit instead of continuing silently.
   See [Directory Locks](src/metaproc/docs/arch-file-io-utilities.md#directory-locks).
+- **New timestamped run IDs carry a six-digit sub-second fraction.** The run ID that
+  `metaproc run-process` allocates when none is given now looks like
+  `run-20261220T095210Z.211663.2tb0riz0f5`, where v0.7.0’s fraction had ten digits, and
+  a `RUN_ID_TEMPLATE` that uses `{timestamped_uid}` gets six digits too.
+  IDs with ten digits stay valid; scripts that match run IDs should accept both.
 
 ### Fixed
 

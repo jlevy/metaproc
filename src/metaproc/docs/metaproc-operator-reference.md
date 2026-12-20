@@ -561,6 +561,35 @@ Three kinds stay:
   a `.slot-N.stale-<32 hex digits>` tombstone that is never pruned.
   Delete these when no launcher is running.
 
+### Clearing Stuck Locks
+
+Metaproc’s directory locks (listed under Directory Locks in
+`metaproc help arch-file-io`) come from strif.
+A lock whose holder is proven dead, by the rule host slots use, is reclaimed by the next
+process that waits for it.
+One whose holder cannot be proven dead (on another host, in a container after a reboot,
+on a preempted VM) is never reclaimed: a waiter times out with a message that names the
+holder’s PID, host and token, which `<lock>/lock_info.json` also records.
+
+To release one, first make sure that the holder process is gone on the host the message
+names. Then release the lock with its token:
+
+```bash
+uv run --no-project --with 'strif>=4.0.0rc1' python -c \
+  "import strif; print(strif.release_mkdir_lock('<lock>', token='<token>'))"
+```
+
+`True` means the lock is released.
+`False` means the lock no longer holds that token, because it was released already or
+another process holds it now; nothing is changed.
+Never `rm -r` a lock directory: a lock that changed hands after you looked belongs to a
+live holder.
+
+A lock that strif reports as not a valid `mkdir_lock/v1.0` lock, such as one holding
+`owner.json` from an unreleased development build, has no token and is never reclaimed.
+Stop every Metaproc process that uses it, then remove it together with the
+`.<name>.locktmp/` beside it and any other leftovers that Directory Locks lists.
+
 ## Iterating on a Single Step
 
 This is the routine “I edited one step, rerun the process and reuse everything else”

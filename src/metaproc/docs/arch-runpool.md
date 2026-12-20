@@ -535,7 +535,9 @@ The rule has limits:
   any other namespace is numbered when it is created, from numbers the kernel recycles,
   so an equal number on another boot or host proves nothing.
   A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
-  reclaims a slot or lock across a reboot of its host: an operator removes it.
+  reclaims a slot or lock across a reboot of its host: an operator clears the slot
+  (Clearing Stuck Host Slots in the operator reference) and releases the lock by its
+  token (Clearing Stuck Locks).
   Its orchestrator lease is still taken over once the heartbeat has expired.
   Within one boot, a container’s dead holders are reclaimed as usual, because the boot
   id differs on every other host.
@@ -547,7 +549,8 @@ The rule has limits:
   one in a container or a WSL2 distribution; one on a machine with a generic host name,
   without a machine id, or whose machine id changed; and one on a platform without an
   exact boot-session id.
-  For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup.
+  For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup;
+  a lock is released by its token, never deleted (Clearing Stuck Locks).
   An orchestrator lease needs none: an owner the reader cannot judge loses its lease
   once its heartbeat has expired.
   An owner in another time namespace than the reader, or seen through a `/proc` mounted

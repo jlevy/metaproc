@@ -213,11 +213,18 @@ cases instead, so teardown and the daemon’s next scan still run.
 **Recovering a lock whose holder cannot be proven dead** (a holder on another host, a
 preempted VM, a restarted container): confirm that the holder process named in
 `<lock>/lock_info.json` or in the timeout message is gone, then call
-`strif.release_mkdir_lock(lock_path, token="<token>")`. A wrong or stale token releases
-nothing.
-Never `rm -r` a lock directory: an empty directory at a lock path is replaced by
-the next acquirer, and a directory that changed hands after you looked is a successor’s
-lock.
+`strif.release_mkdir_lock(lock_path, token="<token>")`. From a shell:
+
+```bash
+uv run --no-project --with 'strif>=4.0.0rc1' python -c \
+  "import strif; print(strif.release_mkdir_lock('<lock>', token='<token>'))"
+```
+
+It prints `True` once the lock is released.
+A stale token releases nothing and prints `False`, and a malformed one raises
+`ValueError`. Never `rm -r` a lock directory: an empty directory at a lock path is
+replaced by the next acquirer, and a directory that changed hands after you looked is a
+successor’s lock.
 
 **Upgrading from v0.7.0 is not rolling.** Metaproc v0.7.0 and earlier hold a lock as a
 bare empty directory, and the two formats do not exclude each other: on POSIX an
