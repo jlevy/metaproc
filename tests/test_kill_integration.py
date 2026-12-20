@@ -97,36 +97,41 @@ def test_kill_cli_no_pool(tmp_path: Path) -> None:
 
 
 def test_kill_cli_orchestrator_only(tmp_path: Path) -> None:
-    """Before a runpool exists, kill targets the local orchestrator lease owner."""
+    """Before a runpool exists, kill targets the local orchestrator lease owner.
+
+    The lease is a v0.7.0 one, which records no process start, so its owner is signaled
+    by PID; a stand-in process holds that PID.
+    """
     lease_dir = tmp_path / STATE_DIR
     lease_dir.mkdir(parents=True)
     lease_path = lease_dir / ORCHESTRATOR_LEASE_FILE
-    data = {
-        "owner_type": "local",
-        "owner_host": os.uname().nodename,
-        "owner_pid": 424242,
-        "owner_token": "tok",
-        "started_at": "2026-05-14T23:00:00",
-        "last_heartbeat_at": "2026-05-14T23:00:00",
-        "command_summary": "run-process test",
-    }
-    with atomic_output_file(lease_path) as tmp:
-        Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+    owner = subprocess.Popen(["sleep", "600"])
+    try:
+        data = {
+            "owner_type": "local",
+            "owner_host": os.uname().nodename,
+            "owner_pid": owner.pid,
+            "owner_token": "tok",
+            "started_at": "2026-05-14T23:00:00",
+            "last_heartbeat_at": "2026-05-14T23:00:00",
+            "command_summary": "run-process test",
+        }
+        with atomic_output_file(lease_path) as tmp:
+            Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
-    def fake_kill(pid: int, sig: signal.Signals | int) -> None:
-        assert pid == 424242
-        if sig == 0:
-            raise ProcessLookupError
-
-    with patch("metaproc.commands.kill.os.kill", side_effect=fake_kill):
         result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
 
-    assert result.exit_code == 0
-    payload = json.loads(result.output)
-    assert payload["scope"] == "orchestrator"
-    assert payload["status"] == "terminated"
-    assert payload["lease_cleared"] is True
-    assert not lease_path.exists()
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["scope"] == "orchestrator"
+        assert payload["status"] == "terminated"
+        assert payload["lease_cleared"] is True
+        assert not lease_path.exists()
+        assert owner.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait()
 
 
 def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) -> None:
@@ -153,7 +158,7 @@ def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) ->
     with atomic_output_file(lease_path) as tmp:
         Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
-    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+    with patch("metaproc.commands.kill.signal_verified", return_value="killed") as mock_kill:
         result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
     assert result.exit_code == 1
     mock_kill.assert_not_called()
@@ -166,7 +171,7 @@ def test_kill_cli_refuses_mismatched_boot_id_and_recycled_pid(tmp_path: Path) ->
     with atomic_output_file(lease_path) as tmp:
         Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
-    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+    with patch("metaproc.commands.kill.signal_verified", return_value="killed") as mock_kill:
         result = runner.invoke(app, ["kill", str(tmp_path), "--format", "json"])
     assert result.exit_code == 0
     mock_kill.assert_not_called()
@@ -227,7 +232,7 @@ def test_kill_local_orchestrator_reports_a_dead_owner_as_already_exited(
 
     run_dir = tmp_path / "run"
     lease_path = _dead_owner_lease(run_dir)
-    with patch("metaproc.commands.kill._send_signal") as send_signal:
+    with patch("metaproc.commands.kill.signal_verified") as send_signal:
         result = _kill_local_orchestrator(run_dir, sig="SIGTERM", force=False)
     send_signal.assert_not_called()
     assert result is not None
@@ -365,7 +370,7 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
     }
     with atomic_output_file(lease_path) as tmp:
         Path(tmp).write_text(to_yaml_string(v2_missing_boot), encoding="utf-8")
-    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+    with patch("metaproc.commands.kill.signal_verified", return_value="killed") as mock_kill:
         out = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
     assert out is not None and out["status"] == "remote_orchestrator"
     mock_kill.assert_not_called()
@@ -380,7 +385,7 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
     monkeypatch.setattr(pl, "local_machine_id", lambda: None)
     monkeypatch.setattr(pl, "local_pidns", lambda: None)
     monkeypatch.setattr(pl, "local_timens", lambda: None)
-    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+    with patch("metaproc.commands.kill.signal_verified", return_value="killed") as mock_kill:
         with patch("metaproc.commands.kill.is_local_pid_alive", return_value=False):
             out2 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
     assert out2 is not None and out2["status"] == "terminated"
@@ -391,7 +396,7 @@ def test_kill_local_orchestrator_handles_concurrent_removal_and_strict_v2_scope(
     with atomic_output_file(lease_path) as tmp:
         Path(tmp).write_text(to_yaml_string(empty_host), encoding="utf-8")
     monkeypatch.setattr(pl, "local_host", lambda: "")
-    with patch("metaproc.commands.kill.os.kill") as mock_kill:
+    with patch("metaproc.commands.kill.signal_verified", return_value="killed") as mock_kill:
         out3 = _kill_local_orchestrator(tmp_path, sig="SIGTERM", force=False)
     assert out3 is not None and out3["status"] == "remote_orchestrator"
     mock_kill.assert_not_called()

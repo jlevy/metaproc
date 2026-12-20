@@ -4,10 +4,11 @@ This module is self-contained within the runpool package: it reads
 ``runpool-status.yaml``, writes a sentinel file, and sends OS signals.
 No dependencies on metaproc engine or domain logic.
 
-Records are read through :class:`RunDirectory`, which never follows a symbolic link
-inside the run directory and reports who owns each record. A PID from a record is
-signaled only once :func:`judge_target` has verified that the process holding it now is
-the one the record names, and that it belongs to the record's owner.
+Records are read through :class:`RunDirectory`, which reaches the run directory
+following only symbolic links that root or the caller owns, never follows a link inside
+it, and reports who owns each record. A PID from a record is signaled only once
+:func:`judge_target` has verified that the process holding it now is the one the record
+names, and that it belongs to the record's owner.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import signal
 import stat
 import sys
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -66,6 +68,16 @@ _DIR_FD_OPS = bool(
 )
 # `open(O_NOFOLLOW)` on a symbolic link fails with ELOOP (Linux, macOS) or EMLINK (FreeBSD).
 _LINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK})
+# Walking to a run directory needs only search permission on each directory where
+# `O_PATH` exists (Linux); elsewhere each directory on the path must also be readable.
+_O_PATH = getattr(os, "O_PATH", 0)
+_WALK_FLAGS = (_O_PATH or os.O_RDONLY) | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+_MAX_LINKS_FOLLOWED = 40  # Linux's MAXSYMLINKS
+# The largest PID a platform can have (as in `metaproc.io.process_liveness`); `os.kill`
+# and `os.pidfd_open` raise `OverflowError` above it.
+MAX_PID = 0xFFFF_FFFF if sys.platform == "win32" else 0x7FFF_FFFF
+# `pidfd_send_signal` flag (Linux 6.9): signal the process group of the pinned process.
+_PIDFD_SIGNAL_PROCESS_GROUP = getattr(signal, "PIDFD_SIGNAL_PROCESS_GROUP", 4)
 
 
 class UntrustedRunRecordError(RuntimeError):
@@ -82,14 +94,77 @@ class RunRecord:
     """``None`` where the platform has no file owners (Windows)."""
 
 
+def trusted_link_owners() -> frozenset[int]:
+    """Return the uids whose symbolic links ``metaproc kill`` follows to a run directory."""
+    return frozenset({0, os.geteuid()})
+
+
+def _split_path(path: str) -> list[str]:
+    return [part for part in path.split(os.sep) if part not in ("", ".")]
+
+
+def open_run_dir(run_dir: Path) -> int:
+    """Open *run_dir* as a directory, following only symbolic links that root or the caller own.
+
+    Each component is opened with ``O_NOFOLLOW`` relative to the directory before it,
+    so no component can be swapped for a link between two steps. A symbolic link on the
+    way is followed only when root or the caller owns it; any other link raises
+    :class:`UntrustedRunRecordError`, because whoever owns it chooses which run the path
+    names, and ``metaproc kill`` run by root would then act on a run of root's choosing.
+    """
+    path = os.fspath(run_dir)
+    parts = deque(_split_path(path))
+    shown = Path("/" if os.path.isabs(path) else ".")
+    fd = os.open("/" if os.path.isabs(path) else ".", _WALK_FLAGS)
+    links_followed = 0
+    try:
+        while parts:
+            name = parts.popleft()
+            try:
+                next_fd = os.open(name, _WALK_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno not in _LINK_ERRNOS | {errno.ENOTDIR}:
+                    raise
+                link = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISLNK(link.st_mode):
+                    raise
+                target = os.readlink(name, dir_fd=fd)
+                if link.st_uid not in trusted_link_owners():
+                    raise UntrustedRunRecordError(
+                        f"{terminal_safe(shown / name)} is a symbolic link (to "
+                        f"{terminal_safe(target)}) owned by uid {link.st_uid}. metaproc kill "
+                        "follows only links that root or you own on the way to a run "
+                        "directory, since whoever owns a link chooses which run it names. "
+                        "Name the run directory itself. Nothing was signaled."
+                    ) from None
+                links_followed += 1
+                if links_followed > _MAX_LINKS_FOLLOWED:
+                    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path) from None
+                parts.extendleft(reversed(_split_path(target)))
+                if os.path.isabs(target):
+                    os.close(fd)
+                    fd = os.open("/", _WALK_FLAGS)
+                    shown = Path("/")
+                continue
+            os.close(fd)
+            fd = next_fd
+            shown /= name
+        return os.open(".", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 class RunDirectory:
     """A run directory opened for ``metaproc kill``.
 
-    The run directory itself is opened as the operator named it, but ``.state/`` and the
-    records are opened without following symbolic links (``O_NOFOLLOW``, relative to the
-    opened directory), so a link planted inside the run cannot redirect a read or the
-    kill sentinel to another run or file. Where the platform lacks ``O_NOFOLLOW`` and
-    ``dir_fd`` support, the same refusal is made with ``lstat`` before each access.
+    The run directory is reached through :func:`open_run_dir`, which follows only
+    symbolic links that root or the caller owns, and ``.state/`` and the records are
+    opened without following symbolic links (``O_NOFOLLOW``, relative to the opened
+    directory), so a link planted on the way to the run or inside it cannot redirect a
+    read, a signal or the kill sentinel to another run or file. Where the platform lacks
+    ``O_NOFOLLOW`` and ``dir_fd`` support (Windows, which has no file owners for these
+    checks), the run directory is opened as named and the refusal inside it is made with
+    ``lstat`` before each access.
     """
 
     def __init__(self, run_dir: Path) -> None:
@@ -98,7 +173,7 @@ class RunDirectory:
         self._state_fd: int | None = None
         self._state_stat: os.stat_result | None = None
         if _DIR_FD_OPS:
-            self._run_fd = os.open(run_dir, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+            self._run_fd = open_run_dir(run_dir)
             try:
                 run_stat = os.fstat(self._run_fd)
                 self._open_state(create=False)
@@ -229,11 +304,38 @@ class RunDirectory:
                 "If you trust whoever wrote it, rerun with --force."
             )
 
-    def state_dir_unchanged(self) -> bool:
-        """Return whether ``.state/`` is still the directory that was opened.
+    @property
+    def opened_by_fd(self) -> bool:
+        """Whether the run directory is held open (``dir_fd`` support), not used by path."""
+        return self._run_fd is not None
 
-        Callers that must act on a record by path, such as clearing a lease under its
-        lock, check this first.
+    def state_dir_handle(self) -> tuple[int, Path] | None:
+        """Return the opened ``.state/`` as a descriptor and a path that names it.
+
+        On Linux the path is ``/proc/self/fd/<fd>``, which keeps naming the opened
+        directory after ``.state`` is renamed or replaced by a link, so a lock taken by
+        that path is the opened directory's lock. Elsewhere it is ``<run>/.state`` while
+        that still names the opened directory, which a racing writer of the run directory
+        can change afterwards. ``None`` without an opened ``.state/`` (no ``dir_fd``
+        support, or no ``.state/``), or when ``<run>/.state`` no longer names it.
+        """
+        if self._state_fd is None or self._state_stat is None:
+            return None
+        opened = (self._state_stat.st_dev, self._state_stat.st_ino)
+        by_fd = Path(f"/proc/self/fd/{self._state_fd}")
+        with contextlib.suppress(OSError):
+            st = os.stat(by_fd)
+            if (st.st_dev, st.st_ino) == opened:
+                return self._state_fd, by_fd
+        if self.state_dir_unchanged():
+            return self._state_fd, self.path / STATE_DIR
+        return None
+
+    def state_dir_unchanged(self) -> bool:
+        """Return whether ``<run>/.state`` still names the directory that was opened.
+
+        Where ``.state/`` cannot be held open (no ``dir_fd`` support), callers that must
+        act on a record by path check this first.
         """
         if self._state_stat is None:
             return False
@@ -324,10 +426,22 @@ class KillResult:
     ``signaled``, ``already_exited``, ``permission_denied``, or a NOT_SIGNALED status."""
 
     @property
+    def signaled_count(self) -> int:
+        """How many of the targeted processes were signaled."""
+        return sum(1 for kp in self.killed_processes if kp.status == "killed")
+
+    @property
     def left_unsignaled(self) -> bool:
         """Whether a recorded process was left alone that ``--force`` would signal."""
         return self.pool_signal in NOT_SIGNALED_STATUSES or any(
             kp.status in NOT_SIGNALED_STATUSES for kp in self.killed_processes
+        )
+
+    @property
+    def permission_denied(self) -> bool:
+        """Whether signaling the pool or a targeted process was refused by the OS."""
+        return self.pool_signal == "permission_denied" or any(
+            kp.status == "permission_denied" for kp in self.killed_processes
         )
 
 
@@ -441,6 +555,40 @@ def _send_signal(pid: int, sig: int, pidfd: int | None) -> str:
     return "killed"
 
 
+def _signal_group(pid: int, sig: int, pidfd: int | None) -> str:
+    """Signal the process group that *pid* leads and return a status string.
+
+    Through *pidfd* (``PIDFD_SIGNAL_PROCESS_GROUP``, Linux 6.9 and later) the signal
+    reaches the group of the pinned process, whose number cannot be reused while the
+    group has members, and never a newer process that has taken the number since. On
+    an older kernel, which rejects the flag with ``EINVAL``, or where there are no
+    pidfds, the group is signaled by number with ``os.killpg`` after the pinned process
+    is checked to be alive: the number could then be reused only if the verified process
+    was its group's last member and exited in between.
+    """
+    if pidfd is not None:
+        try:
+            signal.pidfd_send_signal(pidfd, sig, None, _PIDFD_SIGNAL_PROCESS_GROUP)  # pyright: ignore[reportAttributeAccessIssue]
+        except ProcessLookupError:
+            return "already_exited"
+        except PermissionError:
+            return "permission_denied"
+        except OSError as exc:
+            if exc.errno != errno.EINVAL:
+                raise
+            if _send_signal(pid, 0, pidfd) == "already_exited":
+                return "already_exited"
+        else:
+            return "killed"
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        return "already_exited"
+    except PermissionError:
+        return "permission_denied"
+    return "killed"
+
+
 def signal_verified(
     pid: int,
     sig: int,
@@ -453,11 +601,14 @@ def signal_verified(
     On Linux the PID is pinned with a pidfd before *judge* runs and signaled through it
     afterwards, so the check and the signal see the same process. With *group*, a
     verified process that leads its own process group (a pool child, which is started in
-    a new session) is signaled with its whole group; the kernel does not reuse a PID
-    while a group of that number has members. A process that has joined another group
-    is signaled alone.
+    a new session) is signaled with its whole group, through the same pidfd where the
+    kernel supports it (see :func:`_signal_group`). A process that has joined another
+    group is signaled alone. Without pidfds (macOS) the PID is signaled by number right
+    after *judge* verifies it.
+
+    A PID above the platform's largest names no process and is ``already_exited``.
     """
-    if isinstance(pid, bool) or pid <= 0:
+    if isinstance(pid, bool) or pid <= 0 or pid > MAX_PID:
         return "already_exited"
     pidfd = _open_pidfd(pid)
     try:
@@ -472,13 +623,7 @@ def signal_verified(
             except PermissionError:
                 return "permission_denied"
             if leads_group:
-                try:
-                    os.killpg(pid, sig)
-                except ProcessLookupError:
-                    return "already_exited"
-                except PermissionError:
-                    return "permission_denied"
-                return "killed"
+                return _signal_group(pid, sig, pidfd)
         return _send_signal(pid, sig, pidfd)
     finally:
         if pidfd is not None:
@@ -564,13 +709,16 @@ def kill_pool(
     reported as ``unverified_owner`` and signaled only with ``force``.
 
     `force` sends SIGKILL immediately (no SIGTERM grace period), and also signals a
-    process that cannot be verified or that another user owns.
+    process that cannot be verified or that another user owns. When the pool process is
+    gone but its status, written in this scope, lists running children, `force` also
+    judges and signals those children; without it the pool is reported as not running.
     `drain` writes the sentinel but does not kill running processes.
 
     Raises :class:`FileNotFoundError` when no status file exists,
-    :class:`UntrustedRunRecordError` for a symlinked entry or (without ``force``) a
+    :class:`UntrustedRunRecordError` for a symlinked entry, a run directory reached
+    through another user's symbolic link, a PID out of range, or (without ``force``) a
     record that another user wrote, and :class:`RuntimeError` when the pool is not
-    running or ran elsewhere.
+    running or ran elsewhere, or the sentinel cannot be written.
     """
     now = datetime.now(UTC)
     missing = FileNotFoundError(f"No pool status file at {run_dir / STATE_DIR / POOL_STATUS_FILE}")
@@ -603,10 +751,33 @@ def _kill_recorded_pool(
     force: bool,
 ) -> KillResult:
     pool_name = f"Pool {terminal_safe(pool_status.pool_id)} (pid {pool_status.pid})"
+    targets = _select_targets(pool_status.processes, variant)
+    for pid in (pool_status.pid, *(parse_pid(p.pid) for p in targets)):
+        if pid is not None and pid > MAX_PID:
+            raise UntrustedRunRecordError(
+                f"{terminal_safe(record.path)} names PID {pid}, which is out of range for a "
+                "process ID. Nothing was signaled."
+            )
     scope = _pool_scope(pool_status)
     verdict = "exited" if pool_status.stopped_at is not None else _judge_pool(pool_status, scope)
-    if verdict == "exited":
-        raise RuntimeError(f"{pool_name} is not running")
+    # Children run in their own sessions, so they can outlive a pool that was SIGKILLed
+    # or OOM-killed. With `force`, those whose start the status recorded in this scope
+    # are judged and signaled as a live pool's are.
+    orphans = (
+        verdict == "exited"
+        and pool_status.stopped_at is None
+        and scope == "local"
+        and not drain
+        and bool(targets)
+    )
+    if verdict == "exited" and not (orphans and force):
+        hint = (
+            f"; its status lists {len(targets)} running processes that may have outlived it. "
+            "Rerun with --force to stop those that can still be verified"
+            if orphans
+            else ""
+        )
+        raise RuntimeError(f"{pool_name} is not running{hint}")
     if verdict == "remote":
         raise RuntimeError(
             f"{pool_name} ran on a different host, machine, boot session, PID namespace, or "
@@ -616,10 +787,18 @@ def _kill_recorded_pool(
 
     # Write sentinel file.
     effective_sig = "SIGKILL" if force else sig
-    sentinel = run.write_state_file(
-        POOL_KILL_SENTINEL_FILE,
-        _render_sentinel(reason="user_requested", sig=effective_sig, variant=variant, drain=drain),
-    )
+    try:
+        sentinel = run.write_state_file(
+            POOL_KILL_SENTINEL_FILE,
+            _render_sentinel(
+                reason="user_requested", sig=effective_sig, variant=variant, drain=drain
+            ),
+        )
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot write the kill sentinel in {terminal_safe(run.path / STATE_DIR)}: "
+            f"{exc.strerror or exc}. Nothing was signaled."
+        ) from exc
     log.info("Kill sentinel written to %s", sentinel)
 
     result = KillResult(
@@ -639,7 +818,6 @@ def _kill_recorded_pool(
 
     # Kill child process groups directly.
     os_sig = signal.SIGKILL if force else signal.SIGTERM
-    targets = _select_targets(pool_status.processes, variant)
 
     for proc_status in targets:
         pid = parse_pid(proc_status.pid)
@@ -667,6 +845,10 @@ def _kill_recorded_pool(
                 status=status,
             )
         )
+
+    if orphans:
+        result.pool_signal = "already_exited"
+        return result
 
     owner = pool_status.owner
 
