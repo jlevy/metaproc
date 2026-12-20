@@ -575,7 +575,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable mutex is strif’s `mkdir_lock` (`mkdir_lock/v1.0`: a directory holding
 `lock_info.json`, with fail-closed dead-owner reclaim; see the
-[strif reference](https://github.com/jlevy/strif/blob/9d196a0d20dcf629292f413aeb412ee1809c0fda/docs/mkdir-lock-reference.md)).
+[strif reference](https://github.com/jlevy/strif/blob/45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1/docs/mkdir-lock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

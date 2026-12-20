@@ -177,7 +177,7 @@ token, host, PID, boot and a keyed hash of its machine ID) in a sibling
 `.<name>.locktmp/` directory and publishes it to the lock path with one `os.rename`. A
 release or a dead-owner reclaim moves the lock aside first, so a normal release leaves
 nothing behind. The
-[strif reference](https://github.com/jlevy/strif/blob/9d196a0d20dcf629292f413aeb412ee1809c0fda/docs/mkdir-lock-reference.md)
+[strif reference](https://github.com/jlevy/strif/blob/45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1/docs/mkdir-lock-reference.md)
 specifies the format, the protocol, the liveness rules and operator recovery.
 
 | Lock | Location | Parent created on demand |
@@ -192,8 +192,11 @@ specifies the format, the protocol, the liveness rules and operator recovery.
 
 A holder proven dead on this machine (the same host name and machine ID) and in the same
 PID and time namespace is reclaimed automatically, whether it died in this boot or,
-where the machine ID and exact boot IDs show it, an earlier one; metaproc’s lease and
-host-slot records use the same rule.
+where the machine ID and exact boot IDs show it and the holder ran in the host’s own PID
+namespace, an earlier one.
+A holder in a container or a WSL2 distribution is therefore not reclaimed after a reboot
+and needs the recovery below.
+Metaproc’s lease and host-slot records use the same rule.
 Anything else fails closed: a waiter times out with `LockTimeoutError`, whose message
 and `holder_token` name the holder.
 When a `with mkdir_lock(...)` block exits normally but the lock was released or
@@ -330,7 +333,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif) and its
-  [directory lock reference](https://github.com/jlevy/strif/blob/9d196a0d20dcf629292f413aeb412ee1809c0fda/docs/mkdir-lock-reference.md)
+  [directory lock reference](https://github.com/jlevy/strif/blob/45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

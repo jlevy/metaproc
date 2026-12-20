@@ -137,7 +137,7 @@ bump = true
 # `[exclude-newer-package]`, and relock. Until then the installed-wheel smoke test in
 # `make build` cannot resolve strif from PyPI, which keeps this pin from shipping.
 [tool.uv.sources]
-strif = { git = "https://github.com/jlevy/strif", rev = "9d196a0d20dcf629292f413aeb412ee1809c0fda" }
+strif = { git = "https://github.com/jlevy/strif", rev = "45d9e49962e0a7f39d0ad92bc5e44c4191ce61b1" }
 
 # ---- Ruff ----
 
