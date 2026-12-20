@@ -573,20 +573,30 @@ One whose holder cannot be proven dead (on another host, in a container after a 
 or a restart, on a preempted VM) is never reclaimed, unless the deployment sets an
 instance id (below): a waiter times out with a message that names the holder’s PID, host
 and token, which `<lock>/lock_info.json` also records.
-Waiting longer does not help: a timeout bounds one wait and never expires a lock.
+A timeout bounds one wait and never expires a lock.
 The error’s `holder_state` says which case it is: `running` or `contended` means the
-lock is busy, so retry later; `unknown` means the holder could not be proven dead, so
-release it as below once you have confirmed that it is gone; `dead` means it was proven
-dead but not reclaimed, which a retry usually fixes; `invalid` is the last case below.
+lock is busy, so retry later; `unknown` means the holder could not be proven dead: it
+may still be working elsewhere, such as a dispatch on another host that shares the lock
+directory, so wait for it, or release the lock as below once you have confirmed that it
+is gone; `dead` means it was proven dead but not reclaimed, which a retry usually fixes;
+`invalid` is the last case below.
 
 To release one, first make sure that the holder process is gone on the host the message
-names. Then release the lock with its token:
+names. Then release the lock with its token.
+Put the lock path and the token in shell variables and pass them as arguments, never
+inside the Python code, because whoever can write the lock’s directory chooses what
+`lock_info.json` holds:
 
 ```bash
-uv run --no-project --with 'strif>=4.0.0rc1' python -c \
-  "import strif; print(strif.release_mkdir_lock('<lock>', token='<token>'))"
+LOCK='<lock path>'
+TOKEN=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$LOCK/lock_info.json")
+uv run --no-project --with 'strif==4.0.0rc1' python -c \
+  'import sys, strif; print(strif.release_mkdir_lock(sys.argv[1], token=sys.argv[2]))' \
+  "$LOCK" "$TOKEN"
 ```
 
+The token in the timeout message is the same; strif shows one only for a valid record,
+so it can be pasted as `TOKEN='<token>'` instead.
 `True` means the lock is released.
 `False` means the lock no longer holds that token, because it was released already or
 another process holds it now; nothing is changed.
@@ -611,8 +621,13 @@ taken over only once its heartbeat has expired.
 The id must name a place that at most one live run occupies at a time, with all of its
 processes in one boot and one PID namespace (one container): if two live runs share an
 id, one can take the other’s locks.
+Child processes inherit it, so Metaproc does not pass it to the agents it launches,
+whose tools may run in their own PID namespace; for the same reason, do not set it where
+a sandbox starts commands in their own PID namespace, as Claude Code’s
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` does on Linux (strif’s
+[“The variable is inherited”](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)).
 Read strif’s
-[Instance IDs](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#instance-ids)
+[Instance IDs](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)
 contract, and its lists of safe and unsafe sources, before setting it.
 For a StatefulSet whose Metaproc processes run in one container, the pod name is a safe
 id:

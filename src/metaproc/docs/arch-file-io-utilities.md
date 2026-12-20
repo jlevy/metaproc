@@ -177,7 +177,7 @@ token, host, PID, boot and a keyed hash of its machine ID) in a sibling
 `.<name>.locktmp/` directory and publishes it to the lock path with one `os.rename`. A
 release or a dead-owner reclaim moves the lock aside first, so a normal release leaves
 nothing behind. The
-[strif reference](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md)
+[strif reference](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md)
 specifies the format, the protocol, the liveness rules and operator recovery.
 
 | Lock | Location | Parent created on demand | Wait before `LockTimeoutError` |
@@ -189,6 +189,12 @@ specifies the format, the protocol, the liveness rules and operator recovery.
 | Fan-out claims | `<run>/.state/steps/<step>/.claim.lock` | yes | 90 s |
 | Resume checkpoint | `<run>/.state/retry_later.yaml.lock` | no: a removed run is skipped | none: a held checkpoint is skipped until the next scan |
 | Gemini workspace settings | `<workspace>/.gemini/.metaproc-settings.lock` | no: created just before | 30 s |
+
+The processes that share a lock location must run as one user, or as one group as strif
+describes (umask `002` on a setgid, non-sticky parent; strif’s
+[Same-user participants](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#operational-boundaries-and-non-goals)),
+and nothing else may write there: a lock directory’s contents decide what a waiter
+reclaims and what an operator releases.
 
 A holder proven dead on this machine (the same host name and machine ID) and in the same
 PID and time namespace is reclaimed automatically, whether it died in this boot or,
@@ -211,19 +217,25 @@ Metaproc records it in leases and host slots and judges them by the same rule.
 A holder recorded under the reader’s own ID in another boot or PID namespace is then
 dead. The setting is a promise that at most one live run uses the ID at a time; read
 strif’s
-[Instance IDs](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#instance-ids)
+[Instance IDs](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)
 contract, and its safe and unsafe sources, before setting it, and see the operator
 reference (Instance IDs) for how.
 Unset, the default, keeps the stricter rule.
+Child processes inherit the variable, and one started in another PID namespace would
+take this run’s live locks (strif’s
+[“The variable is inherited”](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)),
+so Metaproc does not pass it to the agents it launches, whose tools may run in their own
+PID namespace.
 
 Anything else fails closed: a waiter times out with `LockTimeoutError`, whose message
 and `holder_token` name the holder, and whose `holder_state` says what strif found:
 `running` or `contended` (the lock is busy), `unknown` (the holder could not be proven
-dead), `dead` (proven dead but not reclaimed, which a retry usually fixes) or `invalid`
-(not a valid lock). A timeout bounds one wait and never expires a lock: a holder that
-cannot be proven dead keeps it until an operator releases it or a process with its
-instance ID reclaims it (strif’s
-[Choosing Timeouts](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#choosing-timeouts)).
+dead: it may still be working elsewhere, or be gone), `dead` (proven dead but not
+reclaimed, which a retry usually fixes) or `invalid` (not a valid lock).
+A timeout bounds one wait and never expires a lock: a holder that cannot be proven dead
+keeps it until an operator releases it or a process with its instance ID reclaims it
+(strif’s
+[Choosing Timeouts](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#choosing-timeouts)).
 When a `with mkdir_lock(...)` block exits normally but the lock was released or
 reclaimed by another process meanwhile, the block raises `LockLostError`, since the
 critical section may not have been exclusive; a release that fails raises `OSError`. The
@@ -233,13 +245,20 @@ cases instead, so teardown and the daemon’s next scan still run.
 **Recovering a lock whose holder cannot be proven dead** (a holder on another host, a
 preempted VM, a restarted container without an instance ID): confirm that the holder
 process named in `<lock>/lock_info.json` or in the timeout message is gone, then call
-`strif.release_mkdir_lock(lock_path, token="<token>")`. From a shell:
+`strif.release_mkdir_lock(lock_path, token=token)`. From a shell, put the lock path and
+the token in variables and pass them as arguments, never inside the Python code: whoever
+can write the lock’s directory chooses what `lock_info.json` holds.
 
 ```bash
-uv run --no-project --with 'strif>=4.0.0rc1' python -c \
-  "import strif; print(strif.release_mkdir_lock('<lock>', token='<token>'))"
+LOCK='<lock path>'
+TOKEN=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$LOCK/lock_info.json")
+uv run --no-project --with 'strif==4.0.0rc1' python -c \
+  'import sys, strif; print(strif.release_mkdir_lock(sys.argv[1], token=sys.argv[2]))' \
+  "$LOCK" "$TOKEN"
 ```
 
+The token in the timeout message (`holder_token`) is the same; strif shows one only for
+a valid record, so it can be pasted as `TOKEN='<token>'` instead.
 It prints `True` once the lock is released.
 A stale token releases nothing and prints `False`, and a malformed one raises
 `ValueError`. Never `rm -r` a lock directory: an empty directory at a lock path is
@@ -365,7 +384,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif) and its
-  [directory lock reference](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md)
+  [directory lock reference](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

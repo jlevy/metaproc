@@ -507,7 +507,7 @@ strif’s `dir_lock` applies to the owners of its locks:
   A record under the reader’s own id is judged without its host name and machine id, and
   is dead without a probe when it names another exact boot-session id or another PID
   namespace: an earlier run of the reader’s instance, which by strif’s
-  [Instance IDs](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#instance-ids)
+  [Instance IDs](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)
   contract has ended. Without that id on both sides, the rules above apply.
   The field is optional within the record formats: a version that predates it ignores it
   and judges the record by host name and machine id, which fails closed.
@@ -612,7 +612,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable mutex is strif’s `mkdir_lock` (`mkdir_lock/v1.0`: a directory holding
 `lock_info.json`, with fail-closed dead-owner reclaim; see the
-[strif reference](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md)).
+[strif reference](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

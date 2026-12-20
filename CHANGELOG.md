@@ -38,11 +38,13 @@ development series.
   reclaimed as an earlier run’s; an orchestrator lease from such a run is still taken
   over only once its heartbeat has expired.
   Read strif’s
-  [Instance IDs](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#instance-ids)
+  [Instance IDs](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)
   contract first: if two live runs share an id, one can take the other’s locks.
   Unset keeps the stricter default, and a blank value or an unexpanded `$(NAME)`
-  reference fails with `ValueError` before anything is written.
-  Leases and slots record the id as `owner_instance_id`; see
+  reference fails with `ValueError` before anything is written; `metaproc status`,
+  `pulse` and `pool host-slots` instead warn once and judge records as if it were unset.
+  Agents that Metaproc launches never inherit the id, since their tools may run in their
+  own PID namespace. Leases and slots record the id as `owner_instance_id`; see
   [Instance IDs](src/metaproc/docs/metaproc-operator-reference.md#instance-ids).
 
 ### Changed
@@ -95,10 +97,12 @@ development series.
   prunes these, so remove them while no Metaproc process is running.
   A `with` block whose lock another process released or reclaimed now fails with
   `LockLostError` on exit instead of continuing silently.
-  A timeout’s `holder_state` says whether the lock is busy (`running`, `contended`) or
-  stuck (`unknown`, `dead`, `invalid`): the Vehicle B fan-out hint now appears only for
-  a busy label, and `metaproc resume-daemon` warns once about a checkpoint whose lock no
-  running process holds, where it skipped it silently on every scan.
+  A timeout’s `holder_state` says whether the lock is busy (`running`, `contended`),
+  held by a holder that could not be proven dead (`unknown`: busy elsewhere, such as on
+  another host, or stuck), or stuck (`dead`, `invalid`): the Vehicle B fan-out hint now
+  appears for a busy label, and for an `unknown` one on the condition that its holder is
+  a live dispatch, and `metaproc resume-daemon` warns once about a checkpoint whose lock
+  no running process holds, where it skipped it silently on every scan.
   See [Directory Locks](src/metaproc/docs/arch-file-io-utilities.md#directory-locks).
 - **New timestamped run IDs carry a six-digit sub-second fraction.** The run ID that
   `metaproc run-process` allocates when none is given now looks like
