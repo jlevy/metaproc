@@ -454,10 +454,11 @@ Admission runs through a disk-backed semaphore under
 `~/.metaproc/runpool/host-slots/<namespace>/`, where each slot is staged with a
 `lease.json` naming the owning process and claimed by one atomic `os.rename` syscall.
 Standalone pools acquire slots inside RunPool and propagate an admission timeout or
-error. Under `run-process`, agent leaves acquire an outer scalar-path gate before
-submitting to the run-owned pool.
-This path fails open after a 60-second wait: it logs the failure, records
-`host_admission_denied` with `decision: bypass` and `waited_s`, and launches without a
+error. Under local `run-process`, the run-owned pool takes an agent leaf’s slot itself,
+once it admits the leaf’s process and just before launch, so a slot is held only while
+an agent runs; an agent leaf without a run-owned pool takes a scalar-path gate instead.
+Both of these paths fail open after a 60-second wait: they log the failure, record
+`host_admission_denied` with `decision: bypass` and `waited_s`, and launch without a
 slot, including when the leaf belongs to a mapped step.
 Count waits and ungoverned launches with
 `metaproc pool events <run-dir> --type host_admission_denied --summary`.

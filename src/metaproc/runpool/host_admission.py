@@ -178,6 +178,27 @@ class _PendingRelease:
     on_released: Callable[[HostAdmissionLease], None] | None = None
 
 
+class PendingReleases:
+    """A set of leases still to be released, which the gates of one namespace can share.
+
+    It holds each lease that an admission could not release, or may have committed
+    without confirming it, keyed by (slot path, token), with the callback to run once
+    the lease is released. A gate is bound to one set when it is created
+    (``HostAdmissionGate(..., pending_releases=...)``) and keeps it for its whole life,
+    so every gate created with the same set retries all of it before each scan of its
+    ``acquire()``, and :meth:`HostAdmissionGate.defer_release` on any of them adds to it.
+    ``release()`` reads only the lease and checks token and inode, so any gate may retry
+    any entry and a retry never touches a successor.
+    """
+
+    def __init__(self, namespace_dir: Path) -> None:
+        self.namespace_dir = namespace_dir
+        """The namespace directory of every gate that shares this set."""
+        self.entries: dict[tuple[str, str], _PendingRelease] = {}
+        self.lock = threading.Lock()
+        """Guards :attr:`entries`."""
+
+
 @dataclass(frozen=True)
 class HostAdmissionSlotSnapshot:
     """Read-only view of one host admission slot lease."""
@@ -1603,7 +1624,13 @@ class HostAdmissionGate:
         limit: int,
         poll_interval_s: float = 1.0,
         acquire_timeout_s: float | None = DEFAULT_HOST_ADMISSION_TIMEOUT_S,
+        pending_releases: PendingReleases | None = None,
     ) -> None:
+        """Create a gate; *pending_releases* is the set it shares with other gates.
+
+        Without *pending_releases* the gate gets a set of its own. A shared set must
+        belong to this gate's namespace directory (see :meth:`namespace_dir_for`).
+        """
         if limit <= 0:
             raise ValueError("host admission limit must be > 0")
         if poll_interval_s <= 0:
@@ -1618,12 +1645,23 @@ class HostAdmissionGate:
         self.acquire_timeout_s: float | None = acquire_timeout_s
         self.namespace_dir: Path = self.root_dir / self.namespace
         self._last_contention_prune_mono: float | None = None
-        # Leases this gate could not release, or may have committed without confirming
-        # it, keyed by (slot path, token), each with the callback to run once it is
-        # released. Retried before every scan of acquire() and by retry_pending_releases();
-        # release() checks token and inode, so a retry never touches a successor.
-        self._pending_releases: dict[tuple[str, str], _PendingRelease] = {}
-        self._pending_releases_lock = threading.Lock()
+        if pending_releases is None:
+            pending_releases = PendingReleases(self.namespace_dir)
+        elif pending_releases.namespace_dir != self.namespace_dir:
+            raise ValueError("gates can share pending releases only within one namespace")
+        # The set of leases still to be released that this gate shares (see
+        # PendingReleases). Retried before every scan of acquire() and by
+        # retry_pending_releases(). Bound here, never rebound, so a release that any gate
+        # sharing the set defers is never lost.
+        self.pending_releases: PendingReleases = pending_releases
+        self._pending_releases = pending_releases.entries
+        self._pending_releases_lock = pending_releases.lock
+
+    @staticmethod
+    def namespace_dir_for(root_dir: Path | None, namespace: str) -> Path:
+        """Return the namespace directory a gate with *root_dir* and *namespace* uses."""
+        raw_root = root_dir or default_host_admission_root()
+        return _anchor_path_nofollow(raw_root) / _safe_segment(namespace)
 
     def _quarantine_retention_s(self) -> float:
         timeout_s = max(
@@ -1636,7 +1674,11 @@ class HostAdmissionGate:
 
     @property
     def pending_release_count(self) -> int:
-        """Return how many leases this gate still has to release."""
+        """Return how many leases this gate's set still holds to release.
+
+        The set may be shared with other gates (see :class:`PendingReleases`), and the
+        count is then theirs too.
+        """
         with self._pending_releases_lock:
             return len(self._pending_releases)
 
@@ -1646,7 +1688,9 @@ class HostAdmissionGate:
         *,
         on_released: Callable[[HostAdmissionLease], None] | None = None,
     ) -> None:
-        """Keep *lease* for a later release attempt (see :meth:`retry_pending_releases`).
+        """Keep *lease* in this gate's set for a later release attempt.
+
+        Every gate that shares the set retries it (see :meth:`retry_pending_releases`).
 
         *on_released* runs once a retry finds that the slot no longer holds the lease.
         """
@@ -1655,35 +1699,14 @@ class HostAdmissionGate:
                 lease, on_released
             )
 
-    def share_pending_releases(self, other: HostAdmissionGate) -> None:
-        """Keep this gate's releases to finish in one set with *other*'s from now on.
-
-        Either gate then retries every release in the set before each scan of its
-        ``acquire()``, and :meth:`defer_release` on either adds to it, so a release
-        that one admission could not finish is retried by every concurrent admission
-        that shares the set. Releases this gate already holds move into the set. Both
-        gates must use the same namespace directory.
-        """
-        if other is self or other._pending_releases is self._pending_releases:
-            return
-        if other.namespace_dir != self.namespace_dir:
-            raise ValueError("gates can share pending releases only within one namespace")
-        with self._pending_releases_lock:
-            pending = dict(self._pending_releases)
-            self._pending_releases.clear()
-        self._pending_releases = other._pending_releases
-        self._pending_releases_lock = other._pending_releases_lock
-        with self._pending_releases_lock:
-            for key, entry in pending.items():
-                self._pending_releases.setdefault(key, entry)
-
     def retry_pending_releases(self) -> bool:
-        """Retry the releases this gate could not finish; return whether none remain.
+        """Retry the releases in this gate's set; return whether none remain.
 
-        A lease lands here when the cleanup of a failed acquisition could not release
-        a slot it may have committed, for example when an I/O error outlasts the
-        commit, or when a caller's own release failed. Each retry is :meth:`release`,
-        which verifies token and inode.
+        A lease lands in the set when the cleanup of a failed acquisition, on this gate
+        or on another gate that shares the set, could not release a slot it may have
+        committed, for example when an I/O error outlasts the commit, or when a caller's
+        own release failed. Each retry is :meth:`release`, which verifies token and
+        inode.
         """
         with self._pending_releases_lock:
             pending = list(self._pending_releases.items())
@@ -1731,7 +1754,8 @@ class HostAdmissionGate:
     ) -> HostAdmissionLease:
         """Wait until a host slot is available and return its lease.
 
-        Releases that failed earlier on this gate are retried before every scan.
+        Releases in this gate's set, which other gates may share, are retried before
+        every scan.
         """
         self.namespace_dir.mkdir(parents=True, exist_ok=True)
         ident = current_process_identity()
@@ -1752,7 +1776,7 @@ class HostAdmissionGate:
         refusals_logged: set[Path] = set()
         pending_retry_failed = False
         while True:
-            # A slot held only by this gate's own pending lease reads as alive, so retry
+            # A slot held only by a lease in this gate's set reads as alive, so retry
             # those releases before every scan: a fault that clears while this call waits
             # frees the slot at the next poll, not after the timeout. A retry that keeps
             # failing is logged once per acquisition.

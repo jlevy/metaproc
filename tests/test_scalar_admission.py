@@ -86,9 +86,9 @@ class TestFailedReleaseIsRetried:
     ) -> None:
         """Review E1: with limit 1, the next launch does not wait out its whole timeout.
 
-        The first launch's release fails, and so does the first retry. The next launch's
-        gate takes the earlier lease over and retries it before every scan, so it is
-        admitted at the next poll instead of launching without a slot after the timeout.
+        The first launch's release fails, and so does the first retry. The next launch
+        retries the namespace's shared set before every scan, so it is admitted at the
+        next poll instead of launching without a slot after the timeout.
         """
         from metaproc.runpool import scalar_admission  # noqa: PLC0415 -- module state
 
@@ -123,7 +123,7 @@ class TestFailedReleaseIsRetried:
         assert _held(tmp_path, namespace) == 0
         assert _pending(tmp_path) == 0
 
-    def test_a_launch_cancelled_while_it_waits_keeps_the_release_it_took_over(
+    def test_a_launch_cancelled_while_it_waits_leaves_the_release_for_the_next_launch(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A cancelled wait leaves the earlier failed release for the next launch to retry."""
