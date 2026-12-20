@@ -2520,11 +2520,137 @@ def test_fault_outlasting_the_cleanup_is_released_by_the_next_acquire(
 
     with caplog.at_level(logging.INFO, logger=ha.__name__):
         retry = asyncio.run(gate.acquire(label="retry", pool_id="pnfs"))
-    assert "on retry" in caplog.text
+    assert "Retried release of host admission slot" in caplog.text
     assert gate.pending_release_count == 0
     assert retry.slot_id == 0
     assert gate.release(retry) is True
     assert not slot_dir.exists()
+
+
+@pytest.mark.parametrize("eio_left", [3, 20])
+def test_acquire_retries_pending_releases_while_it_waits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    eio_left: int,
+) -> None:
+    """Review E1: a fault that outlasts the first retry does not cost the whole timeout.
+
+    The lost commit reply leaves the slot holding this gate's own pending lease, which
+    reads as alive. With limit 1 the next acquire() waits on it, so it retries the
+    pending release before every scan and is admitted once the fault clears. A retry
+    that keeps failing is logged once per acquisition, not on every poll.
+    """
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=1, poll_interval_s=0.01, acquire_timeout_s=3.0
+    )
+    slot_dir = gate.namespace_dir / "slot-0"
+    real_rename = os.rename
+    real_open = os.open
+    lost = False
+    faults_left = eio_left
+
+    def lose_first_reply(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal lost
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if Path(dst) == slot_dir and not lost:
+            lost = True
+            raise FileNotFoundError("simulated lost NFS RENAME reply")
+
+    def eio(path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None) -> int:
+        nonlocal faults_left
+        if lost and faults_left and path == "lease.json" and dir_fd is not None:
+            faults_left -= 1
+            raise OSError(errno.EIO, "simulated EIO", path)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr("os.rename", lose_first_reply)
+    monkeypatch.setattr("os.open", eio)
+    with pytest.raises(OSError, match="simulated EIO"):
+        asyncio.run(gate.acquire(label="nfs", pool_id="pnfs"))
+    assert gate.pending_release_count == 1
+    assert faults_left > 0  # the fault outlasts the next acquire's first retry
+
+    caplog.clear()
+    started = time.monotonic()
+    with caplog.at_level(logging.DEBUG, logger=ha.__name__):
+        retry = asyncio.run(gate.acquire(label="retry", pool_id="pnfs"))
+    elapsed = time.monotonic() - started
+    monkeypatch.undo()
+
+    assert faults_left == 0
+    assert elapsed < 2.0, elapsed
+    assert retry.slot_id == 0
+    assert gate.pending_release_count == 0
+    # The first failed retry warns; its repeats while the fault lasts are debug records.
+    retry_records = [
+        r
+        for r in caplog.records
+        if r.getMessage().startswith(("Refusing to release", "Retrying release"))
+    ]
+    warnings = [r.getMessage() for r in retry_records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1, warnings
+    assert "simulated EIO" in warnings[0], warnings
+    assert all(r.funcName == "release" for r in retry_records)
+    repeats = [r for r in retry_records if r.levelno == logging.DEBUG]
+    if eio_left > 3:
+        assert repeats  # the long fault outlasts several retries
+    assert gate.release(retry) is True
+
+
+def test_stage_that_vanished_is_not_deferred_once_its_rebuild_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review E2: the rebuilt stage's commit leaves nothing to release later.
+
+    The first stage is removed just before its rename. Reconciliation does not find it
+    at the slot, so the call rebuilds once and commits. The vanished stage cannot reach
+    the slot any more, so it is not kept for a retry that would warn about this live
+    lease and log a release that did not happen.
+    """
+    gate = HostAdmissionGate(
+        root_dir=tmp_path / "slots", limit=2, poll_interval_s=0.01, acquire_timeout_s=1.0
+    )
+    real_rename = os.rename
+    vanished: list[str] = []
+
+    def vanish_first_stage(
+        src: os.PathLike[str] | str,
+        dst: os.PathLike[str] | str,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if not vanished and Path(dst).name.startswith("slot-") and ".stage-" in Path(src).name:
+            vanished.append(Path(src).name)
+            shutil.rmtree(src)
+        real_rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr("os.rename", vanish_first_stage)
+    first = asyncio.run(gate.acquire(label="first", pool_id="p"))
+    monkeypatch.undo()
+    assert vanished, "the stage was never removed before its rename"
+    assert first.slot_id == 0
+    assert gate.pending_release_count == 0
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ha.__name__):
+        second = asyncio.run(gate.acquire(label="second", pool_id="p"))
+    assert second.slot_id == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING], caplog.text
+    assert "Retried release" not in caplog.text
+    assert "on retry" not in caplog.text
+    # The first lease still holds slot 0.
+    [held] = [s for s in list_host_admission_slots(root_dir=tmp_path / "slots") if s.slot_id == 0]
+    assert held.status == "alive"
+    assert gate.release(first) is True
+    assert gate.release(second) is True
 
 
 def test_retry_pending_releases_keeps_what_still_fails(

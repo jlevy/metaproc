@@ -1393,9 +1393,9 @@ class TestRunPool:
             events_file = tmp_path / "logs" / "events.jsonl"
             before = [json.loads(line)["event"] for line in events_file.read_text().splitlines()]
             released_events.append(before.count("host_slot_released"))
-            assert len(pool._unreleased_host_leases) == 1
+            assert gate.pending_release_count == 1
             await pool.shutdown()
-            assert pool._unreleased_host_leases == []
+            assert gate.pending_release_count == 0
 
         asyncio.run(_run())
 
@@ -1445,11 +1445,76 @@ class TestRunPool:
                         ProcessConfig(launch=PreparedLaunch(command=("echo", label)), label=label)
                     )
                     assert result.exit_code == 0
-                assert pool._unreleased_host_leases == []
+                assert gate.pending_release_count == 0
             finally:
                 await pool.shutdown()
 
         asyncio.run(_run())
+        events_file = tmp_path / "logs" / "events.jsonl"
+        event_types = [json.loads(line)["event"] for line in events_file.read_text().splitlines()]
+        assert event_types.count("host_slot_acquired") == 2
+        assert event_types.count("host_slot_released") == 2
+        assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
+
+    def test_release_that_fails_again_is_retried_while_the_next_launch_waits(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review E1: the gate retries the pool's failed release before every scan.
+
+        The first launch's release fails, and so does the retry at the second launch.
+        With limit 1 the second launch then waits on a slot held only by the pool's own
+        pending lease; it is admitted at the next poll instead of timing out.
+        """
+
+        async def _run() -> float:
+            pool = RunPool(
+                RunPoolConfig(
+                    max_concurrency=1,
+                    initial_concurrency=1,
+                    min_concurrency=1,
+                    monitor_interval_s=0.05,
+                    pressure_check_interval_s=60.0,
+                    state_dir=tmp_path / "state",
+                    logs_dir=tmp_path / "logs",
+                    host_admission_enabled=True,
+                    host_admission_dir=tmp_path / "host-slots",
+                    host_admission_limit=1,
+                )
+            )
+            gate = pool._host_admission
+            assert gate is not None
+            gate.acquire_timeout_s = 3.0
+            gate.poll_interval_s = 0.05
+            real_release = gate.release
+            failures_left = 2
+
+            def flaky_release(lease: HostAdmissionLease) -> bool:
+                nonlocal failures_left
+                if failures_left:
+                    failures_left -= 1
+                    return False
+                return real_release(lease)
+
+            monkeypatch.setattr(gate, "release", flaky_release)
+            try:
+                first = await pool.submit(
+                    ProcessConfig(launch=PreparedLaunch(command=("echo", "first")), label="first")
+                )
+                assert first.exit_code == 0
+                assert gate.pending_release_count == 1
+                started = time.monotonic()
+                second = await pool.submit(
+                    ProcessConfig(launch=PreparedLaunch(command=("echo", "second")), label="second")
+                )
+                elapsed = time.monotonic() - started
+                assert second.exit_code == 0
+                assert failures_left == 0
+            finally:
+                await pool.shutdown()
+            return elapsed
+
+        elapsed = asyncio.run(_run())
+        assert elapsed < 2.0, elapsed
         events_file = tmp_path / "logs" / "events.jsonl"
         event_types = [json.loads(line)["event"] for line in events_file.read_text().splitlines()]
         assert event_types.count("host_slot_acquired") == 2
@@ -1489,11 +1554,11 @@ class TestRunPool:
                     await pool.submit(
                         ProcessConfig(launch=PreparedLaunch(command=("echo", "x")), label="x")
                     )
-                assert len(pool._unreleased_host_leases) == 1
+                assert gate.pending_release_count == 1
             finally:
                 monkeypatch.undo()
                 await pool.shutdown()
-            assert pool._unreleased_host_leases == []
+            assert gate.pending_release_count == 0
 
         asyncio.run(_run())
         assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))

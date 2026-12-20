@@ -550,8 +550,6 @@ class RunPool:
             if self._config.host_admission_enabled and self._backend_name == "local"
             else None
         )
-        # Leases whose release failed; retried on later launches and at shutdown.
-        self._unreleased_host_leases: list[HostAdmissionLease] = []
         active_host_limit = (
             configured_host_limit
             if self._config.host_admission_enabled and self._backend_name == "local"
@@ -1712,34 +1710,25 @@ class RunPool:
     def _release_host_slot(self, lease: HostAdmissionLease | None) -> None:
         """Release host-wide launch admission when configured.
 
-        A lease whose release fails is kept and retried on later launches and at
-        shutdown; ``host_slot_released`` is recorded only once a release succeeds.
+        A lease whose release fails is kept on the gate, which retries it before every
+        scan of a later acquisition and at shutdown; ``host_slot_released`` is recorded
+        only once a release succeeds.
         """
         if self._host_admission is None or lease is None:
             return
         if not self._host_admission.release(lease):
-            self._unreleased_host_leases.append(lease)
+            self._host_admission.defer_release(lease, on_released=self._record_host_slot_released)
             return
         self._record_host_slot_released(lease)
 
     def _retry_unreleased_host_slots(self) -> None:
         """Retry releasing host slots whose earlier release failed.
 
-        This covers the pool's own leases and the gate's: slots that a failed
-        acquisition may have committed but could not release.
+        The gate keeps the pool's own leases and the slots that a failed acquisition may
+        have committed but could not release.
         """
-        if self._host_admission is None:
-            return
-        if self._host_admission.pending_release_count:
+        if self._host_admission is not None and self._host_admission.pending_release_count:
             self._host_admission.retry_pending_releases()
-        if not self._unreleased_host_leases:
-            return
-        pending, self._unreleased_host_leases = self._unreleased_host_leases, []
-        for lease in pending:
-            if self._host_admission.release(lease):
-                self._record_host_slot_released(lease)
-            else:
-                self._unreleased_host_leases.append(lease)
 
     def _record_host_slot_released(self, lease: HostAdmissionLease) -> None:
         if self._event_logger is not None:
