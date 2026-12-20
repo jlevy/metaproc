@@ -237,13 +237,19 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLock:
     except LockTimeoutError as exc:
         msg = f"V-B safe-mode: {exc}"
         if exc.holder_state in ("running", "contended"):
-            # Waiting helps only while a live dispatch holds the lock: strif found its
-            # holder running on this machine, or the lock changing hands. For a holder it
-            # could not judge, proved dead, or a lock without a valid record, strif's
-            # message already says what to do, and waiting may never free the lock.
+            # strif found the holder running on this machine, or the lock changing hands.
             msg += (
                 ". The lock is busy, so the adapter and label combination is "
                 "fan-out-saturated: wait, or dispatch with a different label."
+            )
+        elif exc.holder_state == "unknown":
+            # strif could not judge the holder. On a shared METAPROC_AUTH_POOL_LOCK_DIR,
+            # a live dispatch on another host looks like this. A holder proved dead, or a
+            # lock without a valid record, gets no hint: strif's message says what to do.
+            msg += (
+                ". If the holder named above is a live dispatch, for example on another "
+                "host that shares METAPROC_AUTH_POOL_LOCK_DIR, the adapter and label "
+                "combination is fan-out-saturated: wait, or dispatch with a different label."
             )
         raise LockTimeoutError(
             msg,

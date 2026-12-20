@@ -434,13 +434,13 @@ class TestVehicleBLockHardening:
         assert "fan-out-saturated" not in msg
 
     @pytest.mark.parametrize(
-        ("holder_state", "holder_token", "saturated"),
+        ("holder_state", "holder_token", "hint"),
         [
-            ("running", "tok-running", True),
-            ("contended", None, True),
-            ("unknown", "tok-unknown", False),
-            ("dead", "tok-dead", False),
-            ("invalid", None, False),
+            ("running", "tok-running", "busy"),
+            ("contended", None, "busy"),
+            ("unknown", "tok-unknown", "conditional"),
+            ("dead", "tok-dead", None),
+            ("invalid", None, None),
         ],
     )
     def test_fan_out_hint_follows_strifs_holder_state(
@@ -449,12 +449,13 @@ class TestVehicleBLockHardening:
         monkeypatch: pytest.MonkeyPatch,
         holder_state: str,
         holder_token: str | None,
-        saturated: bool,
+        hint: str | None,
     ) -> None:
-        """Waiting helps only for a busy lock, not for one whose holder strif cannot judge.
+        """A busy lock gets the hint; one whose holder strif cannot judge gets it on a condition.
 
-        A holder token alone does not say the holder is alive: a crashed dispatch in a
-        restarted container leaves one too, and its lock waits for an operator.
+        On a shared lock directory a live dispatch on another host is ``unknown``, but so
+        is a crashed dispatch in a restarted container, whose lock waits for an operator:
+        the hint for ``unknown`` applies only if the holder is a live dispatch.
         """
         lock_path = tmp_path / "label.lock"
         strif_message = f"could not acquire lock {lock_path} within 0s (strif's diagnosis)"
@@ -477,7 +478,11 @@ class TestVehicleBLockHardening:
             holder_state,
         )
         assert str(err).startswith(f"V-B safe-mode: {strif_message}")
-        assert ("fan-out-saturated: wait" in str(err)) is saturated
+        assert ("fan-out-saturated: wait" in str(err)) is (hint is not None)
+        assert ("The lock is busy" in str(err)) is (hint == "busy")
+        assert ("If the holder named above is a live dispatch" in str(err)) is (
+            hint == "conditional"
+        )
 
     def test_displaced_lease_teardown_cannot_release_successor_lock(
         self,
