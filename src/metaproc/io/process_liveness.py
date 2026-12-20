@@ -1,21 +1,29 @@
 """Scoped process identity and liveness probes for cross-host lock and lease safety.
 
-Never uses ``os.kill(pid, 0)`` (on Windows, CPython maps signal ``0`` to
-``CTRL_C_EVENT``). Instead, probes local process liveness strictly through
-``psutil`` after verifying that the recorded owner belongs to the local scope.
+Probes local process liveness through ``psutil``, only after verifying that the
+recorded owner belongs to the local scope. On Linux and macOS, a PID that psutil
+cannot see is confirmed with ``os.kill(pid, 0)``, because ``/proc`` can hide another
+user's live process (``hidepid=2``). Windows never uses ``os.kill(pid, 0)``: CPython
+maps signal ``0`` to ``CTRL_C_EVENT`` there.
 
-The rule is the one strif's ``dir_lock`` applies to lock owners (``mkdir_lock/v1.0``),
-so locks, orchestrator leases, and host slots judge one owner the same way:
+The rule is the one strif's ``dir_lock`` applies to lock owners (``mkdir_lock/v1.0``,
+rule 6 of its reference), so locks, orchestrator leases, and host slots judge one
+owner the same way:
 
 - **Current boot.** A record is judged by PID and start time only when its host
   name, machine id, boot id, Linux PID namespace, and Linux time namespace all
   equal this process's, and ``/proc`` belongs to this process's own PID
   namespace. Anything else is unknown, never dead.
 - **Earlier boot.** A record is proven dead without probing its PID only when its
-  host name equals this host's and is not generic, its machine id is known and
-  equal, its PID namespace matches as above and on Linux is the initial one (the
-  host's own, never a container's or a WSL2 distribution's), and both boot ids are
-  exact boot-session UUIDs that differ. Any other boot mismatch is unknown.
+  host name equals this host's and is neither empty nor generic, its machine id is
+  known and equal, its PID namespace matches as above and on Linux is the initial
+  one (the host's own, never a container's or a WSL2 distribution's), and both boot
+  ids are exact kernel boot ids that differ. A boot id is exact only in the form the
+  platform's kernel reports it: a lower-case hyphenated UUID on Linux, an upper-case
+  one on macOS. Any other boot mismatch is unknown.
+- **Process probe.** A PID that no process has, or a zombie, is dead, except that on
+  Linux a thread-group leader that exited while its other threads still run belongs
+  to a live process. A process that exists but cannot be inspected is alive.
 
 Process identity never depends on the current wall clock. On Linux a record
 carries ``start_ticks``, the process start time in clock ticks since boot from
@@ -53,10 +61,19 @@ import psutil
 PROCESS_CREATE_TIME_TOLERANCE_S = 1.0
 BOOT_TIME_FALLBACK_TOLERANCE_S = 5
 _BOOT_FALLBACK_PREFIX = "boot:"
-# Default host names that unrelated machines share, so a match proves nothing.
+# Node names that unrelated machines share, so a match proves nothing: the localhost
+# names, and `(none)`, the name the Linux kernel reports until something sets one.
 _GENERIC_HOST_NAMES = frozenset(
-    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6"}
+    {"localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6", "(none)"}
 )
+# An exact boot id is the kernel's own text: a hyphenated 8-4-4-4-12 UUID, in lower case on
+# Linux (`/proc/sys/kernel/random/boot_id`) and in upper case on macOS
+# (`kern.bootsessionuuid`). The same boot written any other way is not exact.
+_LINUX_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MACOS_BOOT_ID_RE = re.compile(r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}")
+# The largest PID a platform can have; `os.kill` raises `OverflowError` above the POSIX one.
+_MAX_POSIX_PID = 0x7FFF_FFFF
+_MAX_WINDOWS_PID = 0xFFFF_FFFF
 _LINUX_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _LINUX_MACHINE_ID_PATHS = (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id"))
 _LINUX_MACHINE_ID_RE = re.compile(rb"^[0-9a-f]{32}$")
@@ -371,6 +388,20 @@ def _pidns_in_scope(recorded: str | None, current: str | None) -> bool:
     return recorded == current
 
 
+def _is_exact_boot_id(value: str) -> bool:
+    """Return whether *value* is a boot id in the form this platform's kernel reports it.
+
+    A lower-case hyphenated UUID on Linux, an upper-case one on macOS. A ``boot:<int>``
+    fallback, or the same UUID in another letter case, without hyphens, or with a
+    prefix, is not exact. Windows has no exact boot id.
+    """
+    if _is_linux():
+        return _LINUX_BOOT_ID_RE.fullmatch(value) is not None
+    if sys.platform == "darwin":
+        return _MACOS_BOOT_ID_RE.fullmatch(value) is not None
+    return False
+
+
 def is_previous_boot_of_local_machine(
     *,
     host: str | None,
@@ -380,13 +411,15 @@ def is_previous_boot_of_local_machine(
 ) -> bool:
     """Return whether a record proves its process ran in an earlier boot of this machine.
 
-    True only when the recorded host name equals this host's and is not generic
-    (``localhost`` and its variants, which unrelated machines share), the recorded
-    machine id is known and equals this machine's, the recorded PID namespace matches
-    this process's as in the current-boot scope and, on Linux, both are the initial
-    PID namespace, and both boot ids are boot-session UUIDs that differ.
-    ``boot:<int>`` fallback ids are derived from the wall clock, so a mismatch between
-    them proves nothing. This is strif ``dir_lock``'s earlier-boot rule.
+    True only when the recorded host name equals this host's and is neither empty nor
+    generic (``localhost`` and its variants, and ``(none)``, the Linux kernel's default,
+    which unrelated machines share), the recorded machine id is known and equals this
+    machine's, the recorded PID namespace matches this process's as in the current-boot
+    scope and, on Linux, both are the initial PID namespace, and both boot ids are exact
+    kernel boot ids (:func:`_is_exact_boot_id`) that differ. ``boot:<int>`` fallback ids
+    are derived from the wall clock, so a mismatch between them proves nothing, and a
+    boot id written in another form may name this very boot. This is strif
+    ``dir_lock``'s earlier-boot rule (rule 6.2).
 
     Containers started from one image share a machine id, and a container recreated
     after a reboot can show the same PID namespace inode, so a record from any PID
@@ -408,7 +441,7 @@ def is_previous_boot_of_local_machine(
     current_boot = local_boot_id()
     if boot_id is None or current_boot is None:
         return False
-    if boot_id.startswith(_BOOT_FALLBACK_PREFIX) or current_boot.startswith(_BOOT_FALLBACK_PREFIX):
+    if not (_is_exact_boot_id(boot_id) and _is_exact_boot_id(current_boot)):
         return False
     return boot_id != current_boot
 
@@ -622,23 +655,89 @@ def process_identity_matches(
     return None if require_evidence else True
 
 
+def _confirm_no_such_process(pid: int) -> bool | None:
+    """Confirm psutil's ``NoSuchProcess`` for *pid*: ``False`` gone, ``True`` alive, ``None``.
+
+    Where ``/proc`` hides other users' processes (``hidepid=2``, or systemd's
+    ``ProtectProc=invisible``), psutil cannot see another user's live process, so on
+    Linux and macOS ``kill(pid, 0)`` decides: ``ESRCH`` is gone, ``EPERM`` is a process
+    that exists, and any other error is unknown. Windows keeps psutil's answer, since
+    ``os.kill(pid, 0)`` there sends ``CTRL_C_EVENT``.
+    """
+    if sys.platform == "win32":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def _zombie_is_live_process(pid: int) -> bool | None:
+    """Judge a zombie *pid*: ``True`` alive, ``False`` dead, ``None`` unknown.
+
+    A zombie is dead, except on Linux, where state ``Z`` describes only the
+    thread-group leader: a leader that exited while other threads still run (field 20
+    of ``/proc/<pid>/stat``, ``num_threads``, above 1) belongs to a live process.
+    """
+    if not _is_linux():
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError, ProcessLookupError:
+        return False  # reaped since psutil looked
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    fields = raw[rparen + 2 :].split() if rparen >= 0 else []
+    if len(fields) < 20:
+        return None
+    if fields[0] != "Z":
+        return False  # dead (X), or reaped since psutil looked and the PID reused
+    try:
+        return int(fields[17]) > 1
+    except ValueError:
+        return None
+
+
 def probe_local_pid(
     pid: int,
     *,
     create_time: object = None,
     start_ticks: object = None,
 ) -> bool | None:
-    """Probe a local PID: ``True`` alive, ``False`` proven dead or reused, ``None`` unknown."""
+    """Probe a local PID: ``True`` alive, ``False`` proven dead or reused, ``None`` unknown.
+
+    A PID that no process has, or a zombie, is dead (but see
+    :func:`_zombie_is_live_process` for a Linux thread-group leader whose threads still
+    run). Before a PID that psutil cannot see is called dead, ``kill(pid, 0)`` confirms
+    it (:func:`_confirm_no_such_process`). A process that exists but cannot be inspected
+    is alive. A PID above the platform's largest is unknown. A live PID is then compared
+    with the recorded start (:func:`process_identity_matches`).
+    """
+    if pid > (_MAX_WINDOWS_PID if sys.platform == "win32" else _MAX_POSIX_PID):
+        return None
     try:
         proc = psutil.Process(pid)
-        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+        if not proc.is_running():
             return False
-    except psutil.NoSuchProcess, psutil.ZombieProcess:
-        return False
+        zombie = proc.status() == psutil.STATUS_ZOMBIE
+    except psutil.ZombieProcess:  # a subclass of NoSuchProcess: a zombie, not a missing PID
+        zombie = True
+    except psutil.NoSuchProcess:
+        return _confirm_no_such_process(pid)
     except psutil.AccessDenied:
         return True
     except OSError:
         return True
+    if zombie:
+        live = _zombie_is_live_process(pid)
+        if live is not True:
+            return live
     return process_identity_matches(pid, create_time=create_time, start_ticks=start_ticks)
 
 
@@ -651,8 +750,10 @@ def is_local_pid_alive(
     """Check whether a local PID is alive, failing closed on permission denial.
 
     - Booleans and ``pid <= 0`` return ``False``.
-    - ``NoSuchProcess``, ``ZombieProcess``, or zombie status return ``False``.
-    - ``AccessDenied`` returns ``True`` (the process exists; fail closed).
+    - A PID that no process has, or a zombie, returns ``False`` (see
+      :func:`probe_local_pid`, which also confirms a PID psutil cannot see).
+    - A process that exists but cannot be inspected returns ``True`` (fail closed), and
+      so does any probe that cannot decide.
     - When *start_ticks* or *create_time* is supplied, a process that reused the PID
       returns ``False`` (see :func:`process_identity_matches`).
     """

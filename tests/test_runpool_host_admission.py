@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from metaproc.io import process_liveness as pl_rules
 from metaproc.io.process_liveness import (
     current_process_identity,
     local_boot_id,
@@ -789,15 +790,20 @@ def test_unreadable_slot_lease_fails_closed_as_unexpected(tmp_path: Path) -> Non
 
 # --- Clock-independent identity, earlier boots, and fail-closed visibility ---
 
-_EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
+# An earlier boot id in the form this platform's kernel writes it (upper case on macOS).
+_EARLIER_BOOT = (
+    "11111111-2222-4333-8444-555555555555".upper()
+    if sys.platform == "darwin"
+    else "11111111-2222-4333-8444-555555555555"
+)
 
 
 def _uuid_boot_id_required() -> None:
     boot_id = local_boot_id()
-    if boot_id is None or boot_id.startswith("boot:"):
-        pytest.skip("needs a boot-session UUID (Linux or macOS)")
-    if platform.node().lower().startswith("localhost"):
-        pytest.skip("a generic host name never proves an earlier boot")
+    if boot_id is None or not pl_rules._is_exact_boot_id(boot_id):
+        pytest.skip("needs an exact kernel boot id (Linux or macOS)")
+    if not platform.node() or platform.node().lower() in pl_rules._GENERIC_HOST_NAMES:
+        pytest.skip("an empty or generic host name never proves an earlier boot")
     if local_machine_id() is None:
         pytest.skip("an unknown machine id never proves an earlier boot")
 

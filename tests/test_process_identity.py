@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 from metaproc.io import process_liveness as pl
@@ -30,9 +32,15 @@ linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="uses /proc/<pid>/stat and psutil's Linux btime"
 )
 
+
+def _canonical_boot_id(uuid: str) -> str:
+    """A boot id as this platform's kernel writes it: upper case on macOS, else lower case."""
+    return uuid.upper() if sys.platform == "darwin" else uuid
+
+
 _THIS_HOST = "build-host"
-_THIS_BOOT = "aaaaaaaa-1111-4222-8333-444444444444"
-_EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
+_THIS_BOOT = _canonical_boot_id("aaaaaaaa-1111-4222-8333-444444444444")
+_EARLIER_BOOT = _canonical_boot_id("11111111-2222-4333-8444-555555555555")
 _THIS_MACHINE = "0123456789abcdef0123456789abcdef"
 _OTHER_MACHINE = "fedcba9876543210fedcba9876543210"
 _OTHER_PIDNS = "pid:[4026500000]"
@@ -278,7 +286,9 @@ def test_machines_without_machine_id_never_prove_an_earlier_boot(
     )
 
 
-@pytest.mark.parametrize("generic_host", ["localhost", "LOCALHOST.localdomain", "localhost6"])
+@pytest.mark.parametrize(
+    "generic_host", ["localhost", "LOCALHOST.localdomain", "localhost6", "(none)", "(NONE)"]
+)
 def test_generic_host_names_never_prove_an_earlier_boot(
     monkeypatch: pytest.MonkeyPatch, generic_host: str
 ) -> None:
@@ -300,6 +310,109 @@ def test_generic_host_names_never_prove_an_earlier_boot(
         )
         is None
     )
+
+
+def test_empty_host_name_never_proves_an_earlier_boot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strif review N5: an empty host name never qualifies, even when this host's is empty."""
+    monkeypatch.setattr(pl, "local_host", lambda: "")
+    monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
+    monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(pl, "local_pidns", lambda: _INITIAL_PIDNS)
+    assert not is_previous_boot_of_local_machine(
+        host="", machine_id=_THIS_MACHINE, boot_id=_EARLIER_BOOT, pidns=pl.local_pidns()
+    )
+
+
+_LINUX_BOOT = "0f1e2d3c-4b5a-4697-8a8b-9c0d1e2f3a4b"
+_LINUX_EARLIER_BOOT = "11111111-2222-4333-8444-555555555555"
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "local_boot", "recorded_boot", "expected"),
+    [
+        # Another boot in the kernel's own form proves the owner dead.
+        ("linux", _LINUX_BOOT, _LINUX_EARLIER_BOOT, True),
+        ("darwin", _LINUX_BOOT.upper(), _LINUX_EARLIER_BOOT.upper(), True),
+        # This boot written another way is not an exact boot id: unknown, never dead.
+        ("linux", _LINUX_BOOT, _LINUX_BOOT.upper(), False),
+        ("linux", _LINUX_BOOT, _LINUX_BOOT.replace("-", ""), False),
+        ("linux", _LINUX_BOOT, f"{{{_LINUX_BOOT}}}", False),
+        ("linux", _LINUX_BOOT, "btime:1766150796", False),
+        ("linux", _LINUX_BOOT, "boot:1766150796", False),
+        ("darwin", _LINUX_BOOT.upper(), _LINUX_BOOT, False),
+        ("darwin", _LINUX_BOOT.upper(), _LINUX_BOOT.upper().replace("-", ""), False),
+        # A reader whose own boot id is not in the canonical form proves nothing either.
+        ("linux", _LINUX_BOOT.upper(), _LINUX_EARLIER_BOOT, False),
+        ("darwin", _LINUX_BOOT, _LINUX_EARLIER_BOOT.upper(), False),
+        # Windows has no exact boot id.
+        ("win32", _LINUX_BOOT, _LINUX_EARLIER_BOOT, False),
+    ],
+)
+def test_earlier_boot_rule_takes_only_canonical_kernel_boot_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    local_boot: str,
+    recorded_boot: str,
+    expected: bool,
+) -> None:
+    """Strif review N1: a boot id is exact only in its platform's canonical form.
+
+    The same boot written another way (another letter case, no hyphens, braces, another
+    prefix) may name this very boot, so a mismatch with it is unknown, never dead.
+    """
+    linux = platform_name == "linux"
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
+    monkeypatch.setattr(pl, "local_boot_id", lambda: local_boot)
+    monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
+    monkeypatch.setattr(pl, "local_pidns", lambda: _INITIAL_PIDNS if linux else None)
+    assert (
+        is_previous_boot_of_local_machine(
+            host=_THIS_HOST,
+            machine_id=_THIS_MACHINE,
+            boot_id=recorded_boot,
+            pidns=_INITIAL_PIDNS if linux else None,
+        )
+        is expected
+    )
+
+
+def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strif review N1: this process's own record, with only its boot id rewritten."""
+    current = pl.local_boot_id()
+    if current is None or not pl._is_exact_boot_id(current):
+        pytest.skip(f"no exact kernel boot id here: {current!r}")
+    # A specific host name, a known machine id and the initial PID namespace, so that
+    # only the boot id decides.
+    monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
+    monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(pl, "local_pidns", lambda: _INITIAL_PIDNS)
+    record = {**_identity_kwargs(), "host": _THIS_HOST, "machine_id": _THIS_MACHINE}
+    record["pidns"] = pl.local_pidns()
+    assert probe_process_liveness(**record) is True  # pyright: ignore[reportArgumentType]
+    rewrites = {
+        current.swapcase(),
+        current.replace("-", ""),
+        f"{{{current}}}",
+        "btime:1766150796",
+    } - {current}
+    for rewritten in sorted(rewrites):
+        assert probe_process_liveness(**{**record, "boot_id": rewritten}) is None, rewritten  # pyright: ignore[reportArgumentType]
+    # Another boot in the canonical form is still proof that the owner exited.
+    other = _canonical_boot_id("00000000-0000-4000-8000-000000000000")
+    assert probe_process_liveness(**{**record, "boot_id": other}) is False  # pyright: ignore[reportArgumentType]
+
+
+def test_local_boot_id_is_in_the_canonical_form_the_earlier_boot_rule_takes() -> None:
+    """The boot id this process records is one the earlier-boot rule takes as exact."""
+    current = pl.local_boot_id()
+    if sys.platform == "win32" or current is None or current.startswith("boot:"):
+        pytest.skip(f"no exact kernel boot id here: {current!r}")
+    assert pl._is_exact_boot_id(current), current
 
 
 @pytest.mark.parametrize(
@@ -549,3 +662,200 @@ def test_current_identity_records_scope_and_start_ticks_on_linux() -> None:
     else:
         assert ident.start_ticks is None
         assert ident.timens is None
+
+
+class _HiddenProcess:
+    """Stands in for ``psutil.Process`` where ``/proc`` hides the PID (``hidepid=2``)."""
+
+    def __init__(self, pid: int) -> None:
+        raise psutil.NoSuchProcess(pid)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX kill(pid, 0)")
+@pytest.mark.parametrize(
+    ("kill_error", "expected"),
+    [
+        (PermissionError(1, "Operation not permitted"), True),
+        (None, True),
+        (ProcessLookupError(3, "No such process"), False),
+        (OSError(22, "Invalid argument"), None),
+    ],
+)
+def test_pid_that_psutil_cannot_see_is_confirmed_with_kill(
+    monkeypatch: pytest.MonkeyPatch, kill_error: OSError | None, expected: bool | None
+) -> None:
+    """Review F2: a ``/proc`` with ``hidepid=2`` hides another user's live process.
+
+    psutil then raises ``NoSuchProcess``, so ``kill(pid, 0)`` decides, as in strif's
+    rule 6.3: ``EPERM`` (or success) is a process that exists, ``ESRCH`` is gone.
+    """
+    calls: list[tuple[int, int]] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        calls.append((pid, sig))
+        if kill_error is not None:
+            raise kill_error
+
+    monkeypatch.setattr(psutil, "Process", _HiddenProcess)
+    monkeypatch.setattr(os, "kill", fake_kill)
+    assert pl.probe_local_pid(4242) is expected
+    assert pl.probe_local_pid(4242, create_time=1.0, start_ticks=7) is expected
+    assert calls == [(4242, 0), (4242, 0)]
+    assert is_local_pid_alive(4242) is (expected is not False)
+
+
+@pytest.mark.parametrize("pid", [0x8000_0000, 2**40])
+def test_pid_above_the_platform_maximum_is_unknown(pid: int) -> None:
+    """Review F2: no process can have such a PID, and ``os.kill`` cannot take it."""
+    if sys.platform == "win32" and pid <= 0xFFFF_FFFF:
+        pytest.skip("a valid Windows PID")
+    assert pl.probe_local_pid(pid) is None
+    # Callers that fail closed keep such an owner: never proven dead.
+    assert is_local_pid_alive(pid) is True
+
+
+_HIDEPID_HOLDER_SCRIPT = textwrap.dedent(
+    """
+    import os, sys, time
+    from pathlib import Path
+    from metaproc.io import orchestrator_lease as ol
+    ol.acquire_lease(Path(sys.argv[1]))
+    print("HELD", os.getpid(), flush=True)
+    time.sleep(60)
+    """
+)
+
+_HIDEPID_READER_SCRIPT = textwrap.dedent(
+    """
+    import os, sys
+    from pathlib import Path
+    from metaproc.errors import CLIError
+    from metaproc.io import orchestrator_lease as ol
+    from metaproc.io import process_liveness as pl
+    holder, run_dir = int(sys.argv[1]), Path(sys.argv[2])
+    os.setgroups([]); os.setgid(65534); os.setuid(65534)
+    print("hidden" if not os.path.exists(f"/proc/{holder}") else "visible")
+    print(pl.probe_local_pid(holder))
+    print("alive" if ol.is_orchestrator_alive(run_dir) else "dead")
+    try:
+        ol.acquire_lease(run_dir)
+        print("taken")
+    except CLIError:
+        print("refused")
+    """
+)
+
+# In a private mount namespace, mount a procfs with hidepid=2 and a world-writable tmpfs,
+# then run the holder as root and the reader as `nobody`, who cannot see the holder's /proc
+# entry. The reader imports as root and drops privileges before it probes.
+_HIDEPID_DRIVER = textwrap.dedent(
+    """
+    set -eu
+    mount -t proc -o hidepid=2 proc /proc
+    mount -t tmpfs -o mode=0777 tmpfs /mnt
+    umask 000
+    mkdir /mnt/run
+    "$PY" -c "$HOLDER" /mnt/run > /mnt/holder.out &
+    holder=$!
+    for _ in $(seq 1 100); do grep -q HELD /mnt/holder.out 2>/dev/null && break; sleep 0.1; done
+    chmod -R a+rwX /mnt/run
+    "$PY" -c "$READER" "$(cut -d' ' -f2 /mnt/holder.out)" /mnt/run || status=$?
+    kill "$holder"
+    exit "${status:-0}"
+    """
+)
+
+
+@linux_only
+def test_reader_that_procfs_hides_the_holder_from_never_takes_a_live_lease() -> None:
+    """Review F2, with a real ``hidepid=2`` procfs where this machine allows one."""
+    if os.geteuid() != 0:
+        pytest.skip("needs root to mount a procfs with hidepid=2 and to change user")
+    prefix = _unshare_prefix("--mount", "--propagation", "private")
+    if prefix is None or not Path("/mnt").is_dir():
+        pytest.skip("unshare cannot create a mount namespace here")
+    env = {
+        **os.environ,
+        "PY": sys.executable,
+        "HOLDER": _HIDEPID_HOLDER_SCRIPT,
+        "READER": _HIDEPID_READER_SCRIPT,
+    }
+    result = subprocess.run(
+        [*prefix, "bash", "-c", _HIDEPID_DRIVER],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+        env=env,
+    )
+    if result.returncode != 0 and "mount" in result.stderr:
+        pytest.skip(f"cannot mount a procfs with hidepid=2 here: {result.stderr.strip()}")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["hidden", "True", "alive", "refused"], result.stderr
+
+
+_ZOMBIE_LEADER_SCRIPT = textwrap.dedent(
+    """
+    import ctypes, json, os, sys, threading
+    from metaproc.io import process_liveness as pl
+
+    def worker():
+        sys.stdin.read()  # until the test closes stdin
+        os._exit(0)
+
+    threading.Thread(target=worker).start()
+    ident = pl.current_process_identity()
+    print(json.dumps(ident.__dict__), flush=True)
+    ctypes.CDLL(None).pthread_exit(None)  # the main thread exits; the process runs on
+    """
+)
+
+
+def _linux_stat_state(pid: int) -> tuple[str, int]:
+    raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    fields = raw[raw.rfind(")") + 2 :].split()
+    return fields[0], int(fields[17])
+
+
+@linux_only
+def test_zombie_thread_group_leader_with_live_threads_is_alive() -> None:
+    """Review A2 (#141): strif's rule 6.3 keeps a zombie leader with live threads alive.
+
+    State ``Z`` describes only the thread-group leader. When its main thread calls
+    ``pthread_exit`` while another thread runs, the process still runs, so its lease,
+    slot, or lock must not be reclaimed. Once the last thread exits, the zombie is dead.
+    """
+    import json  # noqa: PLC0415 -- only this test reads the child's identity
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", _ZOMBIE_LEADER_SCRIPT],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None and child.stdin is not None
+        record = json.loads(child.stdout.readline())
+        pid = record["pid"]
+        deadline = time.monotonic() + 10
+        while _linux_stat_state(pid) != ("Z", 2) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _linux_stat_state(pid) == ("Z", 2)
+
+        assert pl.probe_local_pid(pid) is True
+        assert is_local_pid_alive(pid, start_ticks=record["start_ticks"]) is True
+        assert probe_process_liveness(**record) is True
+        # The recorded start still identifies it: a reused PID is still told apart.
+        assert pl.probe_local_pid(pid, start_ticks=record["start_ticks"] - 1) is False
+
+        child.stdin.close()  # the last thread exits; the unreaped process is a zombie
+        deadline = time.monotonic() + 10
+        while _linux_stat_state(pid) != ("Z", 1) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _linux_stat_state(pid) == ("Z", 1)
+        assert pl.probe_local_pid(pid) is False
+        assert probe_process_liveness(**record) is False
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
