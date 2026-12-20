@@ -133,11 +133,16 @@ bump = true
 
 # TEMPORARY: strif 4.0.0rc1 (the release that adds `strif.dir_lock`) is not on PyPI yet,
 # so uv builds strif from this exact commit. Switch to strif==4.0.0rc1 from PyPI before
-# merge: delete this table, add the package-scoped `strif` entry to `uv.toml`
-# `[exclude-newer-package]`, and relock. Until then the installed-wheel smoke test in
-# `make build` cannot resolve strif from PyPI, which keeps this pin from shipping.
+# merge: delete this table and the allow comment below, add the package-scoped `strif`
+# entry to `uv.toml` `[exclude-newer-package]`, relock, and record in
+# SUPPLY-CHAIN-SECURITY.md which commit the release was built from. Every strif bump also
+# updates the exact version in the lock-recovery commands of arch-file-io-utilities.md and
+# metaproc-operator-reference.md. Until the switch, `devtools.check_supply_chain` accepts
+# this git source only through the allow comment, and the installed-wheel smoke test in
+# `make build` cannot resolve strif from PyPI.
+# supply-chain: allow-non-registry-source strif until strif-559n
 [tool.uv.sources]
-strif = { git = "https://github.com/jlevy/strif", rev = "987fb7c3f822e3095b921c99b3c05c5e9f0cee30" }
+strif = { git = "https://github.com/jlevy/strif", rev = "9ba82a61d4b80eba6056f4f3fce44f929682c451" }
 
 # ---- Ruff ----
 

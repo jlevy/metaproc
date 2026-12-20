@@ -24,6 +24,16 @@ DOCKER_DIGEST = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-fA-F]{64}$")
 NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 SHA512_PREFIX = "sha512-"
 UV_COOL_OFF = "14 days"
+# A uv source other than a registry (a git commit, a URL or a local path) gets no cool-off
+# and ships nothing a user installs, so it is allowed only while a comment in
+# pyproject.toml names it and the tracked issue that removes it, for example
+# `# supply-chain: allow-non-registry-source strif until strif-559n`.
+ALLOW_NON_REGISTRY_SOURCE = re.compile(
+    r"^#\s*supply-chain:\s*allow-non-registry-source\s+(?P<name>[A-Za-z0-9._-]+)"
+    r"\s+until\s+[a-z][a-z0-9]*-[0-9a-z]{4,}\b",
+    re.MULTILINE,
+)
+NON_REGISTRY_SOURCE_KEYS = ("git", "url", "path")
 TOOLCHAIN_SCRIPT = "devtools/ensure-toolchain.sh"
 AGENT_HOOK_CONFIGS = (".claude/settings.json", ".codex/hooks.json")
 # tbd generates each of these hook scripts once per agent, writing byte-identical
@@ -101,6 +111,50 @@ def _check_uv(root: Path, errors: list[str]) -> None:
     config = tomllib.loads((root / "uv.toml").read_text(encoding="utf-8"))
     if config.get("exclude-newer") != UV_COOL_OFF:
         errors.append(f"uv.toml must set exclude-newer to {UV_COOL_OFF}")
+    _check_uv_sources(root, errors)
+
+
+def _check_uv_sources(root: Path, errors: list[str]) -> None:
+    """Every Python dependency resolves from a registry unless an allow comment names it.
+
+    The counterpart of the npm rule above. A ``[tool.uv.sources]`` entry with ``git``,
+    ``url`` or ``path``, or a ``uv.lock`` package (other than this project) without a
+    ``registry`` source, fails unless pyproject.toml carries
+    ``# supply-chain: allow-non-registry-source <name> until <issue>``. The check does
+    not ask the registry whether a release exists, so it needs no network.
+    """
+    pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject = tomllib.loads(pyproject_text)
+    allowed = {m.group("name") for m in ALLOW_NON_REGISTRY_SOURCE.finditer(pyproject_text)}
+    hint = (
+        "or name it in a `# supply-chain: allow-non-registry-source <name> until <issue>` comment"
+    )
+    tool = cast(dict[str, object], pyproject.get("tool", {}))
+    uv = cast(dict[str, object], tool.get("uv", {}))
+    sources = cast(dict[str, object], uv.get("sources", {}))
+    for name, spec in sources.items():
+        entries = cast(list[object], spec) if isinstance(spec, list) else [spec]
+        non_registry = any(
+            isinstance(entry, dict) and any(key in entry for key in NON_REGISTRY_SOURCE_KEYS)
+            for entry in entries
+        )
+        if non_registry and name not in allowed:
+            errors.append(
+                f"pyproject.toml [tool.uv.sources] {name} must resolve from a registry, {hint}"
+            )
+
+    project = cast(dict[str, object], pyproject.get("project", {}))
+    lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    for package_value in cast(list[object], lock.get("package", [])):
+        if not isinstance(package_value, dict):
+            continue
+        package = cast(dict[str, object], package_value)
+        name = str(package.get("name", ""))
+        source = package.get("source", {})
+        if name == project.get("name") or name in allowed:
+            continue
+        if not isinstance(source, dict) or "registry" not in source:
+            errors.append(f"uv.lock {name} must resolve from a registry, {hint}")
 
 
 def _version_key(version: str) -> tuple[int, ...]:
