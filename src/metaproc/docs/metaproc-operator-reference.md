@@ -582,25 +582,31 @@ directory, so wait for it, or release the lock as below once you have confirmed 
 is gone; `dead` means it was proven dead but not reclaimed, which a retry usually fixes;
 `invalid` is the last case below.
 
-To release one, first make sure that the holder process is gone on the host the message
-names. Then release the lock with its token.
-Put the lock path and the token in shell variables and pass them as arguments, never
-inside the Python code, because whoever can write the lock’s directory chooses what
-`lock_info.json` holds:
+To release one, take the holder’s token from the timeout message, or, without one, read
+it once from `<lock>/lock_info.json`. Then make sure that the holder process that token
+names is gone on the host the message names, and release the lock with that token, never
+with one read again at release time.
+Run the release from a directory only you can write, and pass the lock path and the
+token as shell arguments, never inside the Python code, because whoever can write the
+lock’s directory chooses what `lock_info.json` holds and can plant files beside it.
+`--no-config` keeps uv from reading a `uv.toml` or `.python-version` from the working
+directory or its parents, and `python -I` keeps Python from importing modules from it:
 
 ```bash
-LOCK='<lock path>'
-TOKEN=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$LOCK/lock_info.json")
-uv run --no-project --with 'strif==4.0.0rc1' python -c \
+cd ~    # run this from a directory only you can write, never from the lock's directory
+LOCK='<absolute lock path>'
+TOKEN='<holder_token from the timeout message>'
+# Without a timeout message, read the token once, before you check the holder:
+# TOKEN=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$LOCK/lock_info.json")
+# Confirm that the holder this token names is gone, then:
+uv run --no-config --no-project --with 'strif==4.0.0rc1' python -I -c \
   'import sys, strif; print(strif.release_mkdir_lock(sys.argv[1], token=sys.argv[2]))' \
   "$LOCK" "$TOKEN"
 ```
 
-The token in the timeout message is the same; strif shows one only for a valid record,
-so it can be pasted as `TOKEN='<token>'` instead.
 `True` means the lock is released.
 `False` means the lock no longer holds that token, because it was released already or
-another process holds it now; nothing is changed.
+changed hands since you took the token; nothing is changed, so look again.
 Never `rm -r` a lock directory: a lock that changed hands after you looked belongs to a
 live holder.
 
@@ -626,9 +632,9 @@ Child processes inherit it, so Metaproc does not pass it to the agents it launch
 whose tools may run in their own PID namespace; for the same reason, do not set it where
 a sandbox starts commands in their own PID namespace, as Claude Code’s
 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` does on Linux (strif’s
-[“The variable is inherited”](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)).
+[“The variable is inherited”](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)).
 Read strif’s
-[Instance IDs](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)
+[Instance IDs](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)
 contract, and its lists of safe and unsafe sources, before setting it.
 For a StatefulSet whose Metaproc processes run in one container, the pod name is a safe
 id:

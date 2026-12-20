@@ -38,7 +38,7 @@ development series.
   reclaimed as an earlier run’s; an orchestrator lease from such a run is still taken
   over only once its heartbeat has expired.
   Read strif’s
-  [Instance IDs](https://github.com/jlevy/strif/blob/9ba82a61d4b80eba6056f4f3fce44f929682c451/docs/mkdir-lock-reference.md#instance-ids)
+  [Instance IDs](https://github.com/jlevy/strif/blob/3f0d18987d53fea554525a19c72af4ced50eea36/docs/mkdir-lock-reference.md#instance-ids)
   contract first: if two live runs share an id, one can take the other’s locks.
   Unset keeps the stricter default, and a blank value or an unexpanded `$(NAME)`
   reference fails with `ValueError` before anything is written; `metaproc status`,
@@ -88,9 +88,10 @@ development series.
   Empty lock directories left by v0.7.0 need no cleanup.
   A lock whose holder cannot be proven dead, such as one held on another host or by a
   preempted VM, is released with `strif.release_mkdir_lock(lock_path, token=...)` using
-  the token from the timeout error or `<lock>/lock_info.json`;
+  the token of the holder you checked, from the timeout error or read once from
+  `<lock>/lock_info.json` before the check, never read again at release time;
   [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)
-  gives a command that runs it from a shell.
+  gives a command that runs it from a shell, from a directory only you can write.
   Deployments that ran unreleased development builds may also have `owner.json` or
   `.owner/` inside lock directories, and `.<name>.stage-*`, `.<name>.stale-*`,
   `.<name>.clean-*` or `.<name>.guard-*` entries beside them; strif never reclaims or

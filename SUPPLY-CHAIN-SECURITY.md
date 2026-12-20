@@ -63,11 +63,12 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   uses only in memory.
   Softschema, metabrowser, kpress and prettyfmt accept it without a version cap.
   Until the release candidate is on PyPI, uv builds it from the reviewed commit
-  `9ba82a61d4b80eba6056f4f3fce44f929682c451` through `[tool.uv.sources]` in
-  `pyproject.toml`, which the cool-off does not cover; it changes only documentation and
-  one docstring after `987fb7c3f822e3095b921c99b3c05c5e9f0cee30`, the commit reviewed
-  before it. `devtools.check_supply_chain` accepts that git source only through an allow
-  comment that names the tracked switch.
+  `3f0d18987d53fea554525a19c72af4ced50eea36` through `[tool.uv.sources]` in
+  `pyproject.toml`, which the cool-off does not cover; it changes only documentation
+  after `9ba82a61d4b80eba6056f4f3fce44f929682c451`, the commit reviewed before it, and
+  only documentation and one docstring after `987fb7c3f822e3095b921c99b3c05c5e9f0cee30`.
+  `devtools.check_supply_chain` accepts that git source only through an allow comment
+  that names the tracked switch.
   The package-scoped `uv.toml` entry replaces that pin with the PyPI upload, and this
   entry then records which commit the release was built from;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption

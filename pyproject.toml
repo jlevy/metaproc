@@ -142,7 +142,7 @@ bump = true
 # `make build` cannot resolve strif from PyPI.
 # supply-chain: allow-non-registry-source strif until strif-559n
 [tool.uv.sources]
-strif = { git = "https://github.com/jlevy/strif", rev = "9ba82a61d4b80eba6056f4f3fce44f929682c451" }
+strif = { git = "https://github.com/jlevy/strif", rev = "3f0d18987d53fea554525a19c72af4ced50eea36" }
 
 # ---- Ruff ----
 
