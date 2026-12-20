@@ -6,16 +6,21 @@ Covers P2c.3 (checkpoint writer/reader) + P2c.4 (circuit breaker)
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
+import shutil
 import stat
 import time as _time
 from pathlib import Path
+from typing import Any
 
 import pytest
-from strif import mkdir_lock
+from strif import LOCK_INFO_FILE_NAME, MkdirLock, mkdir_lock, release_mkdir_lock
 from typer.testing import CliRunner
 
 from metaproc.cli import app
+from metaproc.commands import resume_daemon
 from metaproc.commands.resume_daemon import _find_pending_checkpoints
 from metaproc.dispatch.retry_later import (
     RETRY_LATER_EXIT_CODE,
@@ -273,6 +278,92 @@ class TestResumeDaemon:
             # Checkpoint + lock still there.
             assert pending[0].exists()
             assert lock.exists()
+
+    def _run_once(self, runner: CliRunner, runs_dir: Path) -> None:
+        result = runner.invoke(
+            app, ["resume-daemon", "--runs-dir", str(runs_dir), "--once", "--dry-run"]
+        )
+        assert result.exit_code == 0, result.output
+
+    def test_skips_a_checkpoint_whose_run_was_removed_after_the_scan(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Review A5: the lock's parent is never created again under a removed run."""
+        self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+        real_find = resume_daemon._find_pending_checkpoints  # pyright: ignore[reportPrivateUsage]
+
+        def find_then_remove_run(runs_dir: Path) -> list[Path]:
+            found = real_find(runs_dir)
+            shutil.rmtree(runs_dir / "r1")
+            return found
+
+        monkeypatch.setattr(resume_daemon, "_find_pending_checkpoints", find_then_remove_run)
+        with caplog.at_level(logging.DEBUG, logger=resume_daemon.__name__):
+            self._run_once(runner, tmp_path)
+        assert not (tmp_path / "r1").exists()
+        assert "state directory removed" in caplog.text
+
+    def test_warns_when_its_lock_was_released_by_another_process(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Review A5: a lock lost during the re-dispatch is reported, not ignored."""
+        checkpoint = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+        lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
+        real_re_dispatch = resume_daemon._re_dispatch  # pyright: ignore[reportPrivateUsage]
+        tokens: list[str] = []
+
+        def re_dispatch_while_an_operator_releases(*args: Any, **kwargs: Any) -> Any:
+            info = json.loads((lock_path / LOCK_INFO_FILE_NAME).read_text(encoding="utf-8"))
+            tokens.append(info["token"])
+            assert release_mkdir_lock(lock_path, token=info["token"]) is True
+            return real_re_dispatch(*args, **kwargs)
+
+        monkeypatch.setattr(resume_daemon, "_re_dispatch", re_dispatch_while_an_operator_releases)
+        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
+            self._run_once(runner, tmp_path)
+        assert len(tokens) == 1
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1, warnings
+        assert f"(token {tokens[0]}) was no longer held at release" in warnings[0]
+        assert "may not have been exclusive" in warnings[0]
+        assert not lock_path.exists()
+
+    def test_release_error_names_the_token_bound_recovery(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Review A5: a failed release logs the exact command that releases the lock."""
+        checkpoint = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+        lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
+
+        def failing_release(self: MkdirLock) -> bool:
+            raise OSError(errno.EIO, "simulated EIO")
+
+        monkeypatch.setattr(MkdirLock, "release", failing_release)
+        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
+            self._run_once(runner, tmp_path)
+        monkeypatch.undo()
+
+        # The lock is still held, and the logged call releases it.
+        token = json.loads((lock_path / LOCK_INFO_FILE_NAME).read_text(encoding="utf-8"))["token"]
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1, [r.getMessage() for r in warnings]
+        message = warnings[0].getMessage()
+        command = f"strif.release_mkdir_lock({str(lock_path)!r}, token={token!r})"
+        assert command in message, message
+        assert warnings[0].exc_info is not None
+        assert release_mkdir_lock(lock_path, token=token) is True
 
     def test_max_iters_limit_honored(self, tmp_path, runner):
         # Fresh runs dir with NO checkpoints → daemon just polls and
