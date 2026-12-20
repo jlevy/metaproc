@@ -76,7 +76,7 @@ source = {{ editable = "." }}
 name = "strif"
 source = {{ {source} }}
 """
-_SHA = "9ba82a61d4b80eba6056f4f3fce44f929682c451"
+_SHA = "3f0d18987d53fea554525a19c72af4ced50eea36"
 
 
 def _uv_source_errors(tmp_path: Path, *, marker: str, git: bool) -> list[str]:
@@ -113,3 +113,164 @@ def test_an_allow_comment_names_the_package_and_an_issue(tmp_path: Path) -> None
 
 def test_registry_sources_need_no_comment(tmp_path: Path) -> None:
     assert _uv_source_errors(tmp_path, marker="", git=False) == []
+
+
+# Review D4: each row of the review's table, checked against the tightened gate.
+_ALLOW = "# supply-chain: allow-non-registry-source strif until strif-559n"
+_PYPI_LOCK = 'registry = "https://pypi.org/simple"'
+
+
+def _gate_errors(tmp_path: Path, pyproject: str, lock_source: str) -> list[str]:
+    (tmp_path / "pyproject.toml").write_text(pyproject)
+    (tmp_path / "uv.lock").write_text(_LOCK.format(source=lock_source))
+    errors: list[str] = []
+    _check_uv_sources(tmp_path, errors)
+    return errors
+
+
+def _project(tail: str = "", *, requires: str = '["hatchling==1.31.0"]') -> str:
+    return (
+        f'[build-system]\nrequires = {requires}\nbuild-backend = "hatchling.build"\n\n'
+        '[project]\nname = "demo"\ndependencies = ["strif>=4.0.0rc1"]\n' + tail
+    )
+
+
+@pytest.mark.parametrize(
+    "registry",
+    [
+        "/tmp/wheels",  # `[tool.uv] find-links` to a local directory, with `no-index`
+        "file:///tmp/wheels",
+        "https://example.com/simple",  # any index other than PyPI
+        "https://pypi.org/simple/../evil",
+    ],
+)
+def test_a_registry_other_than_pypi_fails(tmp_path: Path, registry: str) -> None:
+    errors = _gate_errors(tmp_path, _project(), f'registry = "{registry}"')
+    assert [e.split(" must ")[0] for e in errors] == ["uv.lock strif"]
+
+
+@pytest.mark.parametrize(
+    ("entry", "lock_source"),
+    [
+        ('{ path = "/tmp/strif-4.0.0rc1-py3-none-any.whl" }', 'path = "/tmp/strif.whl"'),
+        ('{ url = "https://example.com/strif.whl" }', 'url = "https://example.com/strif.whl"'),
+        (
+            '{ git = "https://github.com/jlevy/strif", branch = "main" }',
+            'git = "https://github.com/jlevy/strif?branch=main#' + _SHA + '"',
+        ),
+        (
+            '{ git = "https://github.com/jlevy/strif", tag = "v4.0.0rc1" }',
+            'git = "https://github.com/jlevy/strif?tag=v4.0.0rc1#' + _SHA + '"',
+        ),
+        (
+            '{ git = "https://github.com/jlevy/strif", rev = "3f0d189" }',
+            'git = "https://github.com/jlevy/strif?rev=3f0d189#' + _SHA + '"',
+        ),
+        (
+            '{ git = "https://github.com/jlevy/strif", rev = "' + _SHA + '", subdirectory = "x" }',
+            'git = "https://github.com/jlevy/strif?rev=' + _SHA + "&subdirectory=x#" + _SHA + '"',
+        ),
+        (
+            '{ git = "file:///tmp/strif", rev = "' + _SHA + '" }',
+            'git = "file:///tmp/strif?rev=' + _SHA + "#" + _SHA + '"',
+        ),
+    ],
+    ids=["path", "url", "branch", "tag", "short SHA", "subdirectory", "local git"],
+)
+def test_an_allow_comment_covers_only_a_git_source_pinned_to_a_commit(
+    tmp_path: Path, entry: str, lock_source: str
+) -> None:
+    pyproject = _project(f"\n{_ALLOW}\n[tool.uv.sources]\nstrif = {entry}\n")
+    errors = _gate_errors(tmp_path, pyproject, lock_source)
+    assert [e.split(" must ")[0] for e in errors] == [
+        "pyproject.toml [tool.uv.sources] strif",
+        "uv.lock strif",
+    ]
+
+
+def test_the_lock_must_hold_the_commit_that_pyproject_pins(tmp_path: Path) -> None:
+    other = "0" * 40
+    pyproject = _project(
+        f'\n{_ALLOW}\n[tool.uv.sources]\nstrif = {{ git = "https://github.com/jlevy/strif", '
+        f'rev = "{_SHA}" }}\n'
+    )
+    for lock_source in (
+        f'git = "https://github.com/jlevy/strif?rev={other}#{other}"',
+        f'git = "https://github.com/example/strif?rev={_SHA}#{_SHA}"',
+        f'git = "https://github.com/jlevy/strif?rev={_SHA}#{_SHA}", subdirectory = "x"',
+    ):
+        errors = _gate_errors(tmp_path, pyproject, lock_source)
+        assert [e.split(" must ")[0] for e in errors] == ["uv.lock strif"], lock_source
+    pinned = f'git = "https://github.com/jlevy/strif?rev={_SHA}#{_SHA}"'
+    assert _gate_errors(tmp_path, pyproject, pinned) == []
+    assert _gate_errors(tmp_path, pyproject, _PYPI_LOCK) == []
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        # The allow text inside a TOML multi-line string, not a comment.
+        f'description = """\n{_ALLOW}\n"""\n[tool.uv.sources]\n',
+        f"description = '''\n{_ALLOW}\n'''\n[tool.uv.sources]\n",
+        # A real comment that is not directly above the header.
+        f'{_ALLOW}\n[tool.hatch.version]\nsource = "vcs"\n\n[tool.uv.sources]\n',
+        f"{_ALLOW}\n\n[tool.uv.sources]\n",
+        # A comment that names the package after other text.
+        f"# note: {_ALLOW.removeprefix('# ')}\n[tool.uv.sources]\n",
+    ],
+    ids=[
+        "basic string",
+        "literal string",
+        "above another table",
+        "blank line between",
+        "after other text",
+    ],
+)
+def test_only_a_comment_line_directly_above_the_sources_allows(tmp_path: Path, layout: str) -> None:
+    pyproject = _project(
+        f'{layout}strif = {{ git = "https://github.com/jlevy/strif", rev = "{_SHA}" }}\n'
+    )
+    lock_source = f'git = "https://github.com/jlevy/strif?rev={_SHA}#{_SHA}"'
+    errors = _gate_errors(tmp_path, pyproject, lock_source)
+    assert [e.split(" must ")[0] for e in errors] == [
+        "pyproject.toml [tool.uv.sources] strif",
+        "uv.lock strif",
+    ]
+
+
+def test_an_allow_comment_may_follow_other_comment_lines(tmp_path: Path) -> None:
+    pyproject = _project(
+        f"\n# TEMPORARY: why the pin exists.\n{_ALLOW}\n# More notes.\n[tool.uv.sources]\n"
+        f'strif = {{ git = "https://github.com/jlevy/strif", rev = "{_SHA}" }}\n'
+    )
+    lock_source = f'git = "https://github.com/jlevy/strif?rev={_SHA}#{_SHA}"'
+    assert _gate_errors(tmp_path, pyproject, lock_source) == []
+
+
+@pytest.mark.parametrize(
+    "requires",
+    [
+        '["hatchling @ https://example.com/hatchling-1.31.0-py3-none-any.whl"]',
+        '["hatchling @ file:///tmp/hatchling-1.31.0-py3-none-any.whl"]',
+        '["hatchling>=1.31.0"]',
+        '["hatchling"]',
+        "[\"hatchling==1.31.0; python_version >= '3.11'\"]",
+        '["hatchling==1.31.0", "uv-dynamic-versioning~=0.14"]',
+    ],
+    ids=["https URL", "file URL", "range", "unpinned", "marker", "compatible release"],
+)
+def test_build_requirements_must_be_exact_pins(tmp_path: Path, requires: str) -> None:
+    errors = _gate_errors(tmp_path, _project(requires=requires), _PYPI_LOCK)
+    assert len(errors) == 1, errors
+    assert errors[0].startswith("pyproject.toml [build-system] requires"), errors
+
+
+def test_exact_build_requirements_pass(tmp_path: Path) -> None:
+    requires = '["hatchling==1.31.0", "uv-dynamic-versioning==0.14.0"]'
+    assert _gate_errors(tmp_path, _project(requires=requires), _PYPI_LOCK) == []
+
+
+def test_this_repository_passes_the_gate() -> None:
+    errors: list[str] = []
+    _check_uv_sources(Path(__file__).resolve().parents[1], errors)
+    assert errors == []

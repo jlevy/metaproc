@@ -138,8 +138,10 @@ bump = true
 # SUPPLY-CHAIN-SECURITY.md which commit the release was built from. Every strif bump also
 # updates the exact version in the lock-recovery commands of arch-file-io-utilities.md and
 # metaproc-operator-reference.md. Until the switch, `devtools.check_supply_chain` accepts
-# this git source only through the allow comment, and the installed-wheel smoke test in
-# `make build` cannot resolve strif from PyPI.
+# this git source only through the allow comment, which must stay among the comment
+# lines directly above the table, and only pinned to a full commit SHA. The
+# installed-wheel smoke test in `make build` fails until strif 4.0.0rc1 can be installed
+# from PyPI.
 # supply-chain: allow-non-registry-source strif until strif-559n
 [tool.uv.sources]
 strif = { git = "https://github.com/jlevy/strif", rev = "3f0d18987d53fea554525a19c72af4ced50eea36" }
