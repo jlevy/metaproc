@@ -361,7 +361,8 @@ def _read_lease_mapping_strict(
 class _LeaseWriteLock:
     """Serialize lease mutations across hosts with ``strif.mkdir_lock``.
 
-    A timeout becomes a :class:`CLIError`. Teardown is strif's: after a normal exit,
+    A timeout becomes a :class:`CLIError` that names strif's ``holder_state``.
+    Teardown is strif's: after a normal exit,
     a release failure raises ``OSError`` and a lost lock raises ``LockLostError``, since
     a takeover and a heartbeat could then have interleaved their read-check-write of the
     lease file; when the body raised, strif logs the release problem and the body's
@@ -387,7 +388,11 @@ class _LeaseWriteLock:
                 )
             )
         except LockTimeoutError as exc:
-            msg = f"Timed out waiting for lease lock {self._path}: {exc}"
+            # The CLIError drops strif's attributes, so the message keeps its holder state.
+            msg = (
+                f"Timed out waiting for lease lock {self._path} "
+                f"(holder_state={exc.holder_state}): {exc}"
+            )
             raise CLIError(msg) from exc
         return self
 

@@ -254,10 +254,12 @@ class TestAcquireLease:
             with (
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
-                pytest.raises(CLIError, match="Timed out waiting for lease lock"),
+                pytest.raises(CLIError, match="Timed out waiting for lease lock") as exc_info,
             ):
                 with _LeaseWriteLock(tmp_path):
                     pass
+
+            assert "(holder_state=running)" in str(exc_info.value)
 
             assert lock_path.is_dir()
         finally:

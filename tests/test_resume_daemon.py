@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from strif import LOCK_INFO_FILE_NAME, MkdirLock, mkdir_lock, release_mkdir_lock
+from strif import LOCK_INFO_FILE_NAME, LockTimeoutError, MkdirLock, mkdir_lock, release_mkdir_lock
 from typer.testing import CliRunner
 
 from metaproc.cli import app
@@ -254,14 +254,16 @@ class TestResumeDaemon:
         # of record; dry-run only affects the subprocess call).
         # Just verify the daemon didn't crash.
 
-    def test_idempotent_under_concurrent_daemon_instances(self, tmp_path):
+    def test_idempotent_under_concurrent_daemon_instances(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
 
         self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
         pending = _find_pending_checkpoints(tmp_path)
         assert len(pending) == 1
         # Simulate a peer holding the lock.
         lock = pending[0].with_suffix(".yaml.lock")
-        with mkdir_lock(lock):
+        with mkdir_lock(lock), caplog.at_level(logging.DEBUG, logger=resume_daemon.__name__):
             # The second scan should see the lock and not crash.
             runner_ = CliRunner()
             result = runner_.invoke(
@@ -278,6 +280,9 @@ class TestResumeDaemon:
             # Checkpoint + lock still there.
             assert pending[0].exists()
             assert lock.exists()
+        # A running peer is routine: skipped quietly.
+        assert "lock held by peer; holder_state=running" in caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     def _run_once(self, runner: CliRunner, runs_dir: Path) -> None:
         result = runner.invoke(
@@ -364,6 +369,49 @@ class TestResumeDaemon:
         assert command in message, message
         assert warnings[0].exc_info is not None
         assert release_mkdir_lock(lock_path, token=token) is True
+
+    @pytest.mark.parametrize("holder_state", ["unknown", "dead", "invalid"])
+    def test_warns_once_about_a_lock_no_running_peer_holds(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        holder_state: str,
+    ) -> None:
+        """A stuck lock is reported, once, instead of being skipped silently forever."""
+        checkpoint = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+        lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
+
+        def stuck(path: Path, **_kwargs: object) -> MkdirLock:
+            raise LockTimeoutError(
+                f"could not acquire lock {path} within 0s (strif's diagnosis)",
+                lock_path=Path(path),
+                holder_token="tok-stuck" if holder_state != "invalid" else None,
+                holder_state=holder_state,  # pyright: ignore[reportArgumentType]
+            )
+
+        monkeypatch.setattr(resume_daemon, "acquire_mkdir_lock", stuck)
+        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "3",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1, warnings
+        assert f"holder_state={holder_state}" in warnings[0]
+        assert f"could not acquire lock {lock_path}" in warnings[0]
+        assert checkpoint.exists()
 
     def test_max_iters_limit_honored(self, tmp_path, runner):
         # Fresh runs dir with NO checkpoints → daemon just polls and

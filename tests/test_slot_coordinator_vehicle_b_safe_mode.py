@@ -34,6 +34,7 @@ import pytest
 from strif import LockTimeoutError, acquire_mkdir_lock, release_mkdir_lock
 
 from metaproc.adapters.base import AuthFailureClassification
+from metaproc.dispatch import slot_coordinator as slot_coordinator_module
 from metaproc.dispatch.credential_pool import (
     ConcurrentModificationError,
     EntryState,
@@ -432,6 +433,52 @@ class TestVehicleBLockHardening:
         assert "wait" not in msg
         assert "fan-out-saturated" not in msg
 
+    @pytest.mark.parametrize(
+        ("holder_state", "holder_token", "saturated"),
+        [
+            ("running", "tok-running", True),
+            ("contended", None, True),
+            ("unknown", "tok-unknown", False),
+            ("dead", "tok-dead", False),
+            ("invalid", None, False),
+        ],
+    )
+    def test_fan_out_hint_follows_strifs_holder_state(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        holder_state: str,
+        holder_token: str | None,
+        saturated: bool,
+    ) -> None:
+        """Waiting helps only for a busy lock, not for one whose holder strif cannot judge.
+
+        A holder token alone does not say the holder is alive: a crashed dispatch in a
+        restarted container leaves one too, and its lock waits for an operator.
+        """
+        lock_path = tmp_path / "label.lock"
+        strif_message = f"could not acquire lock {lock_path} within 0s (strif's diagnosis)"
+
+        def time_out(*_args: object, **_kwargs: object) -> None:
+            raise LockTimeoutError(
+                strif_message,
+                lock_path=lock_path,
+                holder_token=holder_token,
+                holder_state=holder_state,  # pyright: ignore[reportArgumentType]
+            )
+
+        monkeypatch.setattr(slot_coordinator_module, "acquire_mkdir_lock", time_out)
+        with pytest.raises(LockTimeoutError) as exc_info:
+            slot_coordinator_module._acquire_vehicle_b_label_lock(lock_path)  # pyright: ignore[reportPrivateUsage]
+        err = exc_info.value
+        assert (err.lock_path, err.holder_token, err.holder_state) == (
+            lock_path,
+            holder_token,
+            holder_state,
+        )
+        assert str(err).startswith(f"V-B safe-mode: {strif_message}")
+        assert ("fan-out-saturated: wait" in str(err)) is saturated
+
     def test_displaced_lease_teardown_cannot_release_successor_lock(
         self,
         coord: tuple[SlotCoordinator, _InMemoryPool, Path],
@@ -550,8 +597,9 @@ class TestVehicleBLockHardening:
             assert f"pid={os.getpid()}" in msg
             assert f"host={platform.node()!r}" in msg
             assert "token=" in msg
-            # A live holder: waiting can help, and the hint says when.
-            assert "If the holder named above is a live dispatch" in msg
+            # A holder running here: waiting can help, and the hint says so.
+            assert exc_info.value.holder_state == "running"
+            assert "The lock is busy, so the adapter and label combination" in msg
             assert "fan-out-saturated: wait" in msg
         finally:
             c.teardown(lease1, failure=None)

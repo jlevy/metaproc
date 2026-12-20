@@ -139,6 +139,8 @@ def resume_daemon_cmd(
         f"resume-daemon: runs_dir={runs_dir} poll={poll_interval_s}s dry_run={dry_run} once={once}"
     )
     iters = 0
+    # Locks this daemon has already warned about, so a stuck one is reported once.
+    stuck_locks: set[tuple[Path, str | None, str]] = set()
     while True:
         iters += 1
         scanned = 0
@@ -151,11 +153,25 @@ def resume_daemon_cmd(
             lock_path = _lock_path_for(checkpoint_path)
             try:
                 lock_lease = acquire_mkdir_lock(lock_path, timeout=0.0)
-            except LockTimeoutError:
-                log.debug(
-                    "resume-daemon: skipping %s (lock held by peer)",
-                    checkpoint_path,
-                )
+            except LockTimeoutError as exc:
+                stuck = (lock_path, exc.holder_token, exc.holder_state)
+                if exc.holder_state in ("running", "contended") or stuck in stuck_locks:
+                    log.debug(
+                        "resume-daemon: skipping %s (lock held by peer; holder_state=%s)",
+                        checkpoint_path,
+                        exc.holder_state,
+                    )
+                else:
+                    # No running peer holds it, so the next scan may find it held too: a
+                    # holder that cannot be proven dead keeps it until an operator
+                    # releases it, and strif's message says how.
+                    stuck_locks.add(stuck)
+                    log.warning(
+                        "resume-daemon: skipping %s until its lock is free (holder_state=%s): %s",
+                        checkpoint_path,
+                        exc.holder_state,
+                        exc,
+                    )
                 continue
             except FileNotFoundError:
                 # The run's state directory was removed after the scan found it.

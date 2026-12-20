@@ -235,15 +235,21 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLock:
         return acquire_mkdir_lock(lock_path, timeout=timeout_s, make_parents=True)
     except LockTimeoutError as exc:
         msg = f"V-B safe-mode: {exc}"
-        if exc.holder_token is not None:
-            # Waiting helps only while a live dispatch holds the lock. strif's message
-            # already says how to release a holder it cannot judge, and a lock without a
-            # valid record (no token) never frees itself.
+        if exc.holder_state in ("running", "contended"):
+            # Waiting helps only while a live dispatch holds the lock: strif found its
+            # holder running on this machine, or the lock changing hands. For a holder it
+            # could not judge, proved dead, or a lock without a valid record, strif's
+            # message already says what to do, and waiting may never free the lock.
             msg += (
-                ". If the holder named above is a live dispatch, the adapter and label "
-                "combination is fan-out-saturated: wait, or dispatch with a different label."
+                ". The lock is busy, so the adapter and label combination is "
+                "fan-out-saturated: wait, or dispatch with a different label."
             )
-        raise LockTimeoutError(msg, lock_path=exc.lock_path, holder_token=exc.holder_token) from exc
+        raise LockTimeoutError(
+            msg,
+            lock_path=exc.lock_path,
+            holder_token=exc.holder_token,
+            holder_state=exc.holder_state,
+        ) from exc
 
 
 def _release_vehicle_b_label_lock(lock_lease: MkdirLock) -> None:
