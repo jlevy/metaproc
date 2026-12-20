@@ -53,8 +53,8 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
 
 - `strif==4.0.0rc1`, adopted with the owner’s explicit first-party cool-off exemption
   for all of its first-party packages on 2026-12-19. Reviewed against `3.1.0`: same MIT
-  license, `jlevy/strif` source repository and Python `>=3.11,<4.0` floor, and still no
-  runtime dependencies.
+  license and `jlevy/strif` source repository, and still no runtime dependencies.
+  Its Python floor rises from 3.10 to 3.11, which this project already requires.
   It adds `strif.dir_lock`, the `mkdir_lock/v1.0` directory mutex that replaces
   Metaproc’s own lock module.
   Its 3.2 changes give `new_timestamped_uid()` a six-digit fraction, which Metaproc’s ID
