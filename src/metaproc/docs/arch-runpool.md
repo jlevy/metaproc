@@ -417,8 +417,9 @@ launch instead. The default namespace is shared by local agent profiles:
 ```
 
 Each slot is staged with a complete `lease.json` (recording the owner PID and start
-time, the host name, machine id, boot-session id, and Linux PID and time namespaces that
-the liveness rule below compares, and the label, pool id, limit, and timestamps) and
+time, the host name, machine id, boot-session id, Linux PID and time namespaces, and
+instance id (`owner_instance_id`, `null` unless the deployment sets one) that the
+liveness rule below compares, and the label, pool id, limit, and timestamps) and
 published atomically to `slot-<id>` in one `os.rename` syscall.
 Pool-owned admission also records the launched child identity inside `lease.json` via a
 pinned directory descriptor; the outer scalar path records only the owner.
@@ -500,6 +501,16 @@ strif’s `dir_lock` applies to the owners of its locks:
   on Linux, an upper-case one on macOS): the same boot written another way proves
   nothing. So a slot that a host process held when the machine went down is reclaimed
   after a reboot.
+- **Instance id.** When the deployment sets strif’s `STRIF_LOCK_INSTANCE_ID`, every
+  record carries it (`owner_instance_id` in `lease.json` and the orchestrator lease,
+  `instance_id` in a guard), and an invalid value fails before anything is written.
+  A record under the reader’s own id is judged without its host name and machine id, and
+  is dead without a probe when it names another exact boot-session id or another PID
+  namespace: an earlier run of the reader’s instance, which by strif’s
+  [Instance IDs](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#instance-ids)
+  contract has ended. Without that id on both sides, the rules above apply.
+  The field is optional within the record formats: a version that predates it ignores it
+  and judges the record by host name and machine id, which fails closed.
 - Anything else is **unknown**, and an unknown owner is never reclaimed automatically.
 
 The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
@@ -519,25 +530,27 @@ The rule has limits:
   too. Snapshot-cloned VMs (microVM snapshots, instant clones, CRIU restores) can share a
   boot-session id as well, and are then in each other’s current-boot scope.
   For a lease from an earlier boot, the orchestrator lease does not rely on this: it
-  takes such a lease over only once its heartbeat has also expired.
+  takes such a lease over only once its heartbeat has also expired, and it treats a
+  lease from an earlier run of its instance the same way.
   A slot has no heartbeat, since its record is written only at acquisition and when a
   child is recorded, so its age cannot tell a live holder from a dead boot.
 - It assumes that the boot-session id is the kernel’s. A container shown a private boot
   id that shares the host’s PID namespace would look like an earlier boot; one with its
   own PID namespace, the usual case, is safe, because the rule requires the initial PID
   namespace.
-- **Containers never reclaim across a reboot.** A container reads its image’s machine
-  id, not its host’s, and an image that installed `systemd` or `dbus` ships one, so
-  every container from that image has the same machine id on every host; its host name
-  is often fixed too (`--hostname`, a StatefulSet pod name).
+- **Without an instance id, containers never reclaim across a reboot.** A container
+  reads its image’s machine id, not its host’s, and an image that installed `systemd` or
+  `dbus` ships one, so every container from that image has the same machine id on every
+  host; its host name is often fixed too (`--hostname`, a StatefulSet pod name).
   On Linux the earlier-boot rule therefore applies only in the initial PID namespace:
   every boot’s initial namespace has the same fixed number (`pid:[4026531836]`), while
   any other namespace is numbered when it is created, from numbers the kernel recycles,
   so an equal number on another boot or host proves nothing.
   A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
-  reclaims a slot or lock across a reboot of its host: an operator clears the slot
-  (Clearing Stuck Host Slots in the operator reference) and releases the lock by its
-  token (Clearing Stuck Locks).
+  reclaims a slot or lock across a reboot of its host, and a restarted container never
+  reclaims its previous run’s, unless the deployment sets an instance id (above):
+  otherwise an operator clears the slot (Clearing Stuck Host Slots in the operator
+  reference) and releases the lock by its token (Clearing Stuck Locks).
   Its orchestrator lease is still taken over once the heartbeat has expired.
   Within one boot, a container’s dead holders are reclaimed as usual, because the boot
   id differs on every other host.
@@ -546,9 +559,9 @@ The rule has limits:
   other’s scope, so neither reclaims the other’s dead slots or locks, which fails
   closed.
 - These owners stay unknown after a reboot and need manual cleanup: one on another host;
-  one in a container or a WSL2 distribution; one on a machine with a generic host name,
-  without a machine id, or whose machine id changed; and one on a platform without an
-  exact boot-session id.
+  one in a container or a WSL2 distribution without an instance id; one on a machine
+  with a generic host name, without a machine id, or whose machine id changed; and one
+  on a platform without an exact boot-session id.
   For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup;
   a lock is released by its token, never deleted (Clearing Stuck Locks).
   An orchestrator lease needs none: an owner the reader cannot judge loses its lease
@@ -599,7 +612,7 @@ filesystems such as NFS, Filestore, and SMB:
 
 The reusable mutex is strif’s `mkdir_lock` (`mkdir_lock/v1.0`: a directory holding
 `lock_info.json`, with fail-closed dead-owner reclaim; see the
-[strif reference](https://github.com/jlevy/strif/blob/462e2b2062db2594fa16babfdee35c9a18626bdf/docs/mkdir-lock-reference.md)).
+[strif reference](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

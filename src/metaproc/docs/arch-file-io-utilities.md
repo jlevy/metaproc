@@ -177,33 +177,53 @@ token, host, PID, boot and a keyed hash of its machine ID) in a sibling
 `.<name>.locktmp/` directory and publishes it to the lock path with one `os.rename`. A
 release or a dead-owner reclaim moves the lock aside first, so a normal release leaves
 nothing behind. The
-[strif reference](https://github.com/jlevy/strif/blob/462e2b2062db2594fa16babfdee35c9a18626bdf/docs/mkdir-lock-reference.md)
+[strif reference](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md)
 specifies the format, the protocol, the liveness rules and operator recovery.
 
-| Lock | Location | Parent created on demand |
-| --- | --- | --- |
-| Local credential pool | `.credentials.lock` beside `~/.metaproc/credentials.json` | yes |
-| Vehicle B label | `~/.metaproc/auth-pool/locks/<adapter>/<label>.lock`, or under `METAPROC_AUTH_POOL_LOCK_DIR` | yes |
-| Run overrides | `<run>/.state/.overrides.lock` | yes |
-| Orchestrator lease mutation | `<run>/.state/orchestrator-lease.lock` | yes |
-| Fan-out claims | `<run>/.state/steps/<step>/.claim.lock` | yes |
-| Resume checkpoint | `<run>/.state/retry_later.yaml.lock` | no: a removed run is skipped |
-| Gemini workspace settings | `<workspace>/.gemini/.metaproc-settings.lock` | no: created just before |
+| Lock | Location | Parent created on demand | Wait before `LockTimeoutError` |
+| --- | --- | --- | --- |
+| Local credential pool | `.credentials.lock` beside `~/.metaproc/credentials.json` | yes | 30 s |
+| Vehicle B label | `~/.metaproc/auth-pool/locks/<adapter>/<label>.lock`, or under `METAPROC_AUTH_POOL_LOCK_DIR` | yes | 300 s, or `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` |
+| Run overrides | `<run>/.state/.overrides.lock` | yes | 30 s |
+| Orchestrator lease mutation | `<run>/.state/orchestrator-lease.lock` | yes | 5 s |
+| Fan-out claims | `<run>/.state/steps/<step>/.claim.lock` | yes | 90 s |
+| Resume checkpoint | `<run>/.state/retry_later.yaml.lock` | no: a removed run is skipped | none: a held checkpoint is skipped until the next scan |
+| Gemini workspace settings | `<workspace>/.gemini/.metaproc-settings.lock` | no: created just before | 30 s |
 
 A holder proven dead on this machine (the same host name and machine ID) and in the same
 PID and time namespace is reclaimed automatically, whether it died in this boot or,
 where the machine ID and exact boot IDs show it and the holder ran in the host’s own PID
 namespace, an earlier one.
-**Containers never reclaim across a reboot.** A container reads its image’s machine ID,
-its host name is often fixed, and only the initial PID namespace (`pid:[4026531836]`)
-keeps one number across boots, so a container, an LXC or `systemd-nspawn` system
-container, or a WSL2 distribution never reclaims a lock across a reboot of its host: an
-operator releases it (below).
-Within one boot, a container’s dead holders are reclaimed as usual.
+**By default, containers never reclaim across a reboot or a restart.** A container reads
+its image’s machine ID, its host name is often fixed, and only the initial PID namespace
+(`pid:[4026531836]`) keeps one number across boots, so a container, an LXC or
+`systemd-nspawn` system container, or a WSL2 distribution never reclaims a lock across a
+reboot of its host, and a restarted container, which gets a new PID namespace, never
+reclaims its previous run’s locks: an operator releases them (below).
+Within one PID namespace and boot, a container’s dead holders are reclaimed as usual.
 Metaproc’s lease and host-slot records use the same rule; `metaproc help arch-runpool`
 (Host Coordination) states it with its limits.
+
+**Instance IDs lift that limit.** A deployment that keeps these locations on a volume
+across restarts can set strif’s `STRIF_LOCK_INSTANCE_ID` for every Metaproc process.
+strif reads it at every lock call, so Metaproc’s call sites pass no ID of their own, and
+Metaproc records it in leases and host slots and judges them by the same rule.
+A holder recorded under the reader’s own ID in another boot or PID namespace is then
+dead. The setting is a promise that at most one live run uses the ID at a time; read
+strif’s
+[Instance IDs](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#instance-ids)
+contract, and its safe and unsafe sources, before setting it, and see the operator
+reference (Instance IDs) for how.
+Unset, the default, keeps the stricter rule.
+
 Anything else fails closed: a waiter times out with `LockTimeoutError`, whose message
-and `holder_token` name the holder.
+and `holder_token` name the holder, and whose `holder_state` says what strif found:
+`running` or `contended` (the lock is busy), `unknown` (the holder could not be proven
+dead), `dead` (proven dead but not reclaimed, which a retry usually fixes) or `invalid`
+(not a valid lock). A timeout bounds one wait and never expires a lock: a holder that
+cannot be proven dead keeps it until an operator releases it or a process with its
+instance ID reclaims it (strif’s
+[Choosing Timeouts](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md#choosing-timeouts)).
 When a `with mkdir_lock(...)` block exits normally but the lock was released or
 reclaimed by another process meanwhile, the block raises `LockLostError`, since the
 critical section may not have been exclusive; a release that fails raises `OSError`. The
@@ -211,8 +231,8 @@ Vehicle B label lock and the resume daemon release outside a `with` block and lo
 cases instead, so teardown and the daemon’s next scan still run.
 
 **Recovering a lock whose holder cannot be proven dead** (a holder on another host, a
-preempted VM, a restarted container): confirm that the holder process named in
-`<lock>/lock_info.json` or in the timeout message is gone, then call
+preempted VM, a restarted container without an instance ID): confirm that the holder
+process named in `<lock>/lock_info.json` or in the timeout message is gone, then call
 `strif.release_mkdir_lock(lock_path, token="<token>")`. From a shell:
 
 ```bash
@@ -345,7 +365,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif) and its
-  [directory lock reference](https://github.com/jlevy/strif/blob/462e2b2062db2594fa16babfdee35c9a18626bdf/docs/mkdir-lock-reference.md)
+  [directory lock reference](https://github.com/jlevy/strif/blob/987fb7c3f822e3095b921c99b3c05c5e9f0cee30/docs/mkdir-lock-reference.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

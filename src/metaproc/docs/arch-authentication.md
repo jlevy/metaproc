@@ -1452,14 +1452,16 @@ is eliminated.
   (`metaproc help arch-runpool`, Host Coordination).
   A lock whose holder cannot be proven dead is never reclaimed: one left by a dispatch
   that crashed on another host (the shared `METAPROC_AUTH_POOL_LOCK_DIR` setup), in
-  another PID namespace (a container, even after it restarts with the machine), or,
-  after a reboot, on a machine without a machine id or with a generic host name blocks
-  that label until an operator releases it.
-  The timeout error names the lock, its holder and the holder’s token (also in
+  another PID namespace (a container, even after it restarts with the machine, unless
+  the deployment sets an instance id), or, after a reboot, on a machine without a
+  machine id or with a generic host name blocks that label until an operator releases
+  it. The timeout error names the lock, its holder and the holder’s token (also in
   `<lock>/lock_info.json`): once that process is confirmed gone, release the lock with
   that token, never by deleting the directory.
-  A lock that strif reports as not a valid `mkdir_lock/v1.0` lock has no token; remove
-  it only after every process that uses it has stopped.
+  The error adds the fan-out hint (wait, or dispatch with a different label) only when
+  its `holder_state` is `running` or `contended`, since only then is the label busy
+  rather than stuck. A lock that strif reports as not a valid `mkdir_lock/v1.0` lock has
+  no token; remove it only after every process that uses it has stopped.
   `metaproc help arch-file-io` (Directory Locks) and the operator reference (Clearing
   Stuck Locks) give the commands.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
