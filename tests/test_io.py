@@ -811,7 +811,16 @@ class TestMarkTransitions:
         with pytest.raises(ValueError, match="missing attempt.yaml"):
             read_attempt_history_at(tmp_path)
 
-    def test_mark_failed_synthetic(self, tmp_path):
+    def test_mark_failed_synthetic(self, tmp_path, monkeypatch: pytest.MonkeyPatch):
+        # A clock that ticks a second per reading: the attempt ends in a later second than
+        # it starts, as it does on a real clock when a second boundary falls between them.
+        ticks = count()
+        monkeypatch.setattr(
+            "metaproc.io.state_io._now_iso",
+            lambda: (datetime(2026, 12, 20, 10, 17, 58) + timedelta(seconds=next(ticks))).strftime(
+                "%Y-%m-%dT%H:%M:%S"
+            ),
+        )
         failed = mark_failed_synthetic_at(
             tmp_path,
             run_id="analysis-research/run-1",
@@ -826,8 +835,6 @@ class TestMarkTransitions:
         assert failed.attempt == 2
         assert failed.item["ticker"] == "item-n"
         assert failed.error == "launch failed: token refresh timeout"
-        assert failed.started_at is not None
-        assert failed.completed_at == failed.started_at
 
         loaded = read_status_at(tmp_path)
         assert loaded is not None
@@ -837,6 +844,13 @@ class TestMarkTransitions:
         history = read_attempt_history_at(tmp_path)
         assert len(history) == 1
         assert history[0].item_key == "item-n"
+        # The status carries the durable attempt's own start and end.
+        assert (failed.started_at, failed.completed_at) == (
+            history[0].started_at,
+            history[0].ended_at,
+        )
+        assert failed.completed_at is not None
+        assert failed.started_at < failed.completed_at
 
     def test_mark_completed_reads_from_disk(self, tmp_path):
         mark_running_at(tmp_path, run_id="r1", step_id="s1", item={"ticker": "AAPL"})
