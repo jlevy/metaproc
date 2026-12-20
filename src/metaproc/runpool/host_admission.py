@@ -813,6 +813,7 @@ def _probe_slot_reclaim_guard_liveness(guard: Mapping[str, object]) -> bool | No
         boot_id=_text_or_none(guard.get("boot_id")),
         pidns=_text_or_none(guard.get("pidns")),
         timens=_text_or_none(guard.get("timens")),
+        instance_id=_text_or_none(guard.get("instance_id")),
         create_time=parse_float(guard.get("create_time")),
         start_ticks=guard.get("start_ticks"),
         require_host=True,
@@ -1040,6 +1041,7 @@ def _publish_slot_reclaim_guard(
             "boot_id": ident.boot_id,
             "pidns": ident.pidns,
             "timens": ident.timens,
+            "instance_id": ident.instance_id,
             "pid": ident.pid,
             "create_time": ident.create_time,
             "start_ticks": ident.start_ticks,
@@ -1577,9 +1579,11 @@ def _slot_process_liveness(
 
     Current slot leases (which carry ``owner_host``) require the strict scope of
     :func:`~metaproc.io.process_liveness.owner_scope` (host, machine id, boot id,
-    Linux PID and time namespaces) so missing scope metadata fails closed, except
-    that a lease from an earlier boot of this machine is proven dead. The child is
-    judged in its owner's scope, since the owner spawns it in its own namespaces.
+    Linux PID and time namespaces, or the reader's own instance id in place of host and
+    machine id) so missing scope metadata fails closed, except that a lease from an
+    earlier boot of this machine, or from an earlier run of this process's instance
+    (``owner_instance_id``), is proven dead. The child is judged in its owner's scope,
+    since the owner spawns it in its own namespaces.
     Legacy pre-scoping v1 payloads without ``owner_host`` (metaproc v0.7.0) retain
     lenient local probing for backward compatibility.
 
@@ -1588,7 +1592,7 @@ def _slot_process_liveness(
     written only at acquisition and when a child is recorded, so a slot held for hours
     by a live owner is as old as one left by a dead boot. Slots therefore rely on the
     rule's assumption that machines sharing a slot directory do not share both a host
-    name and a machine id.
+    name and a machine id, and on the instance-id contract: at most one live run per id.
 
     A PID that is not a positive integer is unknown (``None``), never dead, in
     every scope. A missing ``child_pid`` means no child has been recorded yet.
@@ -1605,6 +1609,7 @@ def _slot_process_liveness(
         boot_id=_text_or_none(payload.get("owner_boot_id")),
         pidns=_text_or_none(payload.get("owner_pidns")),
         timens=_text_or_none(payload.get("owner_timens")),
+        instance_id=_text_or_none(payload.get("owner_instance_id")) if has_scope else None,
         create_time=parse_float(payload.get(create_time_key)),
         start_ticks=payload.get(start_ticks_key),
         require_host=has_scope,
@@ -1755,10 +1760,11 @@ class HostAdmissionGate:
         """Wait until a host slot is available and return its lease.
 
         Releases in this gate's set, which other gates may share, are retried before
-        every scan.
+        every scan. Raises ``ValueError`` before anything is written if
+        ``STRIF_LOCK_INSTANCE_ID`` holds an invalid instance id.
         """
-        self.namespace_dir.mkdir(parents=True, exist_ok=True)
         ident = current_process_identity()
+        self.namespace_dir.mkdir(parents=True, exist_ok=True)
         fs_clock: tuple[float, float] | None = None
 
         def _get_fs_now() -> float:
@@ -2143,6 +2149,7 @@ class HostAdmissionGate:
                 "owner_create_time": ident.create_time,
                 "owner_start_ticks": ident.start_ticks,
                 "owner_timens": ident.timens,
+                "owner_instance_id": ident.instance_id,
                 "child_pid": None,
                 "child_create_time": None,
                 "child_start_ticks": None,

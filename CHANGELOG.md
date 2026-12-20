@@ -31,6 +31,21 @@ development series.
   `result.yaml`: a digest of its bound fields and a SHA-256 of each declared input file.
   An item whose digests differ re-runs, and the rest are reused.
   Items completed by an earlier release keep key-based reuse until they run again.
+- **A restarted container can reclaim its own locks and host slots.** Set strif’s
+  `STRIF_LOCK_INSTANCE_ID` for every Metaproc process to an id that at most one live run
+  uses at a time, such as a StatefulSet pod name.
+  A lock or slot recorded under the same id in another boot or PID namespace is then
+  reclaimed as an earlier run’s; an orchestrator lease from such a run is still taken
+  over only once its heartbeat has expired.
+  Read strif’s
+  [Instance IDs](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)
+  contract first: if two live runs share an id, one can take the other’s locks.
+  Unset keeps the stricter default, and a blank value or an unexpanded `$(NAME)`
+  reference fails with `ValueError` before anything is written; `metaproc status`,
+  `pulse` and `pool host-slots` instead warn once and judge records as if it were unset.
+  Agents that Metaproc launches never inherit the id, since their tools may run in their
+  own PID namespace. Leases and slots record the id as `owner_instance_id`; see
+  [Instance IDs](src/metaproc/docs/metaproc-operator-reference.md#instance-ids).
 
 ### Changed
 
@@ -43,8 +58,10 @@ development series.
   heartbeat has expired).
   Any other owner is unknown and is never reclaimed automatically: a slot or lock left
   on another host, in a container, or by an unreadable record stays until an operator
-  removes it (see
-  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)),
+  clears it (see
+  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)
+  and
+  [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)),
   and an orchestrator lease is taken over once its heartbeat expires.
   Machines that share a run, lock or slot directory must not share both a host name and
   a machine id; give cloned machines their own `/etc/machine-id`. `metaproc kill`
@@ -56,6 +73,43 @@ development series.
   output gives `null` for `owner_alive` or `child_alive` that cannot be judged.
   An orchestrator that loses its lease to another process stops instead of writing over
   the new owner’s run status.
+- **Directory locks now come from strif, and upgrading from v0.7.0 is not rolling.**
+  Metaproc’s own lock module, `metaproc.io.mkdir_lock`, is removed; import `mkdir_lock`,
+  `acquire_mkdir_lock`, `release_mkdir_lock`, `MkdirLock` and `LockTimeoutError` from
+  `strif` (4.0 or later) instead.
+  A held lock is now a directory holding `lock_info.json` (format `mkdir_lock/v1.0`)
+  that names its holder’s host, PID and token, where v0.7.0 held a bare empty directory.
+  The two formats do not exclude each other: an upgraded process takes a live v0.7.0
+  lock at once, and a v0.7.0 process waiting on a new lock older than 60 seconds
+  busy-spins past its own timeout.
+  Stop every Metaproc process that shares a run directory, `~/.metaproc/auth-pool/locks`
+  (or `METAPROC_AUTH_POOL_LOCK_DIR`), the local credential pool’s directory or a Gemini
+  workspace `.gemini/` directory, then upgrade them together.
+  Empty lock directories left by v0.7.0 need no cleanup.
+  A lock whose holder cannot be proven dead, such as one held on another host or by a
+  preempted VM, is released with `strif.release_mkdir_lock(lock_path, token=...)` using
+  the token of the holder you checked, from the timeout error or read once from
+  `<lock>/lock_info.json` before the check, never read again at release time;
+  [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)
+  gives a command that runs it from a shell, from a directory only you can write.
+  Deployments that ran unreleased development builds may also have `owner.json` or
+  `.owner/` inside lock directories, and `.<name>.stage-*`, `.<name>.stale-*`,
+  `.<name>.clean-*` or `.<name>.guard-*` entries beside them; strif never reclaims or
+  prunes these, so remove them while no Metaproc process is running.
+  A `with` block whose lock another process released or reclaimed now fails with
+  `LockLostError` on exit instead of continuing silently.
+  A timeout’s `holder_state` says whether the lock is busy (`running`, `contended`),
+  held by a holder that could not be proven dead (`unknown`: busy elsewhere, such as on
+  another host, or stuck), or stuck (`dead`, `invalid`): the Vehicle B fan-out hint now
+  appears for a busy label, and for an `unknown` one on the condition that its holder is
+  a live dispatch, and `metaproc resume-daemon` warns once about a checkpoint whose lock
+  no running process holds, where it skipped it silently on every scan.
+  See [Directory Locks](src/metaproc/docs/arch-file-io-utilities.md#directory-locks).
+- **New timestamped run IDs carry a six-digit sub-second fraction.** The run ID that
+  `metaproc run-process` allocates when none is given now looks like
+  `run-20261220T095210Z.211663.2tb0riz0f5`, where v0.7.0’s fraction had ten digits, and
+  a `RUN_ID_TEMPLATE` that uses `{timestamped_uid}` gets six digits too.
+  IDs with ten digits stay valid; scripts that match run IDs should accept both.
 - **`metaproc kill` signals a pool’s processes only once it has verified them.** A pool
   now records its own host, machine id, boot, namespaces and start in
   `runpool-status.yaml` (`owner`), and each running process’s start, and `metaproc kill`

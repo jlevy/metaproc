@@ -524,6 +524,8 @@ automatically:
   exact boot-session id.
   A malformed PID is unknown too, and every slot is unknown to a reader whose `/proc`
   was mounted from another PID namespace.
+  A deployment that sets an instance id (Instance IDs, below) has its own restarted
+  containers’ slots reclaimed instead.
 - `unreadable`: the slot’s record cannot be read safely; `unreadable_detail` in the
   `--json` output says why.
   An empty slot directory, one that holds only an unfinished lease temp file, or a
@@ -561,6 +563,96 @@ Three kinds stay:
 - After an upgrade from a released version, a slot reclaimed from the old format leaves
   a `.slot-N.stale-<32 hex digits>` tombstone that is never pruned.
   Delete these when no launcher is running.
+
+### Clearing Stuck Locks
+
+Metaproc’s directory locks (listed under Directory Locks in
+`metaproc help arch-file-io`) come from strif.
+A lock whose holder is proven dead, by the rule host slots use, is reclaimed by the next
+process that waits for it.
+One whose holder cannot be proven dead (on another host, in a container after a reboot
+or a restart, on a preempted VM) is never reclaimed, unless the deployment sets an
+instance id (below): a waiter times out with a message that names the holder’s PID, host
+and token, which `<lock>/lock_info.json` also records.
+A timeout bounds one wait and never expires a lock.
+The error’s `holder_state` says which case it is: `running` or `contended` means the
+lock is busy, so retry later; `unknown` means the holder could not be proven dead: it
+may still be working elsewhere, such as a dispatch on another host that shares the lock
+directory, so wait for it, or release the lock as below once you have confirmed that it
+is gone; `dead` means it was proven dead but not reclaimed, which a retry usually fixes;
+`invalid` is the last case below.
+
+To release one, take the holder’s token from the timeout message, or, without one, read
+it once from `<lock>/lock_info.json`. Then make sure that the holder process that token
+names is gone on the host the message names, and release the lock with that token, never
+with one read again at release time.
+Run the release from a directory only you can write, and pass the lock path and the
+token as shell arguments, never inside the Python code, because whoever can write the
+lock’s directory chooses what `lock_info.json` holds and can plant files beside it.
+`--no-config` keeps uv from reading a `uv.toml` or `.python-version` from the working
+directory or its parents, and `python -I` keeps Python from importing modules from it.
+No flag stops uv from running a `.venv/bin/python` that it finds in the working
+directory or a parent, which is why the block starts with `cd ~`:
+
+```bash
+cd ~    # run this from a directory only you can write, never from the lock's directory
+LOCK='<absolute lock path>'
+TOKEN='<holder_token from the timeout message>'
+# Without a timeout message, read the token once, before you check the holder:
+# TOKEN=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["token"])' "$LOCK/lock_info.json")
+# Confirm that the holder this token names is gone, then:
+uv run --no-config --no-project --with 'strif==4.0.0rc1' python -I -c \
+  'import sys, strif; print(strif.release_mkdir_lock(sys.argv[1], token=sys.argv[2]))' \
+  "$LOCK" "$TOKEN"
+```
+
+`True` means the lock is released.
+`False` means the lock no longer holds that token, because it was released already or
+changed hands since you took the token; nothing is changed, so look again.
+Never `rm -r` a lock directory: a lock that changed hands after you looked belongs to a
+live holder.
+
+A lock that strif reports as not a valid `mkdir_lock/v1.0` lock, such as one holding
+`owner.json` from an unreleased development build, has no token and is never reclaimed.
+Stop every Metaproc process that uses it, then remove it together with the
+`.<name>.locktmp/` beside it and any other leftovers that Directory Locks lists.
+
+### Instance IDs
+
+By default a lock or host slot left by a container that has since restarted, or that was
+running when its host rebooted, is cleared by hand as above.
+A deployment that keeps run directories and `~/.metaproc` on a volume across restarts
+can have its own leftovers reclaimed instead, by setting strif’s
+`STRIF_LOCK_INSTANCE_ID` in the environment of every Metaproc process.
+strif’s locks and Metaproc’s host slots then treat a holder recorded under the same id
+in another boot or PID namespace as dead; an orchestrator lease from such a run is still
+taken over only once its heartbeat has expired.
+The id must name a place that at most one live run occupies at a time, with all of its
+processes in one boot and one PID namespace (one container): if two live runs share an
+id, one can take the other’s locks.
+Child processes inherit it, so Metaproc does not pass it to the agents it launches,
+whose tools may run in their own PID namespace; for the same reason, do not set it where
+a sandbox starts commands in their own PID namespace, as Claude Code’s
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` does on Linux (strif’s
+[“The variable is inherited”](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)).
+Read strif’s
+[Instance IDs](https://github.com/jlevy/strif/blob/1e8555e365b7ab6d8020053a06229a0e16dad9ad/docs/mkdir-lock-reference.md#instance-ids)
+contract, and its lists of safe and unsafe sources, before setting it.
+For a StatefulSet whose Metaproc processes run in one container, the pod name is a safe
+id:
+
+```yaml
+env:
+  - name: STRIF_LOCK_INSTANCE_ID
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+```
+
+Leave it unset where nothing guarantees one live run per id; unset keeps the stricter
+default.
+A blank value or an unexpanded reference such as `$(POD_NAME)` makes every lock,
+slot and lease fail with `ValueError` before anything is written.
 
 ## Iterating on a Single Step
 

@@ -833,8 +833,11 @@ def test_kill_clears_only_the_lease_in_the_state_dir_it_opened(
     assert code == 0, output
     assert payload is not None and payload["status"] == "already_exited", output
     assert victim_lease.exists(), "the victim's lease was removed"
-    assert payload["lease_cleared"] is True
     assert not (attacker / ".real-state" / ORCHESTRATOR_LEASE_FILE).exists()
+    # A lock taken by path and then moved is reported lost by strif when it is released,
+    # so the clear is not confirmed.
+    lock_moved = lock == "by path" and swap == "under the lease lock"
+    assert payload["lease_cleared"] is not lock_moved
 
 
 def test_kill_never_clears_a_lease_without_a_token(tmp_path: Path) -> None:

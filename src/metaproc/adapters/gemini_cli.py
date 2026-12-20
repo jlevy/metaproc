@@ -15,6 +15,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
+from strif import mkdir_lock
+
 from metaproc.adapters.base import AuthStatus, ConfigRejection, parse_jsonl_event
 from metaproc.adapters.cli_version import (
     CliVersionMismatch,
@@ -24,7 +26,6 @@ from metaproc.adapters.cli_version import (
 from metaproc.config.env_vars import MetaprocEnv
 from metaproc.config.model_catalog import REMOVED_MODELS, removed_model_note, resolve_model
 from metaproc.io import temp_output_dir, write_secret_text
-from metaproc.io.mkdir_lock import mkdir_lock
 from metaproc.settings import (
     GEMINI_DEFAULT_MODEL,
     GEMINI_DEFAULT_NATIVE_SETTINGS,

@@ -32,7 +32,7 @@ from typing import Any, cast
 import typer
 from prettyfmt import fmt_timedelta
 from ruamel.yaml import YAMLError
-from strif import atomic_write_text
+from strif import LockLostError, atomic_write_text
 
 from metaproc import paths as paths_mod
 from metaproc.adapters.base import (
@@ -8225,10 +8225,11 @@ def run_process_command(
         heartbeat.stop()
         try:
             release_lease(run_dir)
-        except (OSError, CLIError) as release_exc:
+        except (OSError, CLIError, LockLostError) as release_exc:
             # The run's outcome is already decided. A lease left behind by this exited
-            # owner is reclaimed by the next acquirer, so a release error must neither
-            # fail a completed run nor replace the run's own error.
+            # owner is reclaimed by the next acquirer, so a release error (including a
+            # lease mutation lock lost to another process) must neither fail a completed
+            # run nor replace the run's own error.
             log.warning(
                 "Could not release the orchestrator lease for %s: %s",
                 run_dir,

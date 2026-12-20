@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import typer
+from strif import LockLostError
 
 from metaproc.cli import app, get_output
 from metaproc.io.orchestrator_lease import (
@@ -370,7 +371,9 @@ def _clear_lease(run: RunDirectory, owner_token: str) -> tuple[bool, str | None]
         # lock was taken by, which means nothing once `kill` has exited.
         log.warning("Could not clear the orchestrator lease in %s: %s", run.path, exc)
         return False, str(exc)
-    except OSError as exc:
+    except (OSError, LockLostError) as exc:
+        # strif reports the lease lock lost when the path it was taken by no longer
+        # names it, as when `.state` is swapped where the lock is taken by path.
         log.warning("Could not clear the orchestrator lease in %s: %s", run.path, exc)
         return False, _error_text(exc)
 

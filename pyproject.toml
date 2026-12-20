@@ -32,7 +32,7 @@ dependencies = [
     "pyyaml>=6.0.3",
     "frontmatter-format>=0.5.1,<0.6",
     "jsonschema>=4.26.0",
-    "strif>=3.1.0",
+    "strif>=4.0.0rc1",
     "prettyfmt>=0.4.1",
     "psutil>=7.2.2",
     "pathspec>=1.0.4",
@@ -130,6 +130,21 @@ source = "uv-dynamic-versioning"
 vcs = "git"
 style = "pep440"
 bump = true
+
+# TEMPORARY: strif 4.0.0rc1 (the release that adds `strif.mkdir_locking`) is not on PyPI yet,
+# so uv builds strif from this exact commit. Switch to strif==4.0.0rc1 from PyPI before
+# merge: delete this table and the allow comment below, add the package-scoped `strif`
+# entry to `uv.toml` `[exclude-newer-package]`, relock, and record in
+# SUPPLY-CHAIN-SECURITY.md which commit the release was built from. Every strif bump also
+# updates the exact version in the lock-recovery commands of arch-file-io-utilities.md and
+# metaproc-operator-reference.md. Until the switch, `devtools.check_supply_chain` accepts
+# this git source only through the allow comment, which must stay among the comment
+# lines directly above the table, and only pinned to a full commit SHA. The
+# installed-wheel smoke test in `make build` fails until strif 4.0.0rc1 can be installed
+# from PyPI.
+# supply-chain: allow-non-registry-source strif until strif-559n
+[tool.uv.sources]
+strif = { git = "https://github.com/jlevy/strif", rev = "1e8555e365b7ab6d8020053a06229a0e16dad9ad" }
 
 # ---- Ruff ----
 

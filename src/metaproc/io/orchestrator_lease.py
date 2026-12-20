@@ -3,15 +3,18 @@
 Prevents two orchestrators from operating on the same run simultaneously.
 The lease file at ``{run_dir}/.state/orchestrator-lease.yaml`` records the
 current owner (scoped by host, machine id, boot session, Linux PID and time
-namespaces, PID, and process start time), and a heartbeat thread updates
-``last_heartbeat_at`` and ``heartbeat_seq`` periodically.
+namespaces, PID, process start time, and strif's instance id when the deployment sets
+one), and a heartbeat thread updates ``last_heartbeat_at`` and ``heartbeat_seq``
+periodically.
 
 A second orchestrator refuses to start if a live lease exists. A stale
 lease can be taken over: one whose owner is provably dead in the current boot,
 or whose heartbeat has expired when the owner cannot be probed here (another
-host or namespace, or an earlier boot of this machine). A lease from an earlier
-boot is taken over only once its heartbeat has also expired, so two machines
-that share a host name and machine id never evict each other's live owner.
+host or namespace, an earlier boot of this machine, or an earlier run of this
+process's instance). A lease from an earlier boot or an earlier run is taken over
+only once its heartbeat has also expired, so two machines that share a host name and
+machine id, or two runs that share an instance id, never evict each other's live
+owner.
 If an active orchestrator loses its lease, :class:`LeaseHeartbeat` signals loss
 immediately so the displaced orchestrator aborts instead of continuing in
 split-brain.
@@ -19,6 +22,7 @@ split-brain.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -29,18 +33,14 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import TracebackType
 from typing import Self
 
 from frontmatter_format import from_yaml_string, read_yaml_file, to_yaml_string
-from strif import atomic_write_text
+from strif import LockTimeoutError, atomic_write_text, mkdir_lock
 
 from metaproc.errors import CLIError
 from metaproc.io._lock_fs import probe_fs_now
-from metaproc.io.mkdir_lock import (
-    MkdirLockLease,
-    MkdirLockTimeoutError,
-    acquire_mkdir_lock,
-)
 from metaproc.io.process_liveness import (
     current_process_identity,
     parse_float,
@@ -149,13 +149,15 @@ def _probe_lease_owner(lease: Mapping[str, object]) -> bool | None:
 
     Schema v2 leases require the strict scope of
     :func:`~metaproc.io.process_liveness.owner_scope` (host, machine id, boot id,
-    Linux PID and time namespaces), so missing or mismatched scope metadata fails
-    closed. A lease from an earlier boot of this machine is unknown here, not dead:
-    callers then require an expired heartbeat as well, because the earlier-boot
-    inference is wrong for machines cloned with one machine id. Legacy v1 leases
-    without ``lease_schema`` (metaproc v0.7.0) retain lenient single-host PID probing
-    for backward compatibility. An ``owner_pid`` that is not a positive integer is
-    unknown, never dead.
+    Linux PID and time namespaces, or the reader's own instance id in place of host and
+    machine id), so missing or mismatched scope metadata fails closed. A lease from an
+    earlier boot of this machine, or from an earlier run of this process's instance
+    (``owner_instance_id``), is unknown here, not dead: callers then require an expired
+    heartbeat as well, because the earlier-boot inference is wrong for machines cloned
+    with one machine id, and the earlier-run inference is wrong when a deployment breaks
+    the instance-id contract. Legacy v1 leases without ``lease_schema`` (metaproc v0.7.0)
+    retain lenient single-host PID probing for backward compatibility. An ``owner_pid``
+    that is not a positive integer is unknown, never dead.
     """
     strict_scope = _is_v2_lease(lease)
 
@@ -166,12 +168,13 @@ def _probe_lease_owner(lease: Mapping[str, object]) -> bool | None:
         boot_id=_text_or_none(lease.get("owner_boot_id")),
         pidns=_text_or_none(lease.get("owner_pidns")),
         timens=_text_or_none(lease.get("owner_timens")),
+        instance_id=_text_or_none(lease.get("owner_instance_id")) if strict_scope else None,
         create_time=parse_float(lease.get("owner_create_time")),
         start_ticks=lease.get("owner_start_ticks"),
         require_host=True,
         require_boot_id=strict_scope,
         require_pidns=strict_scope,
-        earlier_boot_proves_dead=False,
+        earlier_run_proves_dead=False,
     )
 
 
@@ -338,8 +341,9 @@ def _can_take_over(
     Checks scoped same-host process liveness *before* age-based takeover so a
     live paused local orchestrator is never evicted by age. Two exceptions decide by
     the heartbeat alone: a lease that records no process start (metaproc v0.7.0),
-    whose PID may have been reused, and a lease from an earlier boot of this machine,
-    which is taken over only once its heartbeat has also expired.
+    whose PID may have been reused, and a lease from an earlier boot of this machine or
+    an earlier run of this process's instance, which is taken over only once its
+    heartbeat has also expired.
     """
     fs_now: float | None = None
     probe_dir = (
@@ -418,16 +422,22 @@ def _read_lease_mapping_strict(
 
 
 class _LeaseWriteLock:
-    """Serialize lease mutations across hosts using the shared hardened mkdir lock.
+    """Serialize lease mutations across hosts with ``strif.mkdir_lock``.
 
     *lock_path* takes the lock by another name for the same directory, such as
-    ``/proc/self/fd/<fd>/...``; errors still name the run's own lock path.
+    ``/proc/self/fd/<fd>/...``; errors still name the run's own lock path. A timeout
+    becomes a :class:`LeaseLockTimeoutError` that names strif's ``holder_state``.
+    Teardown is strif's: after a normal exit,
+    a release failure raises ``OSError`` and a lost lock raises ``LockLostError``, since
+    a takeover and a heartbeat could then have interleaved their read-check-write of the
+    lease file; when the body raised, strif logs the release problem and the body's
+    exception propagates.
     """
 
     def __init__(self, run_dir: Path, *, lock_path: Path | None = None) -> None:
         self._shown = _lease_lock_path(run_dir)
         self._path = self._shown if lock_path is None else lock_path
-        self._lease: MkdirLockLease | None = None
+        self._held = contextlib.ExitStack()
 
     @property
     def lock_path(self) -> Path:
@@ -435,13 +445,20 @@ class _LeaseWriteLock:
 
     def __enter__(self) -> Self:
         try:
-            self._lease = acquire_mkdir_lock(
-                self._path,
-                timeout=LEASE_LOCK_TIMEOUT_S,
-                poll_interval=LEASE_LOCK_RETRY_S,
+            self._held.enter_context(
+                mkdir_lock(
+                    self._path,
+                    timeout=LEASE_LOCK_TIMEOUT_S,
+                    poll_interval=LEASE_LOCK_RETRY_S,
+                    make_parents=True,
+                )
             )
-        except MkdirLockTimeoutError as exc:
-            msg = f"Timed out waiting for lease lock {self._shown}: {self._describe(exc)}"
+        except LockTimeoutError as exc:
+            # The CLIError drops strif's attributes, so the message keeps its holder state.
+            msg = (
+                f"Timed out waiting for lease lock {self._shown} "
+                f"(holder_state={exc.holder_state}): {self._describe(exc)}"
+            )
             raise LeaseLockTimeoutError(msg) from exc
         return self
 
@@ -449,19 +466,13 @@ class _LeaseWriteLock:
         """Return *exc*'s text, naming the run's own lock path where it names the alias."""
         return str(exc).replace(str(self._path), str(self._shown))
 
-    def __exit__(self, *exc: object) -> None:
-        if self._lease is None:
-            return
-        try:
-            self._lease.release()
-        except OSError:
-            log.warning(
-                "Failed to release orchestrator lease mutation lock %s",
-                self._path,
-                exc_info=True,
-            )
-        finally:
-            self._lease = None
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._held.__exit__(exc_type, exc, tb)
 
 
 def _owns_current_lease(path: Path, lease: dict[str, object]) -> bool:
@@ -479,7 +490,8 @@ def acquire_lease(
     """Acquire the orchestrator lease for a run directory.
 
     Raises CLIError if another orchestrator holds a live lease.
-    Set ``force=True`` to take over regardless.
+    Set ``force=True`` to take over regardless. Raises ``ValueError`` before anything is
+    written if ``STRIF_LOCK_INSTANCE_ID`` holds an invalid instance id.
     """
     path = _lease_path(run_dir)
 
@@ -518,6 +530,7 @@ def acquire_lease(
             "owner_machine_id": ident.machine_id,
             "owner_start_ticks": ident.start_ticks,
             "owner_timens": ident.timens,
+            "owner_instance_id": ident.instance_id,
             "owner_token": owner_token,
             "started_at": now,
             "last_heartbeat_at": now,

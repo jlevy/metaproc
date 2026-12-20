@@ -875,7 +875,7 @@ hydration). Labels are operator-chosen (`laptop`, `home`, `work`, …) and must 
   stale-label/new-blob mismatch.
 - **`--backend local`** (default on laptop): single file at
   `~/.metaproc/credentials.json` (0600, parent 0700). etag is `<mtime_ns>:<size>`. All
-  writes via `strif.atomic_output_file`; CAS window guarded by `metaproc.io.mkdir_lock`
+  writes via `strif.atomic_output_file`; CAS window guarded by `strif.mkdir_lock`
   (NFS-safe). Unlike GCP, the local backend keeps the full lease holder string in state
   for debugging.
 
@@ -1452,11 +1452,20 @@ is eliminated.
   (`metaproc help arch-runpool`, Host Coordination).
   A lock whose holder cannot be proven dead is never reclaimed: one left by a dispatch
   that crashed on another host (the shared `METAPROC_AUTH_POOL_LOCK_DIR` setup), in
-  another PID namespace (a container, even after it restarts with the machine), or,
-  after a reboot, on a machine without a machine id or with a generic host name blocks
-  that label until it is removed by hand.
-  The timeout error names the lock directory; confirm the holder process is gone, then
-  delete it.
+  another PID namespace (a container, even after it restarts with the machine, unless
+  the deployment sets an instance id), or, after a reboot, on a machine without a
+  machine id or with a generic host name blocks that label until an operator releases
+  it. The timeout error names the lock, its holder and the holder’s token (also in
+  `<lock>/lock_info.json`): once that process is confirmed gone, release the lock with
+  that token, never by deleting the directory.
+  The error adds the fan-out hint (wait, or dispatch with a different label) when its
+  `holder_state` is `running` or `contended` (the label is busy), and, conditioned on
+  the holder being a live dispatch, when it is `unknown`: the holder could not be proven
+  dead, which is how a busy label held from another host looks, and also how a stuck one
+  looks. A lock that strif reports as not a valid `mkdir_lock/v1.0` lock has no token;
+  remove it only after every process that uses it has stopped.
+  `metaproc help arch-file-io` (Directory Locks) and the operator reference (Clearing
+  Stuck Locks) give the commands.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).

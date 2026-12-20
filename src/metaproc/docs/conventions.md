@@ -66,7 +66,7 @@ Allocate every ID through `metaproc.ids`; never build one with an f-string.
 | Form | Example | When |
 | --- | --- | --- |
 | Compact random | `run-a7x3mq9bk2f0wp` | default |
-| Timestamped | `run-20260408T003012Z.2555210000.foayjjhknb` | time-ordered allocation |
+| Timestamped | `run-20260408T003012Z.255521.foayjjhknb` | time-ordered allocation |
 | Derived | `rev-3f9a2kx7m1b0c4` | stable child or keyed identity |
 | Readable locator | `run-company-info-aapl-2026-07-31` | resumable, human-browsed runs |
 
@@ -80,8 +80,10 @@ read the run’s own metadata instead.
 Where structure genuinely is machine-parsed, the interior uses `.` so the intent is
 explicit and cannot be mistaken for a word separator.
 The timestamped form is the only current case.
-Only helpers in `metaproc.ids`, including `derive_timestamped_typed_child_id()` and
-`require_compact_timestamped_typed_id()`, may read that structure.
+Its sub-second fraction has six digits; IDs allocated by earlier releases may have ten,
+and both are valid. Only helpers in `metaproc.ids`, including
+`derive_timestamped_typed_child_id()` and `require_compact_timestamped_typed_id()`, may
+read that structure.
 
 Readers accept a small set of historical identifier shapes so published partitions stay
 resolvable; `metaproc.ids` owns that entirely, and nothing else needs to know about it.
@@ -322,7 +324,7 @@ payload fields.
 ---
 usage:
   schema: "metaproc:UsageReport/0.2"
-  run_id: run-20260410T090000Z.1180400000.mq3xk7vb2p
+  run_id: run-20260410T090000Z.118040.mq3xk7vb2p
   # ... payload fields ...
 ---
 ```

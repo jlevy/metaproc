@@ -18,7 +18,6 @@ ALLOWED_POLICY_REFERENCES = {
     # scanned so this test's own forbidden-term literals do not self-trip.
     Path("src/metaproc/docs/arch-runpool.md"),
     Path("src/metaproc/dispatch/credential_pool.py"),
-    Path("src/metaproc/io/mkdir_lock.py"),
     Path("src/metaproc/runpool/README.md"),
 }
 
@@ -56,6 +55,6 @@ def test_no_forbidden_file_locking_guidance_or_usage() -> None:
             violations.append(f"{rel_path}: {', '.join(matched)}")
 
     assert not violations, (
-        "Use metaproc.io.mkdir_lock / mkdir-based leases for shared-filesystem "
+        "Use strif.mkdir_lock / mkdir-based leases for shared-filesystem "
         "mutual exclusion. Forbidden lock primitive references found:\n" + "\n".join(violations)
     )

@@ -92,7 +92,7 @@ Available via `metaproc help <topic>`, in recommended reading order:
 - **concepts** (~8.1k words): Start here. Vocabulary, ownership boundaries, step modes, optimization loops.
 - **design** (~23.0k words): How Metaproc is built: spec format, runtime artifacts, adapters, robustness.
 - **framework** (~7.3k words): Background theory: the general model beneath any process framework, and Metaproc's mapping.
-- **operator** (~14.0k words): Runtime CLI reference: running, monitoring, and resuming processes.
+- **operator** (~15.5k words): Runtime CLI reference: running, monitoring, and resuming processes.
 - **developer** (~1.6k words): Extending Metaproc and the 'Metaproc is the right wrapper' policy.
 - **conventions** (~4.6k words): Framework-level naming, structure, and file-format rules.
 - **artifacts** (~2.6k words): Every runtime artifact Metaproc writes or reads: format, schema, lifecycle.
@@ -105,4 +105,4 @@ Available via `metaproc help <topic>`, in recommended reading order:
 - **arch-harness** (~2.9k words): Architecture: the Claude Code adapter harness and its wire format.
 - **arch-execution** (~2.6k words): Architecture: the executable reference model for scheduling, as implemented.
 - **arch-testing** (~1.3k words): Architecture: the test tiers, when to use each, and per-adapter credentials.
-- **arch-file-io** (~2.3k words): Architecture: the curated metaproc.io surface, write contracts, and frontmatter gotchas.
+- **arch-file-io** (~3.5k words): Architecture: metaproc.io, write contracts, directory locks, and frontmatter gotchas.

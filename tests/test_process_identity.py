@@ -185,7 +185,7 @@ def test_record_from_an_earlier_boot_of_this_machine_is_proven_dead() -> None:
     assert probe() is False
     assert owner_scope(**_scope_kwargs(record)) == "earlier_boot"  # pyright: ignore[reportArgumentType]
     # Callers that want more evidence get "unknown" instead.
-    assert probe(earlier_boot_proves_dead=False) is None
+    assert probe(earlier_run_proves_dead=False) is None
     # The time namespace is not part of the earlier-boot rule.
     assert probe(timens=_OTHER_TIMENS) is False
     if sys.platform.startswith("linux"):

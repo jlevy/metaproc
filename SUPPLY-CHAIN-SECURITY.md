@@ -49,8 +49,30 @@ Each exception is still audited: an entry below records the release it was revie
 against and what changed, and a version bump requires a fresh review, not an edited
 version number.
 
-Seven exact first-party releases are exempt from the ordinary cool-off for this release:
+Eight exact first-party releases are exempt from the ordinary cool-off for this release:
 
+- `strif==4.0.0rc1`, adopted with the owner’s explicit first-party cool-off exemption
+  for all of its first-party packages on 2026-12-19. Reviewed against `3.1.0`: same MIT
+  license and `jlevy/strif` source repository, and still no runtime dependencies.
+  Its Python floor rises from 3.10 to 3.11, which this project already requires.
+  It adds `strif.mkdir_locking`, the `mkdir_lock/v1.0` directory mutex that replaces
+  Metaproc’s own lock module, with an opt-in instance ID read from
+  `STRIF_LOCK_INSTANCE_ID` and `LockTimeoutError.holder_state`. Its 3.2 changes give
+  `new_timestamped_uid()` a six-digit fraction, which Metaproc’s ID readers accept
+  beside the earlier ten-digit one, and change the `file_mtime_hash` key, which Metaproc
+  uses only in memory.
+  Softschema, metabrowser, kpress and prettyfmt accept it without a version cap.
+  Until the release candidate is on PyPI, uv builds it from the reviewed commit
+  `1e8555e365b7ab6d8020053a06229a0e16dad9ad` through `[tool.uv.sources]` in
+  `pyproject.toml`, which the cool-off does not cover.
+  After `3f0d18987d53fea554525a19c72af4ced50eea36`, the commit reviewed before it, it
+  only renames the lock module to `strif.mkdir_locking`, keeping its public names and
+  the lock format; that commit changed only documentation after
+  `9ba82a61d4b80eba6056f4f3fce44f929682c451`, and only documentation and one docstring
+  after `987fb7c3f822e3095b921c99b3c05c5e9f0cee30`. `devtools.check_supply_chain`
+  accepts that git source only through an allow comment that names the tracked switch.
+  The package-scoped `uv.toml` entry replaces that pin with the PyPI upload, and this
+  entry then records which commit the release was built from;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
   on 2026-10-25. Reviewed against `0.8.0`: same MIT license, `jlevy/softschema` source
   repository, Python `>=3.11,<4.0` floor, and five direct dependencies.
@@ -372,10 +394,12 @@ fall back to pure parsing; see
 
 `devtools/check_supply_chain.py` checks only safeguards that span configuration files:
 npm safety settings, exact direct npm specifications, npm registry and integrity data,
-the uv cool-off, matching nvm and fnm versions, agreement between the toolchain
-bootstrap’s pins and their canonical files, both agents running that bootstrap first,
-each agent’s copy of a generated hook script matching its twin, full-SHA action
-references, and trusted publishing controls.
+the uv cool-off, Python lock sources and artifact URLs (PyPI and its file host only,
+apart from an allowed git pin), exact `[build-system]` pins, no
+`extra-build-dependencies` (which uv leaves out of `uv.lock`), matching nvm and fnm
+versions, agreement between the toolchain bootstrap’s pins and their canonical files,
+both agents running that bootstrap first, each agent’s copy of a generated hook script
+matching its twin, full-SHA action references, and trusted publishing controls.
 
 The configuration files own dependency versions, build behavior, lint and type ratchets,
 workflows, and documentation.

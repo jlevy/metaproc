@@ -40,9 +40,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
-from strif import atomic_output_file
-
-from metaproc.io.mkdir_lock import mkdir_lock
+from strif import atomic_output_file, mkdir_lock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -699,7 +697,7 @@ class LocalFilesystemBackend:
     - All writes go through :func:`strif.atomic_output_file` so readers
       never see a half-written file.
     - The read-modify-write window for a CAS is guarded by
-      :func:`metaproc.io.mkdir_lock` (NFS-safe, unlike ``fcntl.flock``).
+      :func:`strif.mkdir_lock` (NFS-safe, unlike ``fcntl.flock``).
     - ``etag`` is ``"<mtime_ns>:<size>"`` of the underlying file — a
       cheap optimistic concurrency token that changes on every write.
 
@@ -947,7 +945,7 @@ class LocalFilesystemBackend:
     ) -> str:
 
         validate_operator_label(label)
-        with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s):
+        with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s, make_parents=True):
             current_etag = self._compute_etag()
             if expected_etag is not None and current_etag != expected_etag:
                 msg = (
@@ -1026,7 +1024,7 @@ class LocalFilesystemBackend:
 
     def delete_entry(self, adapter: str, label: str) -> None:
 
-        with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s):
+        with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s, make_parents=True):
             doc = self._load_document()
             adapters = doc.get("adapters")
             if not isinstance(adapters, dict):

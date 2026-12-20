@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Final, Literal, Protocol, cast, runtime_checkable
 
+from strif import LOCK_INSTANCE_ID_ENV
+
 
 @dataclass
 class AuthStatus:
@@ -60,18 +62,33 @@ AGENT_ENV_OVERRIDES: Final[dict[str, str]] = {
     "TERM": "dumb",
 }
 
+#: Variables an agent child never inherits. strif's instance id
+#: (``STRIF_LOCK_INSTANCE_ID``) asserts that every process holding it shares one boot
+#: and one PID namespace, and an agent's tools can run in their own PID namespace (Claude
+#: Code's bubblewrap sandbox on Linux): a lock user there would judge this run's live
+#: locks and host slots to be an earlier run's and take them. Unset is strif's stricter
+#: default, so dropping the id is always safe.
+AGENT_ENV_DROPPED: Final[tuple[str, ...]] = (LOCK_INSTANCE_ID_ENV,)
+
+
+def drop_agent_env(env: dict[str, str]) -> dict[str, str]:
+    """Remove :data:`AGENT_ENV_DROPPED` from *env* in place and return it."""
+    for key in AGENT_ENV_DROPPED:
+        env.pop(key, None)
+    return env
+
 
 def agent_seed_env() -> dict[str, str]:
     """Return the environment an agent child's env is built from.
 
-    A copy of the process environment with terminal styling forced off, handed to
-    :meth:`Adapter.prepare_env` in place of a bare ``os.environ`` copy. Everything
-    else (credentials, PATH, metaproc settings) is inherited unchanged, and a step's
-    authored ``env`` block is applied after ``prepare_env``, so an author who
-    deliberately sets one of these keys still wins; only the ambient operator
-    environment loses.
+    A copy of the process environment with terminal styling forced off and
+    :data:`AGENT_ENV_DROPPED` removed, handed to :meth:`Adapter.prepare_env` in place of
+    a bare ``os.environ`` copy. Everything else (credentials, PATH, metaproc settings)
+    is inherited unchanged, and a step's authored ``env`` block is applied after
+    ``prepare_env``, so an author who deliberately sets one of these keys still wins;
+    only the ambient operator environment loses.
     """
-    env = dict(os.environ)
+    env = drop_agent_env(dict(os.environ))
     env.update(AGENT_ENV_OVERRIDES)
     return env
 
