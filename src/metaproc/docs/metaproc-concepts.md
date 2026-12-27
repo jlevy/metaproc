@@ -632,6 +632,14 @@ above the run rather than inside it.
 The two describe the same layer from different sides, and neither is a prerequisite for
 the other.
 
+Within a single run, a scalar step or composite may also declare bounded
+[sequential iterations](metaproc-design.md#sequential-iterations) (`repeat:`) to refine
+files in place across a small number of passes (such as draft, review, and revise) while
+keeping the enclosing DAG static.
+That in-workspace refinement primitive is distinct from the outer optimization loops
+below, which compare immutable runs across parameter sweeps, evaluators, or revised
+process specs.
+
 ### 5.1 Meta-circularity
 
 A process definition is itself a file.

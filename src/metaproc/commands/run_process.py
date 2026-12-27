@@ -182,6 +182,7 @@ from metaproc.engine.repeat import (
     composite_evidence,
     decision_path,
     decision_stamp,
+    format_repeat_summary,
     outputs_match,
     preservation_stamps,
     preserved_digests,
@@ -189,6 +190,7 @@ from metaproc.engine.repeat import (
     repeat_finished,
     resumable_repeat,
     run_repeated,
+    validate_repeat_outputs,
 )
 from metaproc.engine.resource_finalization import finalize_run_resources
 from metaproc.engine.resource_sampling import (
@@ -219,6 +221,7 @@ from metaproc.engine.spend_cap import (
     MappedDispatch,
     SpendCeiling,
     SpendLedger,
+    check_repeat_spend_cap,
     check_worst_case,
 )
 from metaproc.engine.validation import (
@@ -4179,6 +4182,11 @@ async def _execute_agent_step(
                         out.progress(f"  Step '{step_id}': conformed scalars in {conformed.name}")
                     if not validate_item_outputs_detailed(
                         artifact_dir, effective_outputs, variables=step_vars
+                    ) and not validate_repeat_outputs(
+                        target,
+                        step_vars,
+                        before_decision=before_decision,
+                        before_outputs=before_outputs,
                     ):
                         anomaly = (
                             f"agent reported success and all declared outputs validate; "
@@ -4288,6 +4296,13 @@ async def _execute_agent_step(
                     output_failures = validate_item_outputs_detailed(
                         artifact_dir, effective_outputs, variables=step_vars
                     )
+                    if not output_failures:
+                        output_failures = validate_repeat_outputs(
+                            target,
+                            step_vars,
+                            before_decision=before_decision,
+                            before_outputs=before_outputs,
+                        )
                     if output_failures:
                         output_errors = [f.summary() for f in output_failures]
                         error_str = f"output validation failed: {'; '.join(output_errors)}"
@@ -6590,6 +6605,12 @@ async def _orchestrate(
                 ),
                 execute=execute,
                 progress=out.progress,
+                before_iteration=lambda completed: check_repeat_spend_cap(
+                    execution_context.spend_ledger,
+                    step_id=target.step_id,
+                    completed=completed,
+                    max_iterations=target.repeat.max_iterations if target.repeat else None,
+                ),
             )
 
         elapsed = time.monotonic() - step_start
@@ -7612,6 +7633,8 @@ def run_process_command(
                         )
                     else:
                         mode = f"agent, fan-out: {len(items)} items"
+                if target.repeat is not None:
+                    mode = f"{mode}, repeat: {format_repeat_summary(target.repeat)}"
                 if step_id in skip_set:
                     mode = f"{mode} [SKIP]"
                 step_descs.append(f"{step_id} ({mode})")

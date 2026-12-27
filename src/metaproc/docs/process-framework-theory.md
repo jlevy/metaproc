@@ -617,6 +617,11 @@ termination policy fires.
 Between full dynamism and the loop-above-runs model sits one disciplined intermediate: a
 declared expansion point may emit a closed, typed follow-up roster under a hard item and
 cost budget, which supports bounded adaptive research without runtime graph mutation.
+Similarly, a single scalar task or composite step may execute bounded sequential passes
+in place under a declared iteration, duration, or stop-signal bound (Metaproc’s `repeat`
+policy) when one workflow stage refines the same files before handing off to downstream
+steps; downstream DAG edges still see one static step boundary, while cross-run
+optimization loops remain above the run.
 Sweeps (same process, a grid of parameter values), ensembles (same process, many
 variants, merged), and experiments (controlled comparisons between variants) are the
 same layer: composition *over* runs, with runs unchanged beneath.

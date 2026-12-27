@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import gzip
 import json
+import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
+from metaproc.adapters.registry import ADAPTER_REGISTRY
 from metaproc.cli import app
+from metaproc.commands.run_process import _ScalarLaunchResult
 from metaproc.engine import repeat
 from metaproc.engine.dep_state import compute_step_state, infer_dep_states
-from metaproc.engine.run_status import scan_step_progress
+from metaproc.engine.run_status import scan_run_status, scan_step_progress
+from metaproc.engine.spend_cap import read_spend_ledger
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file
 from metaproc.io.state_io import read_attempt_history_at, write_repeat_at
@@ -22,7 +28,8 @@ from metaproc.models.plan import ResolvedDep
 from metaproc.models.runtime import RepeatRecord, StepState
 from metaproc.paths import step_task_state_dir
 from metaproc.runtime_projection import scan_task_output_projection
-from metaproc.viz_loader import load_plan_bundle_from_run
+from metaproc.viz import build_viz_model
+from metaproc.viz_loader import load_plan_bundle, load_plan_bundle_from_run
 
 _PROCESS = """\
 ---
@@ -686,3 +693,432 @@ def test_composite_cannot_skip_review_by_selecting_a_child(tmp_path: Path) -> No
     job = composite_job(tmp_path)
     job.launch("--only-scope-step", "refine/draft", "--only", "refine", failure=True)
     assert not (tmp_path / "calls").exists()
+
+
+# ── Repeat hardening regressions (mp-eyow) ───────────────────────
+
+
+_REPEAT_AGENT_ADAPTER = "repeat-test-agent"
+
+
+class _RepeatStubAdapter:
+    adapter_type = _REPEAT_AGENT_ADAPTER
+    short_name = _REPEAT_AGENT_ADAPTER
+    default_model = None
+    slot_credential_filename = "credential.txt"
+    compatible_fallback_adapters: list[str] = []  # noqa: RUF012
+
+    def build_command(
+        self, prompt_file: Path, _merged_config: dict[str, object], _variables: dict[str, str]
+    ) -> list[str]:
+        return ["true", str(prompt_file)]
+
+    def prepare_env(self, env: dict[str, str], _merged_config: dict[str, object]) -> dict[str, str]:
+        return env
+
+    def working_directory(self, _merged_config: dict[str, object]) -> Path | None:
+        return None
+
+    def parse_result_event(self, _line: str) -> dict[str, object] | None:
+        return None
+
+    def check_auth(self) -> object:
+        return object()
+
+    def auth_info(self) -> str:
+        return ""
+
+    def validate_config(self, _merged_config: dict[str, object]) -> list[object]:
+        return []
+
+    def bootstrap(self, _home: Path) -> None:
+        return None
+
+
+def test_agent_repeat_retries_malformed_until_and_unchanged_preserved_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bad repeat.until JSON and untouched preserve_outputs must trigger agent content retries."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    spec = tmp_path / "agent_repeat.process.md"
+    spec.write_text(
+        f"""\
+---
+process:
+  name: agent-repeat
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+    retry:
+      max_retries: 2
+      initial_backoff_s: 0
+  steps:
+    - id: refine
+      mode: agent
+      repeat:
+        max_iterations: 4
+        until: decision
+        preserve_outputs: {{draft: drafts}}
+      prompt_prefix: "Pass {{{{step.iteration}}}}."
+      outputs:
+        draft: {{path: "{{{{run.dir}}}}/draft.json", kind: file, format: json}}
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r1"
+    prompts_seen: list[str] = []
+    call_index = 0
+
+    async def _fake_launch(cmd: list[str], *_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal call_index
+        call_index += 1
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('{"type":"result","status":"success"}\n', encoding="utf-8")
+        prompts_seen.append(Path(cmd[1]).read_text(encoding="utf-8"))
+        draft = run_dir / "draft.json"
+        decision = run_dir / "decision.json"
+        draft.parent.mkdir(parents=True, exist_ok=True)
+
+        if call_index == 1:
+            # Pass 1 attempt 1: valid JSON but missing required boolean `done`.
+            draft.write_text(json.dumps({"v": 1}), encoding="utf-8")
+            decision.write_text(json.dumps({"summary": "forgot done"}), encoding="utf-8")
+        elif call_index == 2:
+            # Pass 1 attempt 2 (retry): fixes `done`, advances to pass 2.
+            draft.write_text(json.dumps({"v": 1, "fixed": True}), encoding="utf-8")
+            decision.write_text(json.dumps({"done": False}), encoding="utf-8")
+        elif call_index == 3:
+            # Pass 2 attempt 1: updates decision but forgets to rewrite preserved draft.
+            decision.write_text(json.dumps({"done": True}), encoding="utf-8")
+        else:
+            # Pass 2 attempt 2 (retry): rewrites both draft and decision -> stops early.
+            draft.write_text(json.dumps({"v": 2}), encoding="utf-8")
+            decision.write_text(json.dumps({"done": True}), encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _fake_launch)
+
+    result = CliRunner().invoke(
+        app,
+        ["run-process", str(spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r1"],
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert call_index == 4
+    # Retry prompts must carry feedback from the repeat validation failures.
+    assert "Pass 1." in prompts_seen[0]
+    assert "repeat.until" in prompts_seen[1] or "done" in prompts_seen[1]
+    assert "Pass 2." in prompts_seen[2]
+    assert "Attempt did not update preserved output" in prompts_seen[3]
+
+    task_dir = step_task_state_dir(run_dir, "refine")
+    assert read_yaml_file(task_dir / "repeat.yaml")["stop_reason"] == "until"
+    assert read_yaml_file(task_dir / "repeat.yaml")["completed"] == 2
+    (archived,) = (run_dir / "drafts").glob("*.json")
+    assert json.loads(archived.read_text(encoding="utf-8")) == {"v": 1, "fixed": True}
+    assert json.loads((run_dir / "draft.json").read_text(encoding="utf-8")) == {"v": 2}
+
+
+def test_agent_inside_repeated_composite_and_review_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeated composite with a mode:agent writer reuses its draft after a review failure."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    child = tmp_path / "child.process.md"
+    child.write_text(
+        f"""\
+---
+process:
+  name: agent-pass
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+  steps:
+    - id: draft
+      mode: agent
+      prompt_prefix: "Write draft for pass {{{{step.iteration}}}}."
+      outputs:
+        draft: {{path: "{{{{run.dir}}}}/../draft.json", kind: file, format: json}}
+    - id: review
+      mode: code
+      needs: [draft]
+      handler: "handlers.py:review"
+      outputs:
+        stop: {{path: "{{{{run.dir}}}}/stop.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+    parent = tmp_path / "parent.process.md"
+    parent.write_text(
+        """\
+---
+process:
+  name: agent-composite-repeat
+  deps:
+    child: {path: ./child.process.md, as: path}
+  steps:
+    - id: refine
+      mode: composite
+      uses: deps.child
+      repeat:
+        max_iterations: 3
+        until: stop
+        preserve_outputs: {draft: drafts}
+      outputs:
+        draft: {path: "{{run.dir}}/draft.json", kind: file, format: json}
+        stop: {path: "{{run.dir}}/refine/stop.json", kind: file, format: json}
+---
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "handlers.py").write_text(
+        """\
+import json
+from pathlib import Path
+
+def review(context, step):
+    base = Path(context["RUNS_DIR"])
+    if (base / "fail-review").exists():
+        raise RuntimeError("review failed")
+    draft = json.loads((base / "r1" / "draft.json").read_text(encoding="utf-8"))
+    (Path(context["run.dir"]) / "stop.json").write_text(
+        json.dumps({"done": draft["pass"] >= 2}), encoding="utf-8"
+    )
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r1"
+    agent_passes: list[str] = []
+    log_names: list[str] = []
+
+    async def _fake_launch(cmd: list[str], *_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        prompt = Path(cmd[1]).read_text(encoding="utf-8")
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('{"type":"result","status":"success"}\n', encoding="utf-8")
+        log_names.append(log_path.name)
+        pass_num = 1 if "pass 1." in prompt else 2
+        agent_passes.append(str(pass_num))
+        (run_dir / "draft.json").write_text(json.dumps({"pass": pass_num}), encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _fake_launch)
+
+    fail_review = tmp_path / "fail-review"
+    fail_review.touch()
+    r1 = CliRunner().invoke(
+        app,
+        ["run-process", str(parent), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r1"],
+    )
+    assert r1.exit_code != 0
+    assert agent_passes == ["1"]
+
+    fail_review.unlink()
+    r2 = CliRunner().invoke(
+        app,
+        ["run-process", str(parent), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r1"],
+    )
+    assert r2.exit_code == 0, (r2.output, r2.exception)
+    # Pass 1's agent draft was reused; agent only ran once for pass 1 and once for pass 2.
+    assert agent_passes == ["1", "2"]
+    assert any("-pass1" in name for name in log_names)
+    assert any("-pass2" in name for name in log_names)
+    assert read_yaml_file(step_task_state_dir(run_dir, "refine") / "repeat.yaml")["completed"] == 2
+
+
+def test_repeat_respects_max_spend_usd_and_resumes_with_higher_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SpendLedger must stop admitting further repeat passes once --max-spend-usd is reached."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    spec = tmp_path / "spend_repeat.process.md"
+    spec.write_text(
+        f"""\
+---
+process:
+  name: spend-repeat
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+  steps:
+    - id: refine
+      mode: agent
+      repeat:
+        max_iterations: 3
+      prompt_prefix: "Pass {{{{step.iteration}}}}."
+      outputs:
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r1"
+    passes_run = 0
+
+    async def _fake_launch(*_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal passes_run
+        passes_run += 1
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Emit an agent result record with $0.60 list cost on every pass.
+        log_path.write_text(
+            '{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}\n'
+            '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.60}\n',
+            encoding="utf-8",
+        )
+        (run_dir / "decision.json").write_text(
+            json.dumps({"done": False, "pass": passes_run}), encoding="utf-8"
+        )
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _fake_launch)
+
+    # Cap at $0.50: pass 1 runs ($0.60 measured), pass 2 is refused by spend cap.
+    r1 = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(spec),
+            "--var",
+            f"RUNS_DIR={tmp_path}",
+            "--var",
+            "RUN_ID=r1",
+            "--max-spend-usd",
+            "0.50",
+        ],
+    )
+    assert r1.exit_code != 0
+    assert passes_run == 1
+    ledger = read_spend_ledger(run_dir)
+    assert ledger is not None and ledger.measured_usd >= 0.60
+    assert read_yaml_file(step_task_state_dir(run_dir, "refine") / "repeat.yaml")["completed"] == 1
+    status = scan_run_status(run_dir, include_system=False, plan=None)
+    assert status.dispatch_stops and status.dispatch_stops[0].reason == "spend-cap"
+
+    # Raising the cap lets resume complete passes 2 and 3.
+    r2 = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(spec),
+            "--var",
+            f"RUNS_DIR={tmp_path}",
+            "--var",
+            "RUN_ID=r1",
+            "--max-spend-usd",
+            "5.00",
+        ],
+    )
+    assert r2.exit_code == 0, (r2.output, r2.exception)
+    assert passes_run == 3
+    assert read_yaml_file(step_task_state_dir(run_dir, "refine") / "repeat.yaml")["completed"] == 3
+
+
+def test_compressed_preserved_output_keeps_compound_extension(tmp_path: Path) -> None:
+    """Archiving a compressed output (e.g. .json.gz) preserves both extensions."""
+    job = Workflow(
+        tmp_path, "{max_iterations: 3, until: decision, preserve_outputs: {decision: drafts}}"
+    )
+    (tmp_path / "compress").touch()
+    job.launch("--only", "refine")
+    assert job.calls == "12"
+    (archived,) = (job.run / "drafts").iterdir()
+    assert archived.name.endswith(".json.gz")
+    payload = json.loads(gzip.decompress(archived.read_bytes()).decode("utf-8"))
+    assert payload == {"done": False, "value": 1}
+
+
+def test_decision_stamp_detects_same_tick_equal_length_in_place_rewrite(tmp_path: Path) -> None:
+    """An equal-size in-place rewrite with identical mtime must count as updated."""
+    path = tmp_path / "decision.json"
+    path.write_text('{"done": false, "v": 1}', encoding="utf-8")
+    stat_before = path.stat()
+    before = repeat.decision_stamp(path)
+    assert before is not None
+
+    # Rewrite in-place with equal byte length and force identical mtime/atime.
+    with path.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write('{"done": false, "v": 2}')
+    os.utime(path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+
+    after = repeat.decision_stamp(path)
+    assert after is not None and after != before
+    assert repeat.repeat_decision(path, before) is not None
+
+    # Untouched file must still be rejected.
+    with pytest.raises(CLIError, match="Attempt did not update"):
+        repeat.repeat_decision(path, after)
+
+
+def test_preserve_outputs_validates_and_resolves_placeholders(tmp_path: Path) -> None:
+    """Unresolved templates in preserve_outputs fail at plan time; valid ones resolve."""
+    bad = Workflow(
+        tmp_path,
+        '{max_iterations: 2, preserve_outputs: {decision: "drafts/{{UNKNOWN_VAR}}"}}',
+    )
+    output = bad.launch(failure=True)
+    assert "UNKNOWN_VAR" in output
+
+    good = Workflow(
+        tmp_path,
+        '{max_iterations: 2, preserve_outputs: {decision: "drafts/{{RUN_ID}}"}}',
+    )
+    good.launch()
+    assert (good.run / "drafts" / "r1").is_dir()
+    assert len(list((good.run / "drafts" / "r1").glob("*.json"))) == 1
+
+
+def test_repeat_visibility_in_dry_run_status_and_viz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--dry-run, metaproc status, and StepDetails expose repeat without leaking internal fields."""
+    job = Workflow(tmp_path, "{max_iterations: 3, until: decision}")
+    dry = job.launch("--dry-run")
+    assert "repeat: max 3x, until decision" in dry
+
+    # Interrupt mid-loop after pass 1 and inspect status.
+    interrupt_checkpoint(job, monkeypatch, after=1)
+    mid = CliRunner().invoke(app, ["status", str(job.run), "--steps"])
+    assert mid.exit_code == 0, mid.output
+    assert "0/3 iterations" in mid.output
+
+    # Complete the loop and verify status text + JSON.
+    job.launch()
+    done_text = CliRunner().invoke(app, ["status", str(job.run), "--steps"])
+    assert done_text.exit_code == 0, done_text.output
+    assert "2/3 iterations (until)" in done_text.output
+
+    done_json = CliRunner().invoke(app, ["status", str(job.run), "--steps", "--format", "json"])
+    assert done_json.exit_code == 0, done_json.output
+    refine_row = next(s for s in json.loads(done_json.output)["steps"] if s["step_id"] == "refine")
+    assert refine_row["repeat"] == {
+        "completed": 2,
+        "max_iterations": 3,
+        "stop_reason": "until",
+    }
+
+    # Public StepDetails carries `repeat` and does not leak internal composite-pass plumbing.
+    bundle = load_plan_bundle(job.path, params={"RUNS_DIR": str(tmp_path), "RUN_ID": "r1"})
+    viz = build_viz_model(bundle)
+    refine_node = next(n for n in viz.nodes if n.label == "refine")
+    assert refine_node.step is not None and refine_node.step.repeat is not None
+    dumped = refine_node.step.model_dump()
+    assert "pass_key" not in dumped
+    assert "fresh_outputs" not in dumped
+    assert "decision_output" not in dumped

@@ -234,7 +234,13 @@ def test_projection_contract_covers_authored_and_resolved_source_models() -> Non
     assert set(ProcessOutput.model_fields) - {"as_"} <= set(OutputSpec.model_fields)
     assert "as_type" in InputSpec.model_fields
     assert "as_type" in OutputSpec.model_fields
-    assert set(ResolvedStep.model_fields) <= set(StepDetails.model_fields)
+    # Internal composite-pass runtime plumbing on ResolvedStep is intentionally excluded
+    # from the public StepDetails viz schema.
+    assert set(ResolvedStep.model_fields) - {
+        "pass_key",
+        "fresh_outputs",
+        "decision_output",
+    } <= set(StepDetails.model_fields)
     assert set(FanOut.model_fields) - {"items"} <= set(FanOutDetails.model_fields)
 
 

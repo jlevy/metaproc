@@ -359,6 +359,16 @@ def _format_steps_section(status: RunStatus, *, stale_only: bool = False) -> str
             annotations.append(
                 f"{entry.item_counts.get('completed', 0)}/{entry.item_counts.get('total', 0)} items"
             )
+        if entry.repeat is not None:
+            count_text = (
+                f"{entry.repeat.completed}/{entry.repeat.max_iterations}"
+                if entry.repeat.max_iterations is not None
+                else str(entry.repeat.completed)
+            )
+            label = f"{count_text} iterations"
+            if entry.repeat.stop_reason:
+                label = f"{label} ({entry.repeat.stop_reason})"
+            annotations.append(label)
         if entry.reason:
             annotations.append(entry.reason)
         suffix = "  " + "; ".join(annotations) if annotations else ""

@@ -28,14 +28,14 @@ from metaproc.engine.dep_state import (
 from metaproc.engine.repeat import repeat_finished
 from metaproc.io import read_yaml_file
 from metaproc.io.orchestrator_lease import is_orchestrator_alive
-from metaproc.io.state_io import read_run_plan, read_status_at
+from metaproc.io.state_io import read_repeat_at, read_run_plan, read_status_at
 from metaproc.models.authored import ProgressCounts
 from metaproc.models.dispatch_stop import DispatchStop
 from metaproc.models.plan import Plan, ResolvedStep
 from metaproc.models.runtime import StatusRecord, StepState
 from metaproc.models.viz import NodeProgress, ProgressSnapshot
 from metaproc.osutils.memory_pressure import measure as measure_pressure
-from metaproc.paths import POOL_STATUS_FILE, STATE_DIR, STATUS_FILE
+from metaproc.paths import POOL_STATUS_FILE, STATE_DIR, STATUS_FILE, step_task_state_dir
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +94,16 @@ class SystemMetrics(BaseModel):
     rss_bytes: int
 
 
+class RepeatStatusSummary(BaseModel):
+    """Per-step sequential-iteration progress surfaced by ``metaproc status``."""
+
+    model_config = ConfigDict(frozen=True)
+
+    completed: int = 0
+    max_iterations: int | None = None
+    stop_reason: str | None = None
+
+
 class StepStatusEntry(BaseModel):
     """Per-step state row surfaced by ``metaproc status``."""
 
@@ -104,6 +114,7 @@ class StepStatusEntry(BaseModel):
     recorded_hash: str | None = None
     current_hash: str | None = None
     item_counts: dict[str, int] | None = None
+    repeat: RepeatStatusSummary | None = None
     reason: str | None = None
 
 
@@ -623,6 +634,18 @@ def _build_step_status_entry(
                 "total": counts.total,
             }
 
+    repeat_summary: RepeatStatusSummary | None = None
+    if step.repeat is not None:
+        try:
+            repeat_record = read_repeat_at(step_task_state_dir(run_dir, step.step_id))
+        except OSError, YAMLError, ValueError:
+            repeat_record = None
+        repeat_summary = RepeatStatusSummary(
+            completed=repeat_record.completed if repeat_record is not None else 0,
+            max_iterations=step.repeat.max_iterations,
+            stop_reason=repeat_record.stop_reason if repeat_record is not None else None,
+        )
+
     reason: str | None = None
     execution_error = step_errors.get(step.step_id)
     if execution_error is not None:
@@ -643,6 +666,7 @@ def _build_step_status_entry(
         recorded_hash=recorded,
         current_hash=current,
         item_counts=item_counts,
+        repeat=repeat_summary,
         reason=reason,
     )
 

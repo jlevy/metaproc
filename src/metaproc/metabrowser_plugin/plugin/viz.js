@@ -757,6 +757,25 @@
         "fan-out over " + over + (count && count > 0 ? " (" + count + " items)" : " (unresolved)");
       chips.push(_chip("fan", text, tip));
     }
+    if (step.repeat) {
+      var rep = step.repeat;
+      var repParts = [];
+      if (rep.max_iterations != null) {
+        repParts.push("max " + rep.max_iterations);
+      }
+      if (rep.max_duration_s != null) {
+        repParts.push(rep.max_duration_s + "s");
+      }
+      if (rep.deadline != null && repParts.length === 0) {
+        repParts.push("deadline");
+      }
+      var repText = "↻ " + (repParts.length ? repParts.join(" · ") : "repeat");
+      var repTip =
+        "repeat" +
+        (repParts.length ? ": " + repParts.join(", ") : "") +
+        (rep.until ? " (until " + rep.until + ")" : "");
+      chips.push(_chip("fan", repText, repTip));
+    }
     if (step.variant) {
       chips.push(_chip("variant", step.variant));
     }
@@ -1889,6 +1908,34 @@
               f.max_concurrency != null ? escHtml(String(f.max_concurrency)) : null,
             ),
             _row("retry", _retryRow(f.retry)),
+          ].join(""),
+        ),
+      );
+    }
+    if (step.repeat) {
+      var r = step.repeat;
+      var deadlineStr =
+        r.deadline == null
+          ? null
+          : typeof r.deadline === "string"
+            ? escHtml(r.deadline)
+            : escHtml(r.deadline.path + " → " + r.deadline.extract);
+      parts.push(
+        _section(
+          "Repeat",
+          [
+            _row(
+              "max_iterations",
+              r.max_iterations != null ? escHtml(String(r.max_iterations)) : null,
+            ),
+            _row(
+              "max_duration_s",
+              r.max_duration_s != null ? escHtml(String(r.max_duration_s)) : null,
+            ),
+            _row("deadline", deadlineStr),
+            _row("until", r.until ? escHtml(r.until) : null),
+            _row("condition", r.condition ? escHtml(r.condition) : null),
+            _row("preserve_outputs", _formatMap(r.preserve_outputs)),
           ].join(""),
         ),
       );

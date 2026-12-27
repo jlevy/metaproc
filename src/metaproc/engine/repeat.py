@@ -13,7 +13,7 @@ from ruamel.yaml import YAMLError
 from metaproc.engine.placeholders import resolve_templates
 from metaproc.engine.validation import resolve_output_fpath
 from metaproc.errors import CLIError
-from metaproc.io import ArtifactPath, copyfile_atomic, resolve_existing_artifact
+from metaproc.io import ArtifactPath, copyfile_atomic, logical_path, resolve_existing_artifact
 from metaproc.io.digests import file_sha256
 from metaproc.io.state_io import (
     compute_item_dir,
@@ -23,9 +23,15 @@ from metaproc.io.state_io import (
     validate_result_attempt_identity_at,
     write_repeat_at,
 )
-from metaproc.models.authored import RepeatDeadline
+from metaproc.models.authored import RepeatDeadline, RepeatPolicy
 from metaproc.models.plan import Plan, ResolvedStep
-from metaproc.models.runtime import RepeatRecord, ResultRecord, StatusRecord
+from metaproc.models.runtime import (
+    OutputFailure,
+    OutputFailureKind,
+    RepeatRecord,
+    ResultRecord,
+    StatusRecord,
+)
 from metaproc.paths import step_task_state_dir
 
 
@@ -81,7 +87,10 @@ def _deadline(source: str | RepeatDeadline | None, variables: dict[str, str]) ->
         ) from exc
 
 
-type DecisionStamp = tuple[int, int, int, int, int]
+# Stat identity plus content SHA-256: catches equal-length in-place rewrites on
+# coarse-mtime filesystems while still treating an identical-bytes rewrite at a newer
+# tick/inode as updated.
+type DecisionStamp = tuple[int, int, int, int, int, str]
 
 
 def decision_stamp(path: Path | None) -> DecisionStamp | None:
@@ -89,12 +98,14 @@ def decision_stamp(path: Path | None) -> DecisionStamp | None:
     if path is None:
         return None
     try:
-        stat = resolve_existing_artifact(path).stat()
+        resolved = resolve_existing_artifact(path)
+        stat = resolved.stat()
+        digest = file_sha256(resolved)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise CLIError(f"Cannot inspect repeat.until output {path}: {exc}") from exc
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, digest
 
 
 def preservation_stamps(
@@ -111,10 +122,82 @@ def preserved_digests(
 ) -> dict[str, str] | None:
     digests = {}
     for name, (path, stamp) in before.items():
-        if decision_stamp(path) == stamp:
+        after = decision_stamp(path)
+        if after is None or after == stamp:
             raise CLIError(f"Attempt did not update preserved output {name}: {path}")
-        digests[name] = file_sha256(resolve_existing_artifact(path))
+        digests[name] = after[5]
     return digests or None
+
+
+def validate_repeat_outputs(
+    target: ResolvedStep,
+    variables: dict[str, str],
+    *,
+    before_decision: DecisionStamp | None,
+    before_outputs: dict[str, tuple[Path, DecisionStamp | None]],
+) -> list[OutputFailure]:
+    """Validate repeat freshness and ``until`` decision shape as retryable output failures.
+
+    Called inside ``_execute_agent_step``'s output-validation loop so an agent that
+    forgets to rewrite a preserved output or writes malformed ``until`` JSON receives
+    structured retry feedback instead of bypassing content retries.
+    """
+    failures: list[OutputFailure] = []
+    for name, (path, stamp) in before_outputs.items():
+        try:
+            after = decision_stamp(path)
+        except CLIError as exc:
+            failures.append(
+                OutputFailure(
+                    output=name,
+                    path=str(path),
+                    kind=OutputFailureKind.unreadable,
+                    invariant="repeat.fresh_output",
+                    message=str(exc),
+                )
+            )
+            continue
+        if after is None or after == stamp:
+            failures.append(
+                OutputFailure(
+                    output=name,
+                    path=str(path),
+                    kind=OutputFailureKind.unreadable,
+                    invariant="repeat.fresh_output",
+                    message=f"Attempt did not update preserved output {name}: {path}",
+                )
+            )
+
+    decision_name = target.repeat.until if target.repeat else target.decision_output
+    decision_file = _output_path(target, variables, decision_name) if decision_name else None
+    if decision_name is not None and decision_file is not None:
+        try:
+            repeat_decision(decision_file, before_decision)
+        except CLIError as exc:
+            failures.append(
+                OutputFailure(
+                    output=decision_name,
+                    path=str(decision_file),
+                    kind=OutputFailureKind.unreadable,
+                    invariant="repeat.until",
+                    message=str(exc),
+                )
+            )
+    return failures
+
+
+def format_repeat_summary(policy: RepeatPolicy) -> str:
+    """Compact human summary of a step's repeat bounds for dry-run and status views."""
+    parts: list[str] = []
+    if policy.max_iterations is not None:
+        parts.append(f"max {policy.max_iterations}x")
+    if policy.max_duration_s is not None:
+        parts.append(f"max {policy.max_duration_s}s")
+    if policy.deadline is not None:
+        parts.append("deadline")
+    if policy.until is not None:
+        parts.append(f"until {policy.until}")
+    return ", ".join(parts) or "bounded"
 
 
 def preserved_match(target: ResolvedStep, variables: dict[str, str], result: ResultRecord) -> bool:
@@ -142,6 +225,14 @@ def digests_match(result: ResultRecord, paths: dict[str, Path]) -> bool:
         return False
 
 
+def _archive_suffix(source: Path) -> str:
+    """Preserve compound suffixes on compressed artifacts (e.g. ``.json.gz``)."""
+    logical = logical_path(source)
+    if logical != source:
+        return f"{logical.suffix}{source.suffix}"
+    return source.suffix
+
+
 def _preserve(
     target: ResolvedStep, variables: dict[str, str], run_dir: Path, result: ResultRecord
 ) -> None:
@@ -149,9 +240,10 @@ def _preserve(
     assert target.repeat and result.attempt_id
     for name, directory in (target.repeat.preserve_outputs or {}).items():
         source = resolve_existing_artifact(_output_path(target, variables, name))
-        folder = run_dir / directory
+        rendered_dir = resolve_templates(directory, variables)
+        folder = run_dir / rendered_dir
         producer = (result.repeat_producers or {}).get(name, result.attempt_id)
-        dest = folder / f"{producer}{source.suffix}"
+        dest = folder / f"{producer}{_archive_suffix(source)}"
         if (
             not folder.resolve().is_relative_to(run_dir.resolve())
             or dest.parent != folder
@@ -364,6 +456,7 @@ async def run_repeated(
     outputs_valid: Callable[[ResultRecord, int], bool],
     execute: Callable[[int, bool], Awaitable[bool]],
     progress: Callable[[str], None],
+    before_iteration: Callable[[int], None] | None = None,
 ) -> bool:
     """Admit one pass at a time. The ordinary scalar executor owns attempts and retries."""
     policy = target.repeat
@@ -441,6 +534,9 @@ async def run_repeated(
                 f"  Step '{target.step_id}': stopped after {record.completed} iterations ({record.stop_reason})"
             )
             return True
+
+        if not finish_only and before_iteration is not None:
+            before_iteration(record.completed)
 
         if result and policy.preserve_outputs:
             _preserve(target, variables, run_dir, result)
