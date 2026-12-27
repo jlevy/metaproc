@@ -20,14 +20,23 @@ bootstrap serves, see [supply-chain security](../SUPPLY-CHAIN-SECURITY.md).
 | Tool | Pin | Canonical source |
 | --- | --- | --- |
 | Node | 24.19.0 | `.node-version`, paired with `.nvmrc` |
-| uv | 0.13.10 | inside the `required-version` range in `uv.toml` |
+| uv | 0.13.10 | inside the `required-version` range (`>=0.13.10,<0.14`) in `uv.toml` |
+| Python | 3.14 | `.python-version`, resolved by uv when creating environments |
 | `gh` | 2.92.0 | the generated `ensure-gh-cli.sh`, which tbd owns |
 
 The script reads each version from the file that already owns it, so it adds no second
 copy to keep in step.
+For uv, it enforces every clause in `uv.toml`’s `required-version` range (both floor and
+ceiling) and rejects non-numeric or prerelease version strings.
 It carries the matching per-platform SHA-256 checksums, because those have nowhere else
-to live: a mismatch deletes the file and exits nonzero, while an unreachable network
-warns for that one tool and lets the session open.
+to live: a mismatch or invalid digest deletes the download and its staging directory and
+exits nonzero, while an unreachable network warns for that one tool and lets the session
+open.
+
+`.python-version` pins Python 3.14 so bare containers, local checkouts, and CI all
+resolve the same interpreter rather than falling back to uv 0.13’s Python 3.15 default.
+`uv.toml` also sets `no-build = true` so missing wheels fail closed instead of building
+third-party source distributions.
 
 Node is pinned rather than tracked, and the reason is specific here: a newer Node major
 ships npm 12, outside the `>=11.10.0 <12` range in `package.json`, which
@@ -48,9 +57,13 @@ entries after those already configured, so a regeneration preserves that order.
 
 `devtools/check_supply_chain.py` fails `make verify` when:
 
-- `NODE_VERSION` in the script disagrees with `.node-version`, or `UV_VERSION` falls
-  outside the `uv.toml` `required-version` range, so a pin bump that misses the script’s
-  checksums cannot half-land;
+- `NODE_VERSION` in the script disagrees with `.node-version`, `UV_VERSION` falls
+  outside the `uv.toml` `required-version` range, `uv.toml` omits `required-version` or
+  `no-build = true`, or `.python-version` is missing or empty, so a pin bump or config
+  edit cannot silently half-land;
+- any `astral-sh/setup-uv` step in `.github/workflows/ci.yml` or
+  `.github/workflows/publish.yml` disagrees with `devtools/ensure-toolchain.sh` on
+  `version` or the `x86_64-unknown-linux-gnu` `checksum`;
 - either agent’s configuration stops running the bootstrap, or stops running it first;
 - either agent’s copy of a tbd-generated hook script stops matching its twin.
   Those three pairs (`ensure-gh-cli.sh`, `tbd-session.sh`, `tbd-closing-reminder.sh`)

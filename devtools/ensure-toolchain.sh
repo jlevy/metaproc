@@ -33,6 +33,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INHERITED_PATH="${PATH}"
 export PATH="$HOME/.local/bin:$PATH"
 
+# Track any active staging directory so unexpected failures clean up on exit.
+ACTIVE_TMP=""
+cleanup_tmp() {
+    if [ -n "${ACTIVE_TMP:-}" ] && [ -d "$ACTIVE_TMP" ]; then
+        rm -rf "$ACTIVE_TMP"
+    fi
+}
+trap cleanup_tmp EXIT
+
 # Pinned versions these checksums describe. check_supply_chain.py asserts NODE_VERSION
 # against .node-version and UV_VERSION against the uv.toml required-version range, so a
 # bump that misses this file fails `make verify` instead of drifting.
@@ -80,21 +89,74 @@ sha256_of() {
 }
 
 # Verify against the pinned checksum before anything is unpacked or executed.
+# Rejects empty or malformed digests and deletes both the archive and its
+# staging directory on failure.
 verify_or_die() {
-    local archive="$1" expected="$2" actual
+    local archive="$1" expected="$2" tmpdir="${3:-}" actual
+    local hex64='^[0-9a-fA-F]{64}$'
+    if [ -z "$expected" ] || [[ ! "$expected" =~ $hex64 ]]; then
+        log "ERROR: invalid expected SHA-256 digest for $(basename "$archive")"
+        rm -f "$archive"
+        if [ -n "$tmpdir" ]; then
+            rm -rf "$tmpdir"
+        fi
+        exit 1
+    fi
     actual="$(sha256_of "$archive")"
-    if [ "$actual" != "$expected" ]; then
+    if [ -z "$actual" ] || [[ ! "$actual" =~ $hex64 ]] || [ "$actual" != "$expected" ]; then
         log "ERROR: checksum mismatch for $(basename "$archive")"
         log "  expected $expected"
-        log "  actual   $actual"
+        log "  actual   ${actual:-<empty>}"
         rm -f "$archive"
+        if [ -n "$tmpdir" ]; then
+            rm -rf "$tmpdir"
+        fi
         exit 1
     fi
 }
 
-# True when $1 is at least $2, comparing dotted versions numerically.
+# True when $1 is an exact X.Y.Z release version (no prerelease or text tokens).
+is_exact_version() {
+    local exact_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+    [[ "$1" =~ $exact_re ]]
+}
+
+# Compare two dotted numeric versions component-by-component, zero-padding
+# shorter versions so 0.14 equals 0.14.0 and 0.13.99 < 0.14.
+# Prints -1, 0, or 1; returns 1 if either argument is not dotted numeric.
+version_cmp() {
+    local v1="$1" v2="$2"
+    local dotted_re='^[0-9]+(\.[0-9]+)*$'
+    if [[ ! "$v1" =~ $dotted_re ]] || [[ ! "$v2" =~ $dotted_re ]]; then
+        return 1
+    fi
+    local -a a b
+    IFS='.' read -r -a a <<< "$v1"
+    IFS='.' read -r -a b <<< "$v2"
+    local max="${#a[@]}"
+    if [ "${#b[@]}" -gt "$max" ]; then
+        max="${#b[@]}"
+    fi
+    local i x y
+    for ((i = 0; i < max; i++)); do
+        x=$((10#${a[i]:-0}))
+        y=$((10#${b[i]:-0}))
+        if [ "$x" -lt "$y" ]; then
+            echo -1
+            return 0
+        elif [ "$x" -gt "$y" ]; then
+            echo 1
+            return 0
+        fi
+    done
+    echo 0
+}
+
+# True when $1 is a valid dotted numeric version >= $2.
 version_at_least() {
-    [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
+    local cmp
+    cmp="$(version_cmp "$1" "$2")" || return 1
+    [ "$cmp" -ge 0 ]
 }
 
 read_pin() {
@@ -103,12 +165,46 @@ read_pin() {
     echo "$pin"
 }
 
-# uv.toml carries a specifier set (">=0.13.0,<0.14"); take the >= clause as the floor
-# to accept. The pinned UV_VERSION above sits inside that range rather than on its
-# floor, so read the floor here instead of assuming the two are the same.
-uv_required_floor() {
-    sed -n 's/^required-version[[:space:]]*=[[:space:]]*"[^0-9]*\([0-9][0-9.]*\).*/\1/p' \
+# uv.toml carries a specifier set (e.g. ">=0.13.10,<0.14"). Extract the full
+# quoted string so every clause and operator is enforced below.
+uv_required_spec() {
+    [ -f "$ROOT/uv.toml" ] || return 0
+    sed -n 's/^[[:space:]]*required-version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
         "$ROOT/uv.toml" | head -n1
+}
+
+# True when exact X.Y.Z version $1 satisfies every comma-separated clause in $2.
+# Fails closed on non-numeric or prerelease versions, empty clauses, or unknown
+# operators so broken wrappers or malformed config never skip installation.
+uv_satisfies_spec() {
+    local have="$1" spec="$2"
+    is_exact_version "$have" || return 1
+    [ -n "$spec" ] || return 1
+
+    local clause_re='^(>=|<=|==|!=|>|<)[[:space:]]*([0-9]+(\.[0-9]+)*)$'
+    local remaining="${spec}," clause op bound cmp seen=0
+    while [[ "$remaining" == *,* ]]; do
+        clause="${remaining%%,*}"
+        remaining="${remaining#*,}"
+        # Trim leading and trailing whitespace from each clause.
+        clause="${clause#"${clause%%[![:space:]]*}"}"
+        clause="${clause%"${clause##*[![:space:]]}"}"
+        [[ "$clause" =~ $clause_re ]] || return 1
+        op="${BASH_REMATCH[1]}"
+        bound="${BASH_REMATCH[2]}"
+        cmp="$(version_cmp "$have" "$bound")" || return 1
+        case "$op" in
+            ">=") [ "$cmp" -ge 0 ] || return 1 ;;
+            "<=") [ "$cmp" -le 0 ] || return 1 ;;
+            "==") [ "$cmp" -eq 0 ] || return 1 ;;
+            "!=") [ "$cmp" -ne 0 ] || return 1 ;;
+            ">")  [ "$cmp" -gt 0 ] || return 1 ;;
+            "<")  [ "$cmp" -lt 0 ] || return 1 ;;
+            *)    return 1 ;;
+        esac
+        seen=$((seen + 1))
+    done
+    [ "$seen" -gt 0 ]
 }
 
 detect_platform() {
@@ -134,11 +230,11 @@ ensure_node() {
         have_major="${have%%.*}"
         # package.json pairs the pin with an `engines` ceiling of the next major
         # (`>=24.18.0 <25`), and engine-strict makes `npm ci` enforce it.
-        if [ "$have_major" = "$want_major" ] && version_at_least "$have" "$want"; then
+        if is_exact_version "$have" && [ "$have_major" = "$want_major" ] && version_at_least "$have" "$want"; then
             log "Node ${have} satisfies the ${want} pin."
             return 0
         fi
-        log "Node ${have} does not satisfy the ${want} pin; installing pinned Node."
+        log "Node ${have:-unknown} does not satisfy the ${want} pin; installing pinned Node."
     else
         log "Node not found; installing pinned v${want}."
     fi
@@ -155,13 +251,15 @@ ensure_node() {
     asset="node-v${want}-${platform}.tar.gz"
     url="https://nodejs.org/dist/v${want}/${asset}"
     tmp="$(mktemp -d)"
+    ACTIVE_TMP="$tmp"
     log "Downloading ${url}"
-    if ! curl -fsSL --connect-timeout 20 -o "${tmp}/${asset}" "$url"; then
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 120 -o "${tmp}/${asset}" "$url"; then
         rm -rf "$tmp"
+        ACTIVE_TMP=""
         warn_skip "could not download Node v${want}"
         return 0
     fi
-    verify_or_die "${tmp}/${asset}" "$expected"
+    verify_or_die "${tmp}/${asset}" "$expected" "$tmp"
     log "Checksum verified for ${asset}"
 
     dest="$HOME/.local/lib/nodejs"
@@ -175,6 +273,7 @@ ensure_node() {
         [ -e "${bindir}/${tool}" ] && ln -sf "${bindir}/${tool}" "$HOME/.local/bin/${tool}"
     done
     rm -rf "$tmp"
+    ACTIVE_TMP=""
     log "Installed Node v${want} to ${dest}"
 
     # Without this, `npm install -g` would install into the unpacked tree's own
@@ -191,18 +290,18 @@ ensure_node() {
 }
 
 ensure_uv() {
-    local floor
-    floor="$(uv_required_floor)"
-    floor="${floor:-$UV_VERSION}"
+    local spec
+    spec="$(uv_required_spec)"
+    spec="${spec:-==$UV_VERSION}"
 
     if command -v uv &> /dev/null; then
         local have
         have="$(uv --version 2>/dev/null | awk '{print $2}')"
-        if [ -n "$have" ] && version_at_least "$have" "$floor"; then
-            log "uv ${have} satisfies the >=${floor} requirement."
+        if [ -n "$have" ] && uv_satisfies_spec "$have" "$spec"; then
+            log "uv ${have} satisfies the ${spec} requirement."
             return 0
         fi
-        log "uv ${have:-unknown} is below the >=${floor} requirement; installing pinned uv."
+        log "uv ${have:-unknown} does not satisfy the ${spec} requirement; installing pinned uv."
     else
         log "uv not found; installing pinned v${UV_VERSION}."
     fi
@@ -228,13 +327,15 @@ ensure_uv() {
     asset="uv-${target}.tar.gz"
     url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${asset}"
     tmp="$(mktemp -d)"
+    ACTIVE_TMP="$tmp"
     log "Downloading ${url}"
-    if ! curl -fsSL --connect-timeout 20 -o "${tmp}/${asset}" "$url"; then
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 120 -o "${tmp}/${asset}" "$url"; then
         rm -rf "$tmp"
+        ACTIVE_TMP=""
         warn_skip "could not download uv v${UV_VERSION}"
         return 0
     fi
-    verify_or_die "${tmp}/${asset}" "$expected"
+    verify_or_die "${tmp}/${asset}" "$expected" "$tmp"
     log "Checksum verified for ${asset}"
 
     tar -xzf "${tmp}/${asset}" -C "$tmp"
@@ -242,17 +343,23 @@ ensure_uv() {
     install -m 0755 "${tmp}/uv-${target}/uv" "$HOME/.local/bin/uv"
     install -m 0755 "${tmp}/uv-${target}/uvx" "$HOME/.local/bin/uvx"
     rm -rf "$tmp"
+    ACTIVE_TMP=""
     log "Installed uv v${UV_VERSION} to ~/.local/bin"
 }
 
-ensure_node
-ensure_uv
+main() {
+    ensure_node
+    ensure_uv
 
-# Later tool calls run in their own shells, so they only see these binaries if
-# ~/.local/bin is on PATH there.
-case ":${INHERITED_PATH}:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) log "NOTE: add ~/.local/bin to PATH so these binaries resolve in later commands." ;;
-esac
+    # Later tool calls run in their own shells, so they only see these binaries if
+    # ~/.local/bin is on PATH there.
+    case ":${INHERITED_PATH}:" in
+        *":$HOME/.local/bin:"*) ;;
+        *) log "NOTE: add ~/.local/bin to PATH so these binaries resolve in later commands." ;;
+    esac
+}
 
-exit 0
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+    exit 0
+fi
