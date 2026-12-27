@@ -16,8 +16,8 @@ from pathlib import Path
 from frontmatter_format import read_yaml_file, to_yaml_string
 from pydantic import BaseModel, ConfigDict, Field
 from strif import atomic_write_text
+from xflock import xflock
 
-from metaproc.io.mkdir_lock import mkdir_lock
 from metaproc.paths import OVERRIDES_FILE, STATE_DIR
 
 log = logging.getLogger(__name__)
@@ -109,7 +109,7 @@ def upsert_override(
     )
     new_key = _entry_key(new_entry)
 
-    with mkdir_lock(_overrides_lock_path(run_dir)):
+    with xflock(_overrides_lock_path(run_dir), make_parents=True):
         doc = read_overrides(run_dir) or OverridesDocument(run_id=run_id)
         replaced = False
         for i, existing in enumerate(doc.entries):
@@ -139,7 +139,7 @@ def clear_override(
     target_fd = tuple(sorted(for_downstream)) if for_downstream else None
     target_key = (step, item, target_fd)
 
-    with mkdir_lock(_overrides_lock_path(run_dir)):
+    with xflock(_overrides_lock_path(run_dir), make_parents=True):
         doc = read_overrides(run_dir)
         if doc is None:
             return False

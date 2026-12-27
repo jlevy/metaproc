@@ -19,6 +19,7 @@ split-brain.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -29,18 +30,15 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from types import TracebackType
 from typing import Self
 
 from frontmatter_format import from_yaml_string, read_yaml_file, to_yaml_string
 from strif import atomic_write_text
+from xflock import LockTimeoutError, xflock
 
 from metaproc.errors import CLIError
 from metaproc.io._lock_fs import probe_fs_now
-from metaproc.io.mkdir_lock import (
-    MkdirLockLease,
-    MkdirLockTimeoutError,
-    acquire_mkdir_lock,
-)
 from metaproc.io.process_liveness import (
     current_process_identity,
     parse_float,
@@ -418,16 +416,22 @@ def _read_lease_mapping_strict(
 
 
 class _LeaseWriteLock:
-    """Serialize lease mutations across hosts using the shared hardened mkdir lock.
+    """Serialize lease mutations across hosts with ``xflock.xflock``.
 
     *lock_path* takes the lock by another name for the same directory, such as
-    ``/proc/self/fd/<fd>/...``; errors still name the run's own lock path.
+    ``/proc/self/fd/<fd>/...``; errors still name the run's own lock path. A timeout
+    becomes a :class:`LeaseLockTimeoutError` that names xflock's ``holder_state``.
+    Teardown is xflock's: after a normal exit, a release failure raises ``OSError``
+    (or ``ForeignEntriesLeftoverError``) and a lost lock raises ``LockLostError``,
+    since a takeover and a heartbeat could then have interleaved their
+    read-check-write of the lease file; when the body raised, xflock logs the
+    release problem and the body's exception propagates.
     """
 
     def __init__(self, run_dir: Path, *, lock_path: Path | None = None) -> None:
         self._shown = _lease_lock_path(run_dir)
         self._path = self._shown if lock_path is None else lock_path
-        self._lease: MkdirLockLease | None = None
+        self._held = contextlib.ExitStack()
 
     @property
     def lock_path(self) -> Path:
@@ -435,13 +439,20 @@ class _LeaseWriteLock:
 
     def __enter__(self) -> Self:
         try:
-            self._lease = acquire_mkdir_lock(
-                self._path,
-                timeout=LEASE_LOCK_TIMEOUT_S,
-                poll_interval=LEASE_LOCK_RETRY_S,
+            self._held.enter_context(
+                xflock(
+                    self._path,
+                    timeout=LEASE_LOCK_TIMEOUT_S,
+                    poll_interval=LEASE_LOCK_RETRY_S,
+                    make_parents=True,
+                )
             )
-        except MkdirLockTimeoutError as exc:
-            msg = f"Timed out waiting for lease lock {self._shown}: {self._describe(exc)}"
+        except LockTimeoutError as exc:
+            # The CLIError drops xflock's attributes, so the message keeps its holder state.
+            msg = (
+                f"Timed out waiting for lease lock {self._shown} "
+                f"(holder_state={exc.holder_state}): {self._describe(exc)}"
+            )
             raise LeaseLockTimeoutError(msg) from exc
         return self
 
@@ -449,19 +460,13 @@ class _LeaseWriteLock:
         """Return *exc*'s text, naming the run's own lock path where it names the alias."""
         return str(exc).replace(str(self._path), str(self._shown))
 
-    def __exit__(self, *exc: object) -> None:
-        if self._lease is None:
-            return
-        try:
-            self._lease.release()
-        except OSError:
-            log.warning(
-                "Failed to release orchestrator lease mutation lock %s",
-                self._path,
-                exc_info=True,
-            )
-        finally:
-            self._lease = None
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._held.__exit__(exc_type, exc, tb)
 
 
 def _owns_current_lease(path: Path, lease: dict[str, object]) -> bool:

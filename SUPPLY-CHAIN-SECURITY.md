@@ -49,7 +49,27 @@ Each exception is still audited: an entry below records the release it was revie
 against and what changed, and a version bump requires a fresh review, not an edited
 version number.
 
-Seven exact first-party releases are exempt from the ordinary cool-off for this release:
+Eight exact first-party releases are exempt from the ordinary cool-off for this release:
+
+- `xflock==0.1.0`, adopted with the owner’s explicit first-party cool-off exemption on
+  2026-12-27. Standalone MIT-licensed library from the
+  [`jlevy/xflock`](https://github.com/jlevy/xflock/tree/v0.1.0) repository (tag
+  `v0.1.0`, commit `f50bd1aef56cc1272f33a458e298954d9306f37a`), Python `>=3.11,<4.0`
+  floor, zero runtime dependencies, and zero installation hooks.
+  Both PyPI artifacts (uploaded `2026-12-27T20:49:34Z`–`20:49:35Z`) are non-yanked and
+  match the SHA-256 digests in the GitHub release’s `release-manifest.json`: wheel
+  `xflock-0.1.0-py3-none-any.whl`
+  (`66b6403e6ad7c1c03e463e18bb0629ac2ee808bf4a27f7776783747c40715b83`) and sdist
+  `xflock-0.1.0.tar.gz`
+  (`498dc38fb37c34b50a0aaee5144b344efc1bf3e3e11c827a390cac07e8a08925`). It provides the
+  `xflock f01` cross-platform directory mutex replacing `metaproc.io.mkdir_lock`: staged
+  `owner-<token>.json` published in one atomic `os.rename` with `fsync=True` by default,
+  persistent `.<name>.locktmp/` sidecar directory, dotfile lock support, token-bound
+  retirement without tombstones or hazard guards, fail-closed proven-dead-only local
+  reclaim (with verified-local earlier-boot checks and a 60-second boot-time margin),
+  structured `LockTimeoutError.holder_state`, `LockLostError` and
+  `ForeignEntriesLeftoverError`, and Linux FUSE mount refusal (`ENOTSUP`). Relocking
+  adds only `xflock==0.1.0` with zero transitive changes;
 
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
   on 2026-10-25. Reviewed against `0.8.0`: same MIT license, `jlevy/softschema` source
@@ -65,6 +85,7 @@ Seven exact first-party releases are exempt from the ordinary cool-off for this 
   The 0.9.1 patch restricts native parsing to the checked clib implementation, fixes
   `doctor` runner suggestions and excludes ruamel.yaml `0.19.0`; the lock keeps
   `0.19.1`. The validation-result API and bundled schemas are unchanged;
+
 - `frontmatter-format==0.5.1`, adopted under the same owner exemption in the
   compatibility series required by Softschema 0.9.1. Reviewed against `0.4.0`: same MIT
   license, `jlevy/frontmatter-format` source repository, Python `>=3.10,<4.0` floor, and
@@ -81,6 +102,7 @@ Seven exact first-party releases are exempt from the ordinary cool-off for this 
   and
   [frontmatter-format](https://github.com/jlevy/frontmatter-format/tree/a9e062a1859dc4ad2a68cc8343ca3b8a6c40ca4c/src/frontmatter_format)
   release sources. Only these two package ceilings advance;
+
 - `metabrowser==0.9.1`, the current release, used by the development and plugin test
   group and by the optional `browser` extra.
   Reviewed against `0.1.0`, the release it replaces here: same AGPL-3.0-or-later license
@@ -94,14 +116,17 @@ Seven exact first-party releases are exempt from the ordinary cool-off for this 
   correctness fixes — lazy plugin-view binding and schema-4 folder-rollup identity —
   with no license, source-repository, or dependency change and no Metaproc runtime or
   compatibility-layer change of its own;
+
 - `kpress==0.3.5`, the current release, pinned exactly by `metabrowser==0.9.1` and so
   adopted with it rather than chosen separately.
   Reviewed as a compatible first-party maintenance update: same source repository and
   license, and no added dependencies;
+
 - `flowmark-rs==0.3.2`, used to format and verify Markdown.
   This first-party release was reviewed against `0.3.1`; its formatting output is
   unchanged, while its skill, publishing, and Markdown-parser configuration are more
   reliable;
+
 - `get-tbd==0.8.1`, the current release of the issue-tracking and agent-integration CLI,
   adopted inside the cool-off as a first-party release.
   Reviewed against the `0.8.0` recorded here previously: same MIT license, same
@@ -115,6 +140,7 @@ Seven exact first-party releases are exempt from the ordinary cool-off for this 
   The 0.8.0 entry this replaces recorded the f07-to-f08 format migration and the first
   release of the `agent-session-bootstrap` guideline that generalizes this repository’s
   own toolchain bootstrap; both remain in effect;
+
 - `simple-modern-uv==v0.5.0`, the Copier template this repository is generated from,
   applied inside the cool-off as a first-party release.
   Reviewed against the `v0.4.0` recorded previously in `.copier-answers.yml`: same MIT
@@ -372,10 +398,12 @@ fall back to pure parsing; see
 
 `devtools/check_supply_chain.py` checks only safeguards that span configuration files:
 npm safety settings, exact direct npm specifications, npm registry and integrity data,
-the uv cool-off, matching nvm and fnm versions, agreement between the toolchain
-bootstrap’s pins and their canonical files, both agents running that bootstrap first,
-each agent’s copy of a generated hook script matching its twin, full-SHA action
-references, and trusted publishing controls.
+the uv cool-off, Python lock sources and artifact URLs (PyPI and its file host only,
+apart from an allowed git pin), exact `[build-system]` pins, no
+`extra-build-dependencies` (which uv leaves out of `uv.lock`), matching nvm and fnm
+versions, agreement between the toolchain bootstrap’s pins and their canonical files,
+both agents running that bootstrap first, each agent’s copy of a generated hook script
+matching its twin, full-SHA action references, and trusted publishing controls.
 
 The configuration files own dependency versions, build behavior, lint and type ratchets,
 workflows, and documentation.

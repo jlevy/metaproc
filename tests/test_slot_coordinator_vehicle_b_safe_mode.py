@@ -14,7 +14,7 @@ Coverage:
 - teardown releases the lock so the next V-B acquire on the same
   label proceeds.
 - A second V-B acquire while the first lease is still held times out
-  with a clear MkdirLockTimeoutError.
+  with a clear LockTimeoutError.
 - Materialize-failure releases the lock so the label isn't stuck
   blocked on a half-bootstrapped lease.
 - Different V-B labels do not block each other (lock is per-label).
@@ -22,7 +22,7 @@ Coverage:
 
 from __future__ import annotations
 
-import json
+import logging
 import os
 import platform
 import time
@@ -31,8 +31,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from xflock import LockTimeoutError, acquire_xflock, release_xflock
 
 from metaproc.adapters.base import AuthFailureClassification
+from metaproc.dispatch import slot_coordinator as slot_coordinator_module
 from metaproc.dispatch.credential_pool import (
     ConcurrentModificationError,
     EntryState,
@@ -46,18 +48,7 @@ from metaproc.dispatch.slot_coordinator import (
     SlotCoordinator,
     vehicle_b_label_lock_path,
 )
-from metaproc.io.mkdir_lock import (
-    OWNER_FILE_NAME,
-    MkdirLockTimeoutError,
-    acquire_mkdir_lock,
-    release_mkdir_lock,
-)
-from metaproc.io.process_liveness import (
-    local_boot_id,
-    local_machine_id,
-    local_pidns,
-    local_timens,
-)
+from tests.crashed_lock_holder import crash_lock_holder
 
 
 @dataclass
@@ -216,7 +207,7 @@ class TestVehicleBLockAcquired:
         self, coord: tuple[SlotCoordinator, _InMemoryPool, Path]
     ) -> None:
         # On a V-B acquire, the per-label lock dir must exist on disk
-        # (mkdir_lock represents "held" by directory presence).
+        # (xflock represents "held" by directory presence with owner-<token>.json).
         c, _pool, runs_dir = coord
         lease = c.acquire_slot(
             "claude-code-cli",
@@ -320,7 +311,7 @@ class TestVehicleBLockBlocksParallel:
         self, coord: tuple[SlotCoordinator, _InMemoryPool, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Two items on the same V-B label, first lease still in flight:
-        # second acquire times out with a MkdirLockTimeoutError.
+        # second acquire times out with a LockTimeoutError.
         monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_TIMEOUT_S", "0")
 
         c, _pool, runs_dir = coord
@@ -336,7 +327,7 @@ class TestVehicleBLockBlocksParallel:
         )
         assert l1 is not None
         try:
-            with pytest.raises(MkdirLockTimeoutError, match="V-B safe-mode"):
+            with pytest.raises(LockTimeoutError, match="V-B safe-mode"):
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -410,8 +401,125 @@ class TestVehicleBLockReleasedOnMaterializeFailure:
 
 
 class TestVehicleBLockHardening:
+    @pytest.mark.parametrize("reserved_label", ["con", "aux", "nul", "com1", "lpt9"])
+    def test_windows_reserved_labels_acquire_valid_xflock_paths(self, reserved_label: str) -> None:
+        """XF-NAM-02: operator labels matching Windows device names still get valid lock names."""
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", reserved_label)
+        lease = acquire_xflock(lock_path, timeout=0.0, make_parents=True)
+        try:
+            assert lock_path.is_dir()
+        finally:
+            assert lease.release() is True
+
+    def test_timeout_on_a_lock_without_a_valid_record_does_not_say_wait(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review A6: waiting never frees a lock that xflock will not reclaim."""
+        monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_TIMEOUT_S", "0")
+        c, _pool, runs_dir = coord
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
+        # Debris of an unreleased development build: another format's record.
+        lock_path.mkdir(parents=True)
+        (lock_path / "owner.json").write_text(
+            '{"version": 2, "token": "earlier-format", "pid": 2147483647}', encoding="utf-8"
+        )
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+        with pytest.raises(LockTimeoutError) as exc_info:
+            c.acquire_slot(
+                "claude-code-cli",
+                runs_dir=runs_dir,
+                run_id="r",
+                step="s",
+                item="i1",
+                attempt=0,
+                strategy=strategy,
+            )
+        assert exc_info.value.holder_token is None
+        assert exc_info.value.holder_state == "invalid"
+        msg = str(exc_info.value)
+        assert msg.startswith("V-B safe-mode: ")
+        assert "not a valid" in msg
+        assert "wait" not in msg
+        assert "fan-out-saturated" not in msg
+
+    @pytest.mark.parametrize(
+        ("holder_state", "holder_token", "hint"),
+        [
+            ("running", "tok-running", "busy"),
+            ("contended", None, "busy"),
+            ("unknown", "tok-unknown", "conditional"),
+            ("dead", "tok-dead", None),
+            ("invalid", None, None),
+        ],
+    )
+    def test_fan_out_hint_follows_xflocks_holder_state(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        holder_state: str,
+        holder_token: str | None,
+        hint: str | None,
+    ) -> None:
+        """A busy lock gets the hint; an unknown holder gets it conditionally (Review C1)."""
+        lock_path = tmp_path / "label.lock"
+        xflock_message = f"could not acquire lock {lock_path} within 0s (xflock's diagnosis)"
+
+        def time_out(*_args: object, **_kwargs: object) -> None:
+            raise LockTimeoutError(
+                xflock_message,
+                lock_path=lock_path,
+                holder_token=holder_token,
+                holder_state=holder_state,  # pyright: ignore[reportArgumentType]
+            )
+
+        monkeypatch.setattr(slot_coordinator_module, "acquire_xflock", time_out)
+        with pytest.raises(LockTimeoutError) as exc_info:
+            slot_coordinator_module._acquire_vehicle_b_label_lock(lock_path)  # pyright: ignore[reportPrivateUsage]
+        err = exc_info.value
+        assert (err.lock_path, err.holder_token, err.holder_state) == (
+            lock_path,
+            holder_token,
+            holder_state,
+        )
+        assert str(err).startswith(f"V-B safe-mode: {xflock_message}")
+        assert ("fan-out-saturated: wait" in str(err)) is (hint is not None)
+        assert ("The lock is busy" in str(err)) is (hint == "busy")
+        assert ("If the holder named above is a live dispatch" in str(err)) is (
+            hint == "conditional"
+        )
+
+    def test_teardown_logs_foreign_entries_leftover_without_raising(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        c, _pool, runs_dir = coord
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+        lease = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i1",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease is not None and lease.label_lock_path is not None
+        (lease.label_lock_path / ".DS_Store").write_text("finder", encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="metaproc.dispatch.slot_coordinator"):
+            c.teardown(lease, failure=None)
+        assert any(
+            "released per-label lock" in r.getMessage() and ".DS_Store" in r.getMessage()
+            for r in caplog.records
+        )
+        assert not list(lease.label_lock_path.glob("owner-*.json"))
+
     def test_displaced_lease_teardown_cannot_release_successor_lock(
-        self, coord: tuple[SlotCoordinator, _InMemoryPool, Path]
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         c, _pool, runs_dir = coord
         strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
@@ -428,12 +536,15 @@ class TestVehicleBLockHardening:
         assert lease1.label_lock_path is not None
         assert lease1.label_lock_lease is not None
 
-        # Simulate eviction and replacement by another holder on the same lock path.
-        assert release_mkdir_lock(lease1.label_lock_path) is True
-        successor = acquire_mkdir_lock(lease1.label_lock_path, timeout=0.1)
+        # An operator releases the lock by token and another holder takes it.
+        token = lease1.label_lock_lease.token
+        assert release_xflock(lease1.label_lock_path, token=token) is True
+        successor = acquire_xflock(lease1.label_lock_path, timeout=0.1)
         try:
-            c.teardown(lease1, failure=None)
+            with caplog.at_level(logging.WARNING, logger="metaproc.dispatch.slot_coordinator"):
+                c.teardown(lease1, failure=None)
             assert lease1.label_lock_path.is_dir(), "teardown deleted successor's V-B lock"
+            assert any("no longer held at release" in r.getMessage() for r in caplog.records)
         finally:
             assert successor.release() is True
 
@@ -460,7 +571,7 @@ class TestVehicleBLockHardening:
             # Backdate lock dir by 30 minutes (> old 600s stale_after): live holder must stay locked.
             old = time.time() - 1800
             os.utime(lease1.label_lock_path, (old, old))
-            with pytest.raises(MkdirLockTimeoutError, match="V-B safe-mode"):
+            with pytest.raises(LockTimeoutError, match="V-B safe-mode"):
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -475,23 +586,7 @@ class TestVehicleBLockHardening:
 
         # Dead same-host owner IS reclaimed immediately under fail-closed reclaim_dead=True.
         lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
-        lock_path.mkdir(parents=True)
-        (lock_path / OWNER_FILE_NAME).write_text(
-            json.dumps(
-                {
-                    "version": 2,
-                    "token": "dead-vb-owner",
-                    "host": platform.node(),
-                    "boot_id": local_boot_id(),
-                    "machine_id": local_machine_id(),
-                    "pidns": local_pidns(),
-                    "timens": local_timens(),
-                    "pid": 2147483647,
-                    "create_time": 1.0,
-                }
-            ),
-            encoding="utf-8",
-        )
+        crash_lock_holder(lock_path)
         lease2 = c.acquire_slot(
             "claude-code-cli",
             runs_dir=runs_dir,
@@ -524,7 +619,7 @@ class TestVehicleBLockHardening:
         )
         assert lease1 is not None
         try:
-            with pytest.raises(MkdirLockTimeoutError) as exc_info:
+            with pytest.raises(LockTimeoutError) as exc_info:
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -537,8 +632,11 @@ class TestVehicleBLockHardening:
             msg = str(exc_info.value)
             assert "V-B safe-mode:" in msg
             assert f"pid={os.getpid()}" in msg
-            assert f"host={platform.node()}" in msg
+            assert f"host={platform.node()!r}" in msg
             assert "token=" in msg
+            assert exc_info.value.holder_state == "running"
+            assert "The lock is busy, so the adapter and label combination" in msg
+            assert "fan-out-saturated: wait" in msg
         finally:
             c.teardown(lease1, failure=None)
 

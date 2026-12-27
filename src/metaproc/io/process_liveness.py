@@ -6,9 +6,10 @@ cannot see is confirmed with ``os.kill(pid, 0)``, because ``/proc`` can hide ano
 user's live process (``hidepid=2``). Windows never uses ``os.kill(pid, 0)``: CPython
 maps signal ``0`` to ``CTRL_C_EVENT`` there.
 
-The rule is the one strif's ``dir_lock`` applies to lock owners (``mkdir_lock/v1.0``,
-rule 6 of its reference), so locks, orchestrator leases, and host slots judge one
-owner the same way:
+The rule mirrors the scoped process-liveness contract used by ``xflock``
+(``xflock f01``) for directory locks (where ``xflock`` additionally requires a
+verified local-only filesystem and a 60-second boot-time margin for earlier-boot
+reclaim):
 
 - **Current boot.** A record is judged by PID and start time only when its host
   name, machine id, boot id, Linux PID namespace, and Linux time namespace all
@@ -35,7 +36,7 @@ records and platforms that have no clock-independent value.
 
 The machine id is never recorded raw (``machine-id(5)`` asks applications not to
 expose it): records hold the first 32 hex digits of HMAC-SHA256 keyed by the
-platform identifier, the same derivation as strif's ``dir_lock``.
+platform identifier, the same derivation as ``xflock`` (``XF-JSN-05``).
 
 Records written by metaproc v0.7.0 carry none of the scope fields. Callers probe
 them leniently (``require_*=False``), as v0.7.0 did, by PID and wall-clock start time.
@@ -87,9 +88,10 @@ _LINUX_TIMENS_PATH = "/proc/self/ns/time"
 _LINUX_SELF_STATUS_PATH = "/proc/self/status"
 # The recorded machine id: an application-specific keyed hash of the platform's machine
 # identifier, never the identifier itself (the construction of systemd's
-# sd_id128_get_machine_app_specific). The key and message are strif's `dir_lock` ones, so
-# a lease, a slot, and a strif lock written on one machine record the same value.
-_MACHINE_ID_HMAC_MESSAGE = b"strif.mkdir_lock/v1.0 machine_id"
+# sd_id128_get_machine_app_specific). The key and message match xflock's XF-JSN-05
+# derivation, so a lease, a slot, and an xflock lock written on one machine record the
+# same value.
+_MACHINE_ID_HMAC_MESSAGE = b"xflock machine_id"
 _MACHINE_ID_HEX_CHARS = 32
 _WIN_MACHINE_GUID_KEY = r"SOFTWARE\Microsoft\Cryptography"
 
@@ -193,7 +195,7 @@ def local_boot_id() -> str | None:
 def _detect_macos_host_uuid() -> bytes | None:
     """Read the hardware UUID (``IOPlatformUUID``) with ``gethostuuid(3)``, or ``None``.
 
-    Returned as strif does: the uppercase hyphenated UUID, ASCII-encoded.
+    Returned as xflock does: the uppercase hyphenated UUID, ASCII-encoded.
     """
     ctypes = _import_ctypes()
     if ctypes is None:
@@ -244,7 +246,7 @@ def _platform_machine_id() -> bytes | None:
 def _detect_windows_machine_guid() -> bytes | None:
     """Read ``MachineGuid`` from the 64-bit registry view, UTF-8 encoded, or ``None``.
 
-    metaproc does not support Windows; this keeps the derivation identical to strif's on
+    metaproc does not support Windows; this keeps the derivation identical to xflock's on
     every platform, so the two record the same machine id.
     """
     if sys.platform != "win32":
@@ -266,8 +268,8 @@ def hash_machine_id(platform_id: bytes) -> str:
     """Return the recorded machine id for a platform identifier.
 
     The first 32 hex digits of HMAC-SHA256 keyed by *platform_id* over
-    ``strif.mkdir_lock/v1.0 machine_id``: equal identifiers give equal values, and the
-    value does not reveal the identifier.
+    ``xflock machine_id`` (``xflock f01`` ``XF-JSN-05``): equal identifiers give equal
+    values, and the value does not reveal the identifier.
     """
     digest = hmac.digest(platform_id, _MACHINE_ID_HMAC_MESSAGE, hashlib.sha256)
     return digest.hex()[:_MACHINE_ID_HEX_CHARS]

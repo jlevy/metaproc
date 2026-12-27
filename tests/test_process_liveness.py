@@ -20,13 +20,14 @@ def test_linux_unknown_pidns_on_both_sides_returns_none_without_probing_pid(
     def fail_if_probed(*_args: object, **_kwargs: object) -> bool:
         nonlocal probe_called
         probe_called = True
-        raise AssertionError("is_local_pid_alive must not be called when Linux pidns is unknown")
+        raise AssertionError("probe_local_pid must not be called when Linux pidns is unknown")
 
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(pl, "procfs_is_own_pidns", lambda: True)
     monkeypatch.setattr(pl, "local_boot_id", lambda: "boot-uuid-linux")
     monkeypatch.setattr(pl, "local_machine_id", lambda: None)
     monkeypatch.setattr(pl, "local_pidns", lambda: None)
-    monkeypatch.setattr(pl, "is_local_pid_alive", fail_if_probed)
+    monkeypatch.setattr(pl, "probe_local_pid", fail_if_probed)
 
     assert (
         pl.probe_process_liveness(
@@ -44,7 +45,7 @@ def test_linux_unknown_pidns_on_both_sides_returns_none_without_probing_pid(
     assert probe_called is False
 
     # Legacy v1 callers passing require_pidns=False still probe local PID.
-    monkeypatch.setattr(pl, "is_local_pid_alive", lambda _pid, **_kw: False)
+    monkeypatch.setattr(pl, "probe_local_pid", lambda _pid, **_kw: False)
     assert (
         pl.probe_process_liveness(
             pid=2147483647,

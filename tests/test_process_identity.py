@@ -594,29 +594,26 @@ def test_reader_in_another_time_namespace_never_takes_a_live_lease(tmp_path: Pat
         holder.wait()
 
 
-# The two test vectors of strif's `docs/mkdir-lock-reference.md` (`machine_id`
+# The two normative test vectors of xflock f01 (`XF-JSN-05`, `machine_id`
 # derivation): a Linux machine id and a macOS hardware UUID.
-_STRIF_MACHINE_ID_VECTORS = [
-    (b"0123456789abcdef0123456789abcdef", "5a9a182042c56695cf713a69f79b8cd2"),
-    (b"B5C3A1E2-7F4D-4E21-9A6B-3C8D2E1F0A9B", "fd8f00f2013789e0b3f44fe997729a41"),
+_XFLOCK_MACHINE_ID_VECTORS = [
+    (b"0123456789abcdef0123456789abcdef", "d37febb2c74b26b885fd490fa98c892c"),
+    (b"B5C3A1E2-7F4D-4E21-9A6B-3C8D2E1F0A9B", "06358b6c00942a1718357409d607daa1"),
 ]
 
 
-@pytest.mark.parametrize(("raw", "expected"), _STRIF_MACHINE_ID_VECTORS)
-def test_machine_id_matches_strif_test_vectors(raw: bytes, expected: str) -> None:
-    """Review E7: the recorded machine id is strif's derivation, bit for bit."""
+@pytest.mark.parametrize(("raw", "expected"), _XFLOCK_MACHINE_ID_VECTORS)
+def test_machine_id_matches_xflock_test_vectors(raw: bytes, expected: str) -> None:
+    """The recorded machine id matches xflock f01 XF-JSN-05, bit for bit."""
     assert hash_machine_id(raw) == expected
-    assert (
-        hmac.new(raw, b"strif.mkdir_lock/v1.0 machine_id", hashlib.sha256).hexdigest()[:32]
-        == expected
-    )
+    assert hmac.new(raw, b"xflock machine_id", hashlib.sha256).hexdigest()[:32] == expected
 
 
 def test_machine_id_is_a_keyed_hash_never_the_raw_identifier(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Review E7: records hold strif's HMAC-derived machine id, never the identifier."""
-    raw, expected = _STRIF_MACHINE_ID_VECTORS[0]
+    """Records hold xflock's HMAC-derived machine id, never the raw identifier."""
+    raw, expected = _XFLOCK_MACHINE_ID_VECTORS[0]
     assert hash_machine_id(raw) == expected
     assert expected != raw.decode()
 

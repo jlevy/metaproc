@@ -105,7 +105,15 @@ def test_workspace_settings_refuse_file_created_during_publication(
             {}, {"native_settings_scope": "workspace", "working_directory": str(tmp_path)}
         )
     assert settings_path.read_text(encoding="utf-8") == original
-    assert sorted(path.name for path in settings_path.parent.iterdir()) == ["settings.json"]
+    assert sorted(p.name for p in settings_path.parent.iterdir() if p.is_file()) == [
+        "settings.json"
+    ]
+    sidecar = settings_path.parent / "..metaproc-settings.lock.locktmp"
+    assert sorted(p.name for p in settings_path.parent.iterdir()) == [
+        sidecar.name,
+        "settings.json",
+    ]
+    assert sidecar.is_dir() and list(sidecar.iterdir()) == []
 
 
 # What v0.6.1 wrote for a workspace-scope step whose native_settings set `tools.core`,

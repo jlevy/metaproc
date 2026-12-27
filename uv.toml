@@ -13,3 +13,6 @@ metabrowser = "2026-09-01T21:49:00Z"
 # softschema 0.9.1 is an audited first-party patch. It requires frontmatter-format
 # 0.5.1 and restricts native parsing to the checked ruamel.yaml.clib implementation.
 softschema = "2026-10-26T06:55:00Z"
+# xflock 0.1.0 is an audited first-party release providing the standalone xflock f01
+# cross-platform directory mutex that replaces metaproc.io.mkdir_lock.
+xflock = "2026-12-27T21:00:00Z"

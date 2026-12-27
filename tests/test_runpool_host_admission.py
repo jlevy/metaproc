@@ -2072,9 +2072,9 @@ def test_live_guard_survives_a_boot_time_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Review D5: a guard records start ticks, so a btime step keeps its writer alive."""
+    _start_ticks_required()
     import psutil._pslinux as pslinux  # noqa: PLC0415 -- Linux-only psutil backend
 
-    _start_ticks_required()
     namespace_dir, slot_dir = _guard_namespace(tmp_path)
     guard_path = ha._publish_slot_reclaim_guard(slot_dir, "tok-live-guard")
     guard = json.loads(guard_path.read_text(encoding="utf-8"))

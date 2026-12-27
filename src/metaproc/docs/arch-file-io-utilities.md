@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: File I/O Utilities (`metaproc.io`)
 
-**Date:** 2026-07-26 (last updated 2026-12-14) **Status:** Approved
+**Date:** 2026-07-26 (last updated 2026-12-27) **Status:** Approved
 
 `metaproc.io` is the curated public import surface for downstream callers and shared
 internal use. Every helper documented here is importable directly from `metaproc.io`:
@@ -63,9 +63,8 @@ renderer are local implementations.
 | `TemplateRenderError` | `metaproc.io.templating` | Error raised for missing or unused strict template values |
 
 Typed envelope helpers (`load_frontmatter_typed`, `load_yaml_typed`), scoped process
-liveness (`metaproc.io.process_liveness`), directory-backed locking
-(`metaproc.io.mkdir_lock`), and state-file helpers in `metaproc.io.state_io`,
-`metaproc.io.dispatch_manifest`, `metaproc.io.claimed_items`,
+liveness (`metaproc.io.process_liveness`), and state-file helpers in
+`metaproc.io.state_io`, `metaproc.io.dispatch_manifest`, `metaproc.io.claimed_items`,
 `metaproc.io.orchestrator_lease`, `metaproc.io.overrides` stay on their submodules.
 Callers that need those specialized contracts import them directly from their owning
 module.
@@ -88,7 +87,7 @@ module.
 | Write a credential or any owner-only file | `metaproc.io.write_secret_text(path, text)` |
 | Copy a file or tree into a published location | `metaproc.io.copyfile_atomic` / `copytree_atomic` |
 | Private scratch file with no published destination | `metaproc.io.temp_output_file()` |
-| Create-only claim (lock, lease, slot) | `metaproc.io.mkdir_lock.acquire_mkdir_lock` |
+| Exclusive cross-process lock | `xflock.xflock` (see [Directory Locks](#directory-locks)) |
 | Scoped cross-host process liveness probe | `metaproc.io.process_liveness.probe_process_liveness` |
 | Iterate JSONL records as dicts (plain or compressed) | `metaproc.io.iter_jsonl_objects(path)` |
 | Iterate JSONL with line numbers (plain or compressed) | `metaproc.io.iter_jsonl_records(path)` |
@@ -111,7 +110,7 @@ helper expresses each one here.
 | Contract | What a reader may observe | Helper |
 | --- | --- | --- |
 | **Publish, replacement allowed** | No file, the old contents, or the complete new contents | `atomic_write_text`, `atomic_write_bytes`, `atomic_output_file`, `write_yaml_file`, `fmf_write`, `write_secret_text` |
-| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new entry appears in one step | `mkdir_lock.acquire_mkdir_lock` for exclusive directory locks (stages `owner.json`, commits via 1-syscall `os.rename`); no general single-file helper is exported here |
+| **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new entry appears in one step | `xflock.xflock` / `xflock.acquire_xflock` for exclusive directory locks (stages `owner-<token>.json`, publishes it with one `os.rename`); no general single-file helper is exported here |
 | **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `path.open("x")` for files |
 | **Append** | Records accumulate; concurrent writers do not race on the file position | `path.open("a")` |
 | **Live stream** | Output as the producer writes it, incomplete by design | `path.open("w")` handed to a subprocess or a tailing reader |
@@ -126,16 +125,6 @@ Exclusive creation is a separate contract: `open("x")` prevents overwriting an e
 file, but exposes the new name before its contents are written.
 It is suitable for claims whose readers already handle incomplete initialization, not
 for publishing a completed document atomically.
-
-**Directory lock cutover note (`mkdir_lock`):** `acquire_mkdir_lock` stages a populated
-directory containing `owner.json` and commits it to `lock_path` via a single `os.rename`
-syscall.
-Because POSIX `rename(non_empty_dir, empty_dir)` atomically replaces an existing
-**empty** directory, this protocol requires exclusive ownership of `lock_path` and is
-**not rolling-upgrade compatible** with pre-v2 processes that still acquire locks via
-bare `os.mkdir(lock_path)`. Drain or cut over workers together when upgrading
-shared-filesystem deployments (such as NFS or Filestore) rather than running pre-v2 and
-v2 `metaproc` binaries concurrently against the same lock directories.
 
 Routing an append or a live stream through replacement **weakens** it.
 An append forced through replace-the-whole-file has to read and rewrite the file, which
@@ -178,6 +167,131 @@ Do not pass `backup_suffix` for anything a reader polls.
 Strif moves the old destination to the backup before installing the new one, so the
 destination is briefly absent, and `status.yaml`, `process-status.yaml`,
 `runpool-status.yaml`, the orchestrator lease and the kill sentinel are all polled.
+
+## Directory Locks
+
+Metaproc’s cross-process locks use
+[`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0) (`xflock f01`), imported
+directly from `xflock` at each call site; Metaproc keeps no lock wrapper module.
+An acquire stages `.<name>.locktmp/stage-<token>/owner-<token>.json` (format `f01`,
+naming the holder’s token, host, PID, boot, namespaces, start, and a keyed hash of its
+machine ID), flushes it (`fsync=True` by default), and publishes it to `lock_path` in
+one atomic `os.rename`. A release or dead-owner reclaim retires only
+`owner-<token>.json` into `.<name>.locktmp/retire-<attempt_id>.json` (or unlinks it in
+place when the disk is full), removes the empty lock directory, and unlinks the receipt.
+One empty hidden sidecar directory, `.<name>.locktmp/` (for a dotfile lock such as
+`.overrides.lock`, `..overrides.lock.locktmp/`), remains next to each lock path for
+good; Metaproc uses a fixed set of lock names so sidecar directories stay bounded.
+See the
+[`xflock` reference](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md)
+and
+[`xflock f01` specification](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-spec.md)
+for the wire format, sidecar tradeoffs, liveness rules, filesystem support, and operator
+recovery.
+
+| Lock | Location | Parent created on demand | Wait before `LockTimeoutError` |
+| --- | --- | --- | --- |
+| Local credential pool | `.credentials.lock` beside `~/.metaproc/credentials.json` | yes | 30 s |
+| Vehicle B label | `~/.metaproc/auth-pool/locks/<adapter>/<label>.lock`, or under `METAPROC_AUTH_POOL_LOCK_DIR` | yes | 300 s, or `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` |
+| Run overrides | `<run>/.state/.overrides.lock` | yes | 30 s |
+| Orchestrator lease mutation | `<run>/.state/orchestrator-lease.lock` | yes | 5 s |
+| Fan-out claims | `<run>/.state/steps/<step>/.claim.lock` | yes | 90 s |
+| Resume checkpoint | `<run>/.state/retry_later.yaml.lock` | no: a removed run is skipped | none: a held checkpoint is skipped until the next scan |
+| Gemini workspace settings | `<workspace>/.gemini/.metaproc-settings.lock` | no: created just before | 30 s |
+
+The processes that share a lock location must run as one user, or as one group as
+`xflock` describes (umask `002` on a setgid, non-sticky parent; see
+[Operational Boundaries](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md#operational-boundaries)),
+and nothing else may write there: a lock directory’s contents decide what a waiter
+reclaims and what an operator releases.
+
+A holder proven dead on this machine (matching host name and keyed machine ID) and in
+the same PID and time namespace is reclaimed automatically—either in the current boot,
+or in an earlier boot on macOS and Linux’s initial PID namespace (`pid:[4026531836]`)
+**only when** the lock resides on a verified local-only filesystem and its token’s UTC
+timestamp strictly precedes this boot time minus 60 seconds (see
+[Fail-Closed Local Scope](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md#fail-closed-local-scope-and-intentional-omissions-in-f01)
+and
+[Conservative Process Liveness Contract](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-spec.md#4-conservative-process-liveness-contract)).
+**Containers and WSL2 distributions never reclaim across a reboot or restart**, and
+`xflock f01` deliberately omits synthetic instance IDs and age-based lease expiry: a
+lock stranded by a container restart, a host reboot under a container or WSL2, a reboot
+on a shared or network mount, a remote host crash, or a Linux SMB mount stays held until
+an operator releases it by token.
+Within one PID namespace and boot, dead local holders are reclaimed as usual.
+On Linux, `xflock` refuses FUSE mounts (`gcsfuse`, `s3fs`, `rclone mount`, `sshfs`,
+`virtiofs`, `fuse-overlayfs`) with `ENOTSUP`; macOS FUSE mounts are likewise unsupported
+without automatic runtime refusal.
+On Linux SMB mounts, locking and releasing work without automatic dead-owner reclaim
+(`holder_state == "contended"` on timeout); see
+[Supported, Planned, and Unsupported Filesystems](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md#supported-planned-and-unsupported-filesystems).
+
+Anything else fails closed: a waiter times out with `LockTimeoutError`, whose message
+and `holder_token` name the holder, and whose `holder_state` reports what `xflock`
+found: `running` or `contended` (the lock is busy), `unknown` (the holder could not be
+proven dead: it may still be working elsewhere, or be gone), `dead` (proven dead but not
+reclaimed, which a retry usually fixes), or `invalid` (corrupt, unsupported format, or
+foreign entries). A timeout bounds one wait and never expires a lock (see
+[Performance, Durability, and Timeouts](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md#performance-durability-and-timeouts)).
+When a `with xflock(...)` block exits normally and the lock was released or reclaimed
+externally, it raises `LockLostError`, because the critical section may not have been
+exclusive; if ownership retired cleanly but foreign entries (such as `.DS_Store`)
+blocked removing `<lock>`, it raises `ForeignEntriesLeftoverError` (an `OSError`) naming
+the leftovers; other release failures raise `OSError`. The Vehicle B label lock and
+`metaproc resume-daemon` release outside a `with` block and log those cases instead, so
+teardown and the daemon’s next scan still run.
+
+**Recovering a lock whose holder cannot be proven dead** (a holder on another host, a
+preempted VM, a restarted container, or a Linux SMB mount): take the holder’s token from
+the timeout message (`holder_token`), or, without one, read it once from
+`<lock>/owner-<token>.json` (on a Linux SMB mount, inspect the lock on the server or
+after stopping waiting processes, never from a contending Linux SMB client).
+Confirm that the holder process that token names is gone, then call
+`xflock.release_xflock(lock_path, token=token)` with that token—never with one read
+again at release time.
+From a shell, run the release from a directory only you can write, and pass the lock
+path and the token as arguments, never inside the Python code: whoever can write the
+lock’s directory chooses what `owner-<token>.json` holds and can plant files beside it.
+`--no-config` keeps uv from reading a `uv.toml` or `.python-version` from the working
+directory or its parents, and `python -I` keeps Python from importing modules from it.
+No flag stops uv from running a `.venv/bin/python` that it finds in the working
+directory or a parent, which is why the block starts with `cd ~`.
+
+```bash
+cd ~    # run this from a directory only you can write, never from the lock's directory
+LOCK='<absolute lock path>'
+TOKEN='<holder_token from the timeout message>'
+# Without a timeout message, read the token once from "$LOCK"/owner-*.json before checking the holder:
+# TOKEN=$(python3 -I -c 'import json, pathlib, sys; p = [f for f in pathlib.Path(sys.argv[1]).glob("owner-*.json") if not f.is_symlink() and f.is_file()]; assert len(p) == 1, p; print(json.loads(p[0].read_text(encoding="utf-8"))["token"])' "$LOCK")
+# Confirm that the holder this token names is gone, then:
+uv run --no-config --no-project --with 'xflock==0.1.0' python -I -c \
+  'import sys, xflock; print(xflock.release_xflock(sys.argv[1], token=sys.argv[2]))' \
+  "$LOCK" "$TOKEN"
+```
+
+If `UV_EXCLUDE_NEWER` is exported in your shell while `xflock==0.1.0` is within its
+14-day cool-off window, pass `--exclude-newer-package 'xflock=2026-12-27T21:00:00Z'` to
+`uv run`. The command prints `True` once the lock is released.
+If the lock changed hands since you took the token, it prints `False` and changes
+nothing, so look again; a malformed token raises `ValueError`; foreign entries left
+inside `<lock>` after retirement raise `ForeignEntriesLeftoverError` naming the entries
+to remove. Never `rm -r` a lock directory: an empty directory at a lock path is replaced
+by the next acquirer, and a directory that changed hands after you looked is a
+successor’s lock.
+
+**Upgrading from v0.7.0 is not rolling.** Metaproc v0.7.0 and earlier hold a lock as a
+bare empty directory, and the two formats do not exclude each other: on POSIX an
+upgraded process takes a live v0.7.0 holder’s empty directory at once, and a v0.7.0
+process waiting on a new-format lock older than 60 seconds cannot remove it and
+busy-spins, even past its own timeout.
+Stop every Metaproc process that shares any location above (orchestrators, workers, and
+`metaproc resume-daemon`, on every host that mounts the directory), then upgrade them
+together. An empty lock directory left by v0.7.0 needs no cleanup: the next acquire
+replaces it. A lock directory holding anything other than a valid `owner-<token>.json`
+(such as `owner.json`, `.owner/`, or `lock_info.json` from unreleased development
+builds) is never reclaimed or pruned automatically; while no Metaproc process is
+running, remove it together with any `.<name>.locktmp/`, `.<name>.stage-*`,
+`.<name>.stale-*`, `.<name>.clean-*`, or `.<name>.guard-*` entries beside it.
 
 ## Compressed Artifacts
 
@@ -285,6 +399,10 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif)
+- [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0), its
+  [reference](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md), and
+  its
+  [`xflock f01` specification](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-spec.md)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

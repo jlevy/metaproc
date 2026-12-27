@@ -35,16 +35,20 @@ development series.
 ### Changed
 
 - **Leases, host slots and directory locks reclaim an owner only when it is proven
-  dead.** One rule, the one strif’s `mkdir_lock` applies, judges every owner: by PID and
-  recorded start (clock ticks on Linux, so a wall-clock step never makes a live owner
-  look dead) when the record names this host, machine id, boot, PID namespace and time
-  namespace, and as dead without a probe after a reboot of the same machine in its
-  initial PID namespace (a lease from an earlier boot is still taken over only once its
-  heartbeat has expired).
+  dead.** Host slots, orchestrator leases, and directory locks share the scoped liveness
+  model and `machine_id` derivation of `xflock` (`xflock f01`): by PID and recorded
+  start (clock ticks on Linux, so a wall-clock step never makes a live owner look dead)
+  when the record names this host, machine id, boot, PID namespace and time namespace,
+  and as dead without a probe after a reboot of the same machine in its initial PID
+  namespace (`xflock` additionally gates earlier-boot reclaim on a verified local-only
+  filesystem and a 60-second boot-time margin, and a lease from an earlier boot is still
+  taken over only once its heartbeat has expired).
   Any other owner is unknown and is never reclaimed automatically: a slot or lock left
   on another host, in a container, or by an unreadable record stays until an operator
-  removes it (see
-  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)),
+  clears it (see
+  [Clearing Stuck Host Slots](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-host-slots)
+  and
+  [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)),
   and an orchestrator lease is taken over once its heartbeat expires.
   Machines that share a run, lock or slot directory must not share both a host name and
   a machine id; give cloned machines their own `/etc/machine-id`. `metaproc kill`
@@ -56,6 +60,44 @@ development series.
   output gives `null` for `owner_alive` or `child_alive` that cannot be judged.
   An orchestrator that loses its lease to another process stops instead of writing over
   the new owner’s run status.
+- **Directory locks now come from `xflock`, and upgrading from v0.7.0 is not rolling.**
+  Metaproc’s own lock module, `metaproc.io.mkdir_lock`, is removed; import `xflock`,
+  `acquire_xflock`, `release_xflock`, `XfLock`, `LockTimeoutError`, `LockLostError`, and
+  `ForeignEntriesLeftoverError` from
+  [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0) (`>=0.1.0`) instead.
+  A held lock is now a directory holding `owner-<token>.json` (`xflock f01`, flushed
+  with `fsync=True` by default) with one persistent empty hidden sidecar directory
+  `.<name>.locktmp/` beside it, where v0.7.0 held a bare empty directory.
+  The two formats do not exclude each other: an upgraded process takes a live v0.7.0
+  lock at once, and a v0.7.0 process waiting on a new lock older than 60 seconds
+  busy-spins past its own timeout.
+  Stop every Metaproc process that shares a run directory, `~/.metaproc/auth-pool/locks`
+  (or `METAPROC_AUTH_POOL_LOCK_DIR`), the local credential pool’s directory, or a Gemini
+  workspace `.gemini/` directory, then upgrade them together.
+  Empty lock directories left by v0.7.0 need no cleanup.
+  A lock whose holder cannot be proven dead—such as one held on another host, by a
+  preempted VM, in a restarted container, or on a Linux SMB mount—is released with
+  `xflock.release_xflock(lock_path, token=...)` using the token of the holder you
+  checked (from the timeout error or read once from `<lock>/owner-<token>.json` before
+  the check, never read again at release time);
+  [Clearing Stuck Locks](src/metaproc/docs/metaproc-operator-reference.md#clearing-stuck-locks)
+  gives a shell command that runs it from a directory only you can write.
+  Deployments that ran unreleased development builds may also have `owner.json`,
+  `.owner/`, or `lock_info.json` inside lock directories, and `.<name>.stage-*`,
+  `.<name>.stale-*`, `.<name>.clean-*`, or `.<name>.guard-*` entries beside them;
+  `xflock` never reclaims or prunes these, so remove them while no Metaproc process is
+  running. On Linux, `xflock` refuses FUSE mounts (`gcsfuse`, `s3fs`, `rclone mount`,
+  `sshfs`, `virtiofs`, `fuse-overlayfs`) with `ENOTSUP`. A `with xflock(...)` block
+  whose lock another process released or reclaimed now raises `LockLostError` on normal
+  exit, and leftover foreign entries inside `<lock>` after retirement raise
+  `ForeignEntriesLeftoverError`. A timeout’s `holder_state` says whether the lock is
+  busy (`running`, `contended`), held by a holder that could not be proven dead
+  (`unknown`: busy elsewhere, such as on another host, or stuck), or stuck (`dead`,
+  `invalid`): the Vehicle B fan-out hint now appears for a busy label, and for an
+  `unknown` one on the condition that its holder is a live dispatch, and
+  `metaproc resume-daemon` warns once about a checkpoint whose lock no running process
+  holds, where it skipped it silently on every scan.
+  See [Directory Locks](src/metaproc/docs/arch-file-io-utilities.md#directory-locks).
 - **`metaproc kill` signals a pool’s processes only once it has verified them.** A pool
   now records its own host, machine id, boot, namespaces and start in
   `runpool-status.yaml` (`owner`), and each running process’s start, and `metaproc kill`

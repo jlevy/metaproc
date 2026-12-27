@@ -38,6 +38,7 @@ import hashlib
 import logging
 import os
 import random
+import re
 import shutil
 import stat
 import tempfile
@@ -48,6 +49,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from strif import atomic_output_file
+from xflock import ForeignEntriesLeftoverError, LockTimeoutError, XfLock, acquire_xflock
 
 from metaproc.adapters.base import (
     AuthCapableCliAdapter,
@@ -74,12 +76,6 @@ from metaproc.dispatch.credential_pool import (
 )
 from metaproc.dispatch.credential_pool import Vehicle as _Vehicle
 from metaproc.io import SECRET_FILE_MODE
-from metaproc.io.mkdir_lock import (
-    MkdirLockLease,
-    MkdirLockTimeoutError,
-    acquire_mkdir_lock,
-    release_mkdir_lock,
-)
 from metaproc.paths import native_session_logs_destination
 
 if TYPE_CHECKING:
@@ -134,12 +130,12 @@ class SlotLease:
     scrub_env: dict[str, str]
     bootstrap_fp: str
     # V-B safe mode: when the lease was acquired against a Vehicle B
-    # credential, this is the path to the per-label mkdir-lock and its
+    # credential, this is the path to the per-label xflock mutex and its
     # token-bound lease handle that serialize refresh-window access for that
     # label across attempts on this host. teardown releases the lock via the
     # token-bound lease handle. None for V-A leases (no refresh writeback path).
     label_lock_path: Path | None = None
-    label_lock_lease: MkdirLockLease | None = None
+    label_lock_lease: XfLock | None = None
     # Schema-v2 join keys.
     run_id: str = ""
     step_id: str = ""
@@ -199,15 +195,27 @@ def vehicle_b_lock_dir() -> Path:
     return Path.home() / ".metaproc" / "auth-pool" / "locks"
 
 
+_WINDOWS_RESERVED_NAME_RE = re.compile(
+    r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE
+)
+
+
 def vehicle_b_label_lock_path(adapter: str, label: str) -> Path:
     """Resolve the per-label lock path for a Vehicle B label.
 
     Stable across attempts so two parallel dispatches against the
     same label serialize through the same dir. Sanitized via the
-    same path-segment rule slot dirs use, so labels with awkward
-    characters don't break the lock filesystem layout.
+    same path-segment rule slot dirs use, plus xflock's XF-NAM-02
+    guard against Windows reserved device names, so labels with
+    awkward characters or reserved stems don't break the lock
+    filesystem layout.
     """
-    return vehicle_b_lock_dir() / _safe_path_segment(adapter) / f"{_safe_path_segment(label)}.lock"
+    safe_label = _safe_path_segment(label)
+    if _WINDOWS_RESERVED_NAME_RE.match(safe_label) or safe_label.endswith("."):
+        digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:12]
+        prefix = "".join(c for c in label[:16] if c.isalnum() or c in "-_") or "x"
+        safe_label = f"{prefix}-{digest}"
+    return vehicle_b_lock_dir() / _safe_path_segment(adapter) / f"{safe_label}.lock"
 
 
 def _vehicle_b_lock_timeout_s() -> float:
@@ -224,54 +232,80 @@ def _vehicle_b_lock_timeout_s() -> float:
     return 300.0
 
 
-def _acquire_vehicle_b_label_lock(lock_path: Path) -> MkdirLockLease:
-    """Acquire the Vehicle B per-label lock via the shared mkdir-lock helper.
+def _acquire_vehicle_b_label_lock(lock_path: Path) -> XfLock:
+    """Acquire the Vehicle B per-label lock via ``xflock``.
 
-    Polls until acquired or the timeout elapses. ``mkdir_lock`` is fail-closed
+    Polls until acquired or the timeout elapses. ``xflock`` is fail-closed
     by design so long LLM runs (10–22+ minutes) are never evicted by age while
     dead local holders are still reclaimed immediately via scoped
     owner-liveness checks.
     The release side is :func:`_release_vehicle_b_label_lock` (called
     from teardown). Acquisition and release are split across two coordinator
     calls (``acquire_slot`` and ``teardown``), so this path uses
-    ``acquire_mkdir_lock`` rather than the context-manager wrapper.
+    ``acquire_xflock`` rather than the context-manager wrapper.
     """
     timeout_s = _vehicle_b_lock_timeout_s()
     try:
-        return acquire_mkdir_lock(
-            lock_path,
-            timeout=timeout_s,
-        )
-    except MkdirLockTimeoutError as exc:
-        msg = (
-            f"V-B safe-mode: {exc}. The "
-            f"adapter and label combination is fan-out-saturated; either "
-            f"wait, dispatch with a different label, or inspect and remove "
-            f"the lock directory if you confirm no live process holds it."
-        )
-        raise MkdirLockTimeoutError(msg) from exc
+        return acquire_xflock(lock_path, timeout=timeout_s, make_parents=True)
+    except LockTimeoutError as exc:
+        msg = f"V-B safe-mode: {exc}"
+        if exc.holder_state in ("running", "contended"):
+            # xflock found the holder running on this machine, or the lock changing hands.
+            msg += (
+                ". The lock is busy, so the adapter and label combination is "
+                "fan-out-saturated: wait, or dispatch with a different label."
+            )
+        elif exc.holder_state == "unknown":
+            # xflock could not judge the holder. On a shared METAPROC_AUTH_POOL_LOCK_DIR,
+            # a live dispatch on another host looks like this. A holder proved dead, or a
+            # lock without a valid record, gets no hint: xflock's message says what to do.
+            msg += (
+                ". If the holder named above is a live dispatch, for example on another "
+                "host that shares METAPROC_AUTH_POOL_LOCK_DIR, the adapter and label "
+                "combination is fan-out-saturated: wait, or dispatch with a different label."
+            )
+        raise LockTimeoutError(
+            msg,
+            lock_path=exc.lock_path,
+            holder_token=exc.holder_token,
+            holder_state=exc.holder_state,
+        ) from exc
 
 
-def _release_vehicle_b_label_lock(
-    lock_lease: MkdirLockLease | None,
-    lock_path: Path | None = None,
-) -> None:
+def _release_vehicle_b_label_lock(lock_lease: XfLock) -> None:
     """Release the V-B per-label lock via its token-bound lease handle.
 
-    Idempotent — missing-or-already-released (or superseded by another holder)
-    is treated as a safe no-op. Errors are logged at warning level.
+    Runs from teardown and from the acquire error path, so it never raises: a
+    release error is logged (the lock may still be held, and stays held until this
+    process exits), foreign leftovers after retirement are logged clearly, and a
+    lock found already released or reclaimed by another process is logged because
+    two attempts may then have shared the refresh window.
     """
-    target_path = lock_lease.lock_path if lock_lease is not None else lock_path
     try:
-        if lock_lease is not None:
-            lock_lease.release()
-        elif lock_path is not None:
-            release_mkdir_lock(lock_path)
+        released = lock_lease.release()
+    except ForeignEntriesLeftoverError as exc:
+        log.warning(
+            "V-B safe-mode: released per-label lock %s (token %s), but foreign entries "
+            "remain (%s); remove them before the next acquisition",
+            lock_lease.lock_path,
+            lock_lease.token,
+            ", ".join(exc.entries),
+        )
+        return
     except OSError:
         log.warning(
-            "V-B safe-mode: failed to release per-label lock %s",
-            target_path,
+            "V-B safe-mode: failed to release per-label lock %s (token %s)",
+            lock_lease.lock_path,
+            lock_lease.token,
             exc_info=True,
+        )
+        return
+    if not released:
+        log.warning(
+            "V-B safe-mode: per-label lock %s (token %s) was no longer held at release; "
+            "another process released or reclaimed it",
+            lock_lease.lock_path,
+            lock_lease.token,
         )
 
 
@@ -406,7 +440,7 @@ class SlotCoordinator:
             # refresh window. V-A leases have no refresh writeback path,
             # so no lock.
             label_lock_path: Path | None = None
-            label_lock_lease: MkdirLockLease | None = None
+            label_lock_lease: XfLock | None = None
             if selection.vehicle is _Vehicle.LOGIN_CREDENTIALS:
                 label_lock_path = vehicle_b_label_lock_path(selection.adapter, selection.label)
                 label_lock_lease = _acquire_vehicle_b_label_lock(label_lock_path)
@@ -452,8 +486,8 @@ class SlotCoordinator:
                 # release the V-B lock so the label isn't stuck blocked.
                 if counter_acquired:
                     self._active_counter.release(selection.adapter, selection.label)
-                if label_lock_lease is not None or label_lock_path is not None:
-                    _release_vehicle_b_label_lock(label_lock_lease, label_lock_path)
+                if label_lock_lease is not None:
+                    _release_vehicle_b_label_lock(label_lock_lease)
                 raise
 
     # ── Slot teardown ───────────────────────────────────────────
@@ -534,8 +568,8 @@ class SlotCoordinator:
                     lease.slot_dir,
                     exc_info=True,
                 )
-            if lease.label_lock_lease is not None or lease.label_lock_path is not None:
-                _release_vehicle_b_label_lock(lease.label_lock_lease, lease.label_lock_path)
+            if lease.label_lock_lease is not None:
+                _release_vehicle_b_label_lock(lease.label_lock_lease)
             self._active_counter.release(lease.adapter, lease.label)
         return flushed_blob
 

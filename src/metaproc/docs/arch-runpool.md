@@ -9,7 +9,7 @@ status: Approved
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-12-20) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-27) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -478,8 +478,10 @@ whose resolved limit differs.
 
 No daemon is required; a later acquisition reclaims a slot once its owner and its
 recorded child are proven dead.
-Host slots, orchestrator leases, and directory locks judge an owner by one rule, the one
-strif’s `dir_lock` applies to the owners of its locks:
+Host slots, orchestrator leases, and directory locks judge an owner by the same scoped
+liveness model used by [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0)
+(`xflock f01`; `xflock` additionally gates earlier-boot reclaim on a verified local-only
+filesystem and a 60-second boot-time margin):
 
 - **Current boot.** An owner is probed by PID and start time only when its record names
   this host name, machine id, boot-session id, Linux PID namespace, and Linux time
@@ -504,8 +506,8 @@ strif’s `dir_lock` applies to the owners of its locks:
 
 The recorded machine id is a keyed hash of `/etc/machine-id` (Linux) or the hardware
 UUID (macOS), never the identifier itself.
-It is derived exactly as strif’s `mkdir_lock` derives its `machine_id`, so both record
-the same value on one machine.
+It is derived exactly as `xflock` derives its `machine_id` (`XF-JSN-05`), so leases,
+host slots, and `xflock` locks all record the same value on one machine.
 
 The rule has limits:
 
@@ -535,7 +537,9 @@ The rule has limits:
   any other namespace is numbered when it is created, from numbers the kernel recycles,
   so an equal number on another boot or host proves nothing.
   A container, an LXC or `systemd-nspawn` system container, or a WSL2 distribution never
-  reclaims a slot or lock across a reboot of its host: an operator removes it.
+  reclaims a slot or lock across a reboot of its host: an operator clears a stuck slot
+  (Clearing Stuck Host Slots in the operator reference) and releases a stuck lock by its
+  token, never by deleting the directory (Clearing Stuck Locks).
   Its orchestrator lease is still taken over once the heartbeat has expired.
   Within one boot, a container’s dead holders are reclaimed as usual, because the boot
   id differs on every other host.
@@ -547,7 +551,8 @@ The rule has limits:
   one in a container or a WSL2 distribution; one on a machine with a generic host name,
   without a machine id, or whose machine id changed; and one on a platform without an
   exact boot-session id.
-  For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup.
+  For a slot, the operator reference (Clearing Stuck Host Slots) describes the cleanup;
+  a directory lock is released by its token, never deleted (Clearing Stuck Locks).
   An orchestrator lease needs none: an owner the reader cannot judge loses its lease
   once its heartbeat has expired.
   An owner in another time namespace than the reader, or seen through a `/proc` mounted
@@ -594,8 +599,10 @@ filesystems such as NFS, Filestore, and SMB:
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `metaproc.io.mkdir_lock` (an exclusive single-file directory
-mutex holding `owner.json` with fail-closed dead-owner quarantine).
+The reusable mutex is [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0)
+(`xflock f01`: a directory holding `owner-<token>.json`, with a persistent
+`.<name>.locktmp/` sidecar and fail-closed dead-owner reclaim; see the
+[`xflock` reference](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

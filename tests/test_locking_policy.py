@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -13,20 +14,20 @@ SCAN_PATHS = (
 )
 
 ALLOWED_POLICY_REFERENCES = {
-    # Whole-file allowlist: these files either define the mkdir-lock policy or
+    # Whole-file allowlist: these files either define the directory-lock policy or
     # contain explicit negative guidance. metaproc/tests is intentionally not
     # scanned so this test's own forbidden-term literals do not self-trip.
     Path("src/metaproc/docs/arch-runpool.md"),
     Path("src/metaproc/dispatch/credential_pool.py"),
-    Path("src/metaproc/io/mkdir_lock.py"),
     Path("src/metaproc/runpool/README.md"),
 }
 
-FORBIDDEN_LOCK_TERMS = (
-    "flock",
-    "fcntl",
-    "filelock",
-    "portalocker",
+# Match kernel `flock` without false-positiving on the `xflock` library name.
+FORBIDDEN_LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("flock", re.compile(r"(?<!x)flock")),
+    ("fcntl", re.compile(r"fcntl")),
+    ("filelock", re.compile(r"filelock")),
+    ("portalocker", re.compile(r"portalocker")),
 )
 
 
@@ -51,11 +52,13 @@ def test_no_forbidden_file_locking_guidance_or_usage() -> None:
         if rel_path in ALLOWED_POLICY_REFERENCES:
             continue
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8", errors="ignore").lower()
-        matched = sorted(term for term in FORBIDDEN_LOCK_TERMS if term in text)
+        matched = sorted(
+            term for term, pattern in FORBIDDEN_LOCK_PATTERNS if pattern.search(text) is not None
+        )
         if matched:
             violations.append(f"{rel_path}: {', '.join(matched)}")
 
     assert not violations, (
-        "Use metaproc.io.mkdir_lock / mkdir-based leases for shared-filesystem "
+        "Use xflock / mkdir-based leases for shared-filesystem "
         "mutual exclusion. Forbidden lock primitive references found:\n" + "\n".join(violations)
     )

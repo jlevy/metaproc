@@ -6,7 +6,7 @@ status: Draft — partial currency notice below
 ---
 # Architecture: Authentication and Credentials
 
-**Date:** 2026-04-21 (last updated 2026-12-20) **Status:** Draft — partial currency
+**Date:** 2026-04-21 (last updated 2026-12-27) **Status:** Draft — partial currency
 notice below
 
 ## Currency notice (2026-04-28)
@@ -875,7 +875,7 @@ hydration). Labels are operator-chosen (`laptop`, `home`, `work`, …) and must 
   stale-label/new-blob mismatch.
 - **`--backend local`** (default on laptop): single file at
   `~/.metaproc/credentials.json` (0600, parent 0700). etag is `<mtime_ns>:<size>`. All
-  writes via `strif.atomic_output_file`; CAS window guarded by `metaproc.io.mkdir_lock`
+  writes via `strif.atomic_output_file`; CAS window guarded by `xflock.xflock`
   (NFS-safe). Unlike GCP, the local backend keeps the full lease holder string in state
   for debugging.
 
@@ -1446,17 +1446,26 @@ is eliminated.
   mount.
 - `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` overrides the wait timeout (default 300s).
 - Fail-closed scoped dead-owner liveness reclamation clears locks left by crashed local
-  dispatches, and by dispatches that were running when this machine rebooted, without
-  evicting live long-running dispatches by age.
-  The rule, and the cases it cannot prove after a reboot, are those of host slots
-  (`metaproc help arch-runpool`, Host Coordination).
+  dispatches, and by dispatches that were running when this machine rebooted (on a
+  verified local-only filesystem, when the token predates this boot by at least 60 s),
+  without evicting live long-running dispatches by age.
   A lock whose holder cannot be proven dead is never reclaimed: one left by a dispatch
   that crashed on another host (the shared `METAPROC_AUTH_POOL_LOCK_DIR` setup), in
-  another PID namespace (a container, even after it restarts with the machine), or,
-  after a reboot, on a machine without a machine id or with a generic host name blocks
-  that label until it is removed by hand.
-  The timeout error names the lock directory; confirm the holder process is gone, then
-  delete it.
+  another PID namespace (a container, even after it restarts with the machine), on a
+  network or shared mount across a reboot, on a Linux SMB mount, or, after a reboot, on
+  a machine without a machine id or with a generic host name blocks that label until an
+  operator releases it.
+  The timeout error names the lock, its holder, and the holder’s token (also in
+  `<lock>/owner-<token>.json`): once that process is confirmed gone, release the lock
+  with `xflock.release_xflock(lock_path, token=...)`, never by deleting the directory.
+  The error adds the fan-out hint (wait, or dispatch with a different label) when its
+  `holder_state` is `running` or `contended` (the label is busy), and, conditioned on
+  the holder being a live dispatch, when it is `unknown` (the holder could not be proven
+  dead, which is how both a busy label held from another host and a stuck lock look).
+  A lock that `xflock` reports as `invalid` has no releasable `f01` token; remove it
+  only after every process that uses it has stopped.
+  `metaproc help arch-file-io` (Directory Locks) and the operator reference (Clearing
+  Stuck Locks) give the commands.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).

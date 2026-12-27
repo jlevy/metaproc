@@ -21,11 +21,11 @@ from unittest.mock import patch
 import psutil
 import pytest
 from strif import atomic_output_file
+from xflock import LockLostError, XfLock, acquire_xflock, release_xflock
 
 from metaproc.errors import CLIError
 from metaproc.io import process_liveness as pl_rules
 from metaproc.io import read_yaml_file, to_yaml_string
-from metaproc.io.mkdir_lock import OWNER_FILE_NAME, release_mkdir_lock
 from metaproc.io.orchestrator_lease import (
     STALE_THRESHOLD_S,
     LeaseHeartbeat,
@@ -49,11 +49,16 @@ from metaproc.io.process_liveness import (
     local_timens,
 )
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
+from tests.crashed_lock_holder import crash_lock_holder
 
 
-def _write_owner_dir(lock_path: Path, payload: dict[str, object]) -> None:
-    lock_path.mkdir(parents=True, exist_ok=True)
-    (lock_path / OWNER_FILE_NAME).write_text(json.dumps(payload), encoding="utf-8")
+def _held_token(lock_path: Path) -> str:
+    """Return the token of the acquisition holding *lock_path*, as an operator reads it."""
+    owner_files = list(lock_path.glob("owner-*.json"))
+    assert len(owner_files) == 1, owner_files
+    token = json.loads(owner_files[0].read_text(encoding="utf-8"))["token"]
+    assert isinstance(token, str)
+    return token
 
 
 class TestAcquireLease:
@@ -199,54 +204,33 @@ class TestAcquireLease:
         path = acquire_lease(tmp_path)
         assert read_yaml_file(path)["owner_pid"] == os.getpid()
 
-    def test_lease_write_lock_uses_hardened_mkdir_lock_directory(self, tmp_path: Path) -> None:
+    def test_lease_write_lock_uses_xflock_directory(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
-            assert (lock_path / OWNER_FILE_NAME).is_file()
+            assert len(list(lock_path.glob("owner-*.json"))) == 1
             assert not lock_path.with_name(f"{lock_path.name}.owner.yaml").exists()
 
         assert not lock_path.exists()
 
-    def test_lease_write_lock_does_not_release_foreign_owner(self, tmp_path: Path) -> None:
+    def test_lease_write_lock_does_not_release_successor_and_reports_loss(
+        self, tmp_path: Path
+    ) -> None:
         lock_path = _lease_lock_path(tmp_path)
 
-        with _LeaseWriteLock(tmp_path):
-            _write_owner_dir(
-                lock_path,
-                {
-                    "version": 1,
-                    "host": platform.node(),
-                    "boot_id": local_boot_id(),
-                    "machine_id": local_machine_id(),
-                    "pidns": local_pidns(),
-                    "timens": local_timens(),
-                    "pid": os.getpid(),
-                    "token": "foreign-owner",
-                },
-            )
+        successors: list[XfLock] = []
+        with pytest.raises(LockLostError), _LeaseWriteLock(tmp_path):
+            # An operator releases this acquisition and another holder takes the lock.
+            assert release_xflock(lock_path, token=_held_token(lock_path)) is True
+            successors.append(acquire_xflock(lock_path, timeout=0))
 
         assert lock_path.is_dir()
-        assert release_mkdir_lock(lock_path) is True
+        assert [successor.release() for successor in successors] == [True]
 
     def test_lease_write_lock_reclaims_dead_same_host_owner(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        _write_owner_dir(
-            lock_path,
-            {
-                "version": 1,
-                "host": platform.node(),
-                "boot_id": local_boot_id(),
-                "machine_id": local_machine_id(),
-                "pidns": local_pidns(),
-                "timens": local_timens(),
-                "pid": 2147483647,
-                "token": "dead-owner",
-            },
-        )
+        crash_lock_holder(lock_path)
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
@@ -257,35 +241,23 @@ class TestAcquireLease:
         self, tmp_path: Path
     ) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        _write_owner_dir(
-            lock_path,
-            {
-                "version": 1,
-                "host": platform.node(),
-                "boot_id": local_boot_id(),
-                "machine_id": local_machine_id(),
-                "pidns": local_pidns(),
-                "timens": local_timens(),
-                "pid": os.getpid(),
-                "create_time": psutil.Process(os.getpid()).create_time(),
-                "token": "live-owner",
-            },
-        )
+        holder = acquire_xflock(lock_path, make_parents=True)
         old = time.time() - 3600
         os.utime(lock_path, (old, old))
 
-        with (
-            patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
-            patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
-            pytest.raises(CLIError, match="Timed out waiting for lease lock"),
-        ):
-            with _LeaseWriteLock(tmp_path):
-                pass
+        try:
+            with (
+                patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
+                patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
+                pytest.raises(CLIError, match="Timed out waiting for lease lock") as exc_info,
+            ):
+                with _LeaseWriteLock(tmp_path):
+                    pass
 
-        assert lock_path.is_dir()
-        assert release_mkdir_lock(lock_path) is True
+            assert "(holder_state=running)" in str(exc_info.value)
+            assert lock_path.is_dir()
+        finally:
+            assert holder.release() is True
 
 
 class TestUpdateHeartbeat:
@@ -498,14 +470,16 @@ class TestLeaseHeartbeat:
             rp, "finalize_operations_summary", lambda *_a, **_kw: finalized.append("ops")
         )
 
-        # Steal the lease once orchestration begins.
+        # Steal the lease once orchestration begins (serialized under _LeaseWriteLock,
+        # matching a real displacing orchestrator).
         def thief() -> None:
             assert started.wait(timeout=5.0)
             lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
-            data = read_yaml_file(lease_path)
-            data["owner_token"] = "other-orchestrator-token"
-            with atomic_output_file(lease_path) as tmp:
-                Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+            with _LeaseWriteLock(run_dir):
+                data = read_yaml_file(lease_path)
+                data["owner_token"] = "other-orchestrator-token"
+                with atomic_output_file(lease_path) as tmp:
+                    Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
         thief_thread = threading.Thread(target=thief, daemon=True)
         thief_thread.start()
@@ -534,22 +508,7 @@ class TestLeaseHeartbeat:
         self, tmp_path: Path
     ) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        _write_owner_dir(
-            lock_path,
-            {
-                "version": 1,
-                "host": platform.node(),
-                "boot_id": local_boot_id(),
-                "machine_id": local_machine_id(),
-                "pidns": local_pidns(),
-                "timens": local_timens(),
-                "pid": os.getpid(),
-                "create_time": psutil.Process(os.getpid()).create_time(),
-                "token": "visible-holder-tok",
-            },
-        )
+        holder = acquire_xflock(lock_path, make_parents=True)
         try:
             with (
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
@@ -560,10 +519,10 @@ class TestLeaseHeartbeat:
                     pass
             msg = str(exc_info.value)
             assert f"pid={os.getpid()}" in msg
-            assert f"host={platform.node()}" in msg
-            assert "token=visible-holder-tok" in msg
+            assert f"host={platform.node()!r}" in msg
+            assert f"token={holder.token}" in msg
         finally:
-            assert release_mkdir_lock(lock_path) is True
+            assert holder.release() is True
 
     def test_v2_lease_missing_boot_id_or_pidns_fails_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -663,15 +622,19 @@ class TestLeaseHeartbeat:
 
         def _steal_lease(run_dir: Path) -> None:
             lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
-            data = read_yaml_file(lease_path)
-            data["owner_token"] = "thief-token"
-            with atomic_output_file(lease_path) as tmp:
-                Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+            with _LeaseWriteLock(run_dir):
+                data = read_yaml_file(lease_path)
+                data["owner_token"] = "thief-token"
+                with atomic_output_file(lease_path) as tmp:
+                    Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
         original_hb = LeaseHeartbeat
+        active_hb: list[LeaseHeartbeat] = []
 
         def fast_hb(target: Path, **_kw: object) -> LeaseHeartbeat:
-            return original_hb(target, interval=0.02, stale_threshold_s=0.1)
+            hb = original_hb(target, interval=0.02, stale_threshold_s=0.1)
+            active_hb.append(hb)
+            return hb
 
         async def fast_orchestrate(**_kwargs: object) -> None:
             return None
@@ -682,7 +645,7 @@ class TestLeaseHeartbeat:
 
         def steal_during_validation(*_a: object, **_kw: object) -> None:
             _steal_lease(run_dir_1)
-            time.sleep(0.08)
+            assert active_hb[-1].lost_event.wait(timeout=5.0)
 
         monkeypatch.setattr(rp, "LeaseHeartbeat", fast_hb)
         monkeypatch.setattr(rp, "_orchestrate", fast_orchestrate)
@@ -714,7 +677,7 @@ class TestLeaseHeartbeat:
 
         def steal_during_finalization(*_a: object, **_kw: object) -> None:
             _steal_lease(run_dir_2)
-            time.sleep(0.08)
+            assert active_hb[-1].lost_event.wait(timeout=5.0)
 
         monkeypatch.setattr(rp, "validate_process_outputs_detailed", lambda *_a, **_kw: None)
         monkeypatch.setattr(rp, "finalize_run_resources", steal_during_finalization)
@@ -777,10 +740,11 @@ class TestLeaseHeartbeat:
         def thief() -> None:
             assert waiting.wait(timeout=5.0)
             lease_path = run_dir / STATE_DIR / ORCHESTRATOR_LEASE_FILE
-            data = read_yaml_file(lease_path)
-            data["owner_token"] = "debug-thief"
-            with atomic_output_file(lease_path) as tmp:
-                Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+            with _LeaseWriteLock(run_dir):
+                data = read_yaml_file(lease_path)
+                data["owner_token"] = "debug-thief"
+                with atomic_output_file(lease_path) as tmp:
+                    Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
         thief_thread = threading.Thread(target=thief, daemon=True)
         thief_thread.start()
