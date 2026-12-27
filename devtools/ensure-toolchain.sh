@@ -37,7 +37,7 @@ export PATH="$HOME/.local/bin:$PATH"
 # against .node-version and UV_VERSION against the uv.toml required-version range, so a
 # bump that misses this file fails `make verify` instead of drifting.
 NODE_VERSION="24.19.0"
-UV_VERSION="0.12.3"
+UV_VERSION="0.13.10"
 
 node_checksum_for() {
     case "$1" in
@@ -51,10 +51,10 @@ node_checksum_for() {
 
 uv_checksum_for() {
     case "$1" in
-        x86_64-unknown-linux-gnu) echo "600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101" ;;
-        aarch64-unknown-linux-gnu) echo "bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2" ;;
-        x86_64-apple-darwin) echo "4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b" ;;
-        aarch64-apple-darwin) echo "546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843" ;;
+        x86_64-unknown-linux-gnu) echo "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c" ;;
+        aarch64-unknown-linux-gnu) echo "14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2" ;;
+        x86_64-apple-darwin) echo "153e03197588204c04fc4c81cc4bafbfa2480222a385e4ee36a87aeec0ae63b4" ;;
+        aarch64-apple-darwin) echo "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d" ;;
         *) echo "" ;;
     esac
 }
@@ -103,7 +103,7 @@ read_pin() {
     echo "$pin"
 }
 
-# uv.toml carries a specifier set (">=0.12.0,<0.13"); take the >= clause as the floor
+# uv.toml carries a specifier set (">=0.13.0,<0.14"); take the >= clause as the floor
 # to accept. The pinned UV_VERSION above sits inside that range rather than on its
 # floor, so read the floor here instead of assuming the two are the same.
 uv_required_floor() {

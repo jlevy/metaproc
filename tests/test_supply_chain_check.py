@@ -12,18 +12,18 @@ import pytest
 
 from devtools.check_supply_chain import _satisfies, _version_key
 
-UV_RANGE = ">=0.12.0,<0.13"
+UV_RANGE = ">=0.13.0,<0.14"
 
 
 @pytest.mark.parametrize(
     ("version", "expected"),
     [
-        ("0.12.0", True),  # on the floor
-        ("0.12.3", True),  # the version this repository pins
-        ("0.12.9", True),  # still inside the line, despite 9 > 3 in the last segment
-        ("0.13.0", False),  # the upper bound is exclusive
-        ("0.13", False),
-        ("0.11.26", False),  # the previous pin no longer satisfies the range
+        ("0.13.0", True),  # on the floor
+        ("0.13.10", True),  # the version this repository pins
+        ("0.13.99", True),  # still inside the line
+        ("0.14.0", False),  # the upper bound is exclusive
+        ("0.14", False),
+        ("0.12.3", False),  # the previous pin no longer satisfies the range
         ("1.0.0", False),
     ],
 )

@@ -20,7 +20,7 @@ bootstrap serves, see [supply-chain security](../SUPPLY-CHAIN-SECURITY.md).
 | Tool | Pin | Canonical source |
 | --- | --- | --- |
 | Node | 24.19.0 | `.node-version`, paired with `.nvmrc` |
-| uv | 0.12.3 | inside the `required-version` range in `uv.toml` |
+| uv | 0.13.10 | inside the `required-version` range in `uv.toml` |
 | `gh` | 2.92.0 | the generated `ensure-gh-cli.sh`, which tbd owns |
 
 The script reads each version from the file that already owns it, so it adds no second
