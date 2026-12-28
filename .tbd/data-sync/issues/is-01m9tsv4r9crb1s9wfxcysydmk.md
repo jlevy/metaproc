@@ -3,14 +3,19 @@ type: is
 id: is-01m9tsv4r9crb1s9wfxcysydmk
 title: Adopt xflock>=0.1.0, replace mkdir_lock.py with xflock, and reference xflock docs
 kind: task
-status: open
+status: closed
 priority: 2
-version: 5
+version: 6
 labels: []
 dependencies: []
 parent_id: is-01m9tstsed4tjp7ww492hx9dhc
+review: null
 created_at: 2026-12-14T17:33:10.782Z
-updated_at: 2026-12-27T16:55:12.257Z
+updated_at: 2026-12-28T03:07:42.015Z
+closed_at: 2026-12-28T03:07:42.015Z
+close_reason: "Superseded by fresh ground-up xflock stack built directly on main (abandoned +14.2k-LOC Stack #146)."
+resolution: null
+duplicate_of: null
 ---
 Retargeted from strif>=4.0.0 to jlevy/xflock>=0.1.0 (PR #141 closed 2026-12-27). See mp-3vux / mp-dutp for the active Stack #139 adoption checklist.
 
