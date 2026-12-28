@@ -3,13 +3,18 @@ type: is
 id: is-01mayjnjf8n33qwy8kde66z5ca
 title: "Adopt xflock v0.2.0: unified XfLockError, is_valid_lock_name, single-dot sidecars, and CLI operator recovery"
 kind: task
-status: open
+status: closed
 priority: 2
-version: 1
+version: 3
 labels: []
 dependencies: []
+review: null
 created_at: 2026-12-28T15:00:27.751Z
-updated_at: 2026-12-28T15:00:27.751Z
+updated_at: 2026-12-28T15:47:54.127Z
+closed_at: 2026-12-28T15:47:54.127Z
+close_reason: "Implemented in PR #151 (feat/adopt-xflock-0.2.0, ad23a27): bumped xflock==0.2.0 with full supply-chain audit, migrated XfLockError & is_valid_lock_name & ForeignEntriesLeftoverError handling, updated single-dot sidecar tests and xflock inspect/release operator CLI docs; 4/4 CI green and Round 2 A+B approved."
+resolution: null
+duplicate_of: null
 ---
 Upgrade Metaproc from xflock==0.1.1 to released xflock>=0.2.0 once jlevy/xflock v0.2.0 (tag 4b0aa1bb, Issue #24 / PRs #25-#29) publishes cleanly to PyPI (currently blocked on upstream loopback NFSv4 sigkill-stress failure in release workflow run 52318296326).
 
