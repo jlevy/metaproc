@@ -5,7 +5,7 @@ title: "Clean up Stack #139 PR metadata and land cleanly via squash/fold (#138 +
 kind: task
 status: open
 priority: 1
-version: 5
+version: 6
 labels: []
 dependencies:
   - type: blocks
@@ -16,6 +16,10 @@ dependencies:
     target: is-01maagqjwwvgt5ds80hhd0kzyc
 parent_id: is-01maagqgavmwrzb17f6wnccs6r
 created_at: 2026-12-20T20:01:46.689Z
-updated_at: 2026-12-27T16:55:11.625Z
+updated_at: 2026-12-27T23:16:39.913Z
 ---
 HOLD until mp-dutp passes 4/4 CI on released xflock>=0.1.0. Update Stack #139 PR bodies (#137, #138), refresh Metabrowser guided/stack reviews, and fold #138 + xflock adoption (or squash-merge Stack #139 together) upon user confirmation so main never releases #138's interim owner.json lock format.
+
+## Notes
+
+Stack is now #146 (#137 -> #138 -> #145). Hold merge until #145 passes formal PR review and user confirms landing Stack #146.
