@@ -59,7 +59,8 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   Published via PyPI OIDC Trusted Publishing on 2026-12-27T21:31:30Z; the wheel
   (`c2cb7bf2ed97d8cf3f4687ca49bdeeb560df9850ce164fe95df4e531616d836e`) and source
   distribution (`13203a7e9b531270170588f8cdb393c08f724b40c1b22759041f6a81ace44dd9`) are
-  non-yanked and match the signed GitHub Release `release-manifest.json` and `uv.lock`;
+  non-yanked and match the GitHub Release `release-manifest.json`, verified commit
+  signature, and `uv.lock`;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
   on 2026-10-25. Reviewed against `0.8.0`: same MIT license, `jlevy/softschema` source
   repository, Python `>=3.11,<4.0` floor, and five direct dependencies.

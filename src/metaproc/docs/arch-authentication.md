@@ -1446,8 +1446,8 @@ is eliminated.
   via `METAPROC_AUTH_POOL_LOCK_DIR` for cross-host coordination on a shared filestore
   mount.
 - `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` overrides the wait timeout (default 300s).
-- Stale-after auto-reclaim (10 min) keeps a crashed dispatch from permanently blocking
-  the label.
+- Dead local lock holders are reclaimed automatically by `xflock`; remote or unprovable
+  holders stay fail-closed rather than being evicted by age.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).

@@ -24,7 +24,7 @@ from typing import Self
 
 from frontmatter_format import read_yaml_file, to_yaml_string
 from strif import atomic_write_text
-from xflock import LockLostError, LockTimeoutError, xflock
+from xflock import ForeignEntriesLeftoverError, LockLostError, LockTimeoutError, xflock
 
 from metaproc.errors import CLIError
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
@@ -159,10 +159,11 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
             removed = True
     except FileNotFoundError:
         return False
-    except LockLostError:
+    except LockLostError, ForeignEntriesLeftoverError, OSError:
         log.warning(
-            "Orchestrator lease write lock %s was lost while clearing lease",
+            "Orchestrator lease write lock %s failed during lease clear",
             _lease_lock_path(run_dir),
+            exc_info=True,
         )
     return removed
 
@@ -218,7 +219,7 @@ class _LeaseWriteLock:
             )
         except LockTimeoutError as exc:
             stack.close()
-            msg = f"Timed out waiting for lease lock: {self._path}"
+            msg = f"Timed out waiting for lease lock: {self._path}: {exc}"
             raise CLIError(msg) from exc
         except BaseException:
             stack.close()
@@ -320,10 +321,11 @@ def release_lease(run_dir: Path) -> None:
             log.info("Released orchestrator lease: %s", path)
     except FileNotFoundError:
         return
-    except LockLostError:
+    except LockLostError, ForeignEntriesLeftoverError, OSError:
         log.warning(
-            "Orchestrator lease write lock %s was lost during lease release",
+            "Orchestrator lease write lock %s failed during lease release",
             _lease_lock_path(run_dir),
+            exc_info=True,
         )
     finally:
         _forget_owned_lease(path)

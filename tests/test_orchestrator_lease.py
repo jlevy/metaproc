@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 from strif import atomic_output_file
-from xflock import LockLostError, acquire_xflock, release_xflock
+from xflock import ForeignEntriesLeftoverError, LockLostError, acquire_xflock, release_xflock
 
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
@@ -152,10 +153,11 @@ class TestAcquireLease:
             with (
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
-                pytest.raises(CLIError, match="Timed out waiting for lease lock"),
+                pytest.raises(CLIError, match="Timed out waiting for lease lock") as exc_info,
             ):
                 with _LeaseWriteLock(tmp_path):
                     pass
+            assert lease.token in str(exc_info.value)
 
             assert lock_path.is_dir()
         finally:
@@ -216,6 +218,20 @@ class TestReleaseLease:
 
         release_lease(tmp_path)
         assert path.exists()
+
+    def test_release_and_clear_tolerate_foreign_entries_leftover(self, tmp_path: Path) -> None:
+        path = acquire_lease(tmp_path)
+        err = ForeignEntriesLeftoverError(
+            errno.ENOTEMPTY, "leftover", lock_path=_lease_lock_path(tmp_path), entries=("x",)
+        )
+        with patch.object(_LeaseWriteLock, "__exit__", side_effect=err):
+            release_lease(tmp_path)
+        assert not path.exists()
+
+        path = acquire_lease(tmp_path)
+        with patch.object(_LeaseWriteLock, "__exit__", side_effect=err):
+            assert clear_orchestrator_lease(tmp_path) is True
+        assert not path.exists()
 
 
 class TestLeaseLiveness:

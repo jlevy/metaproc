@@ -1478,14 +1478,16 @@ inside the lock directory and verify that the recorded host and PID are no longe
 running before clearing it.
 
 To release a lock bound to a specific owner token without risking a race against a new
-holder:
+holder (from a Metaproc checkout, `uv run --locked python -I -c ...` uses the locked
+`xflock` package directly; outside a checkout, run):
 
 ```bash
 cd / || exit 1
 env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build \
+  --exclude-newer-package 'xflock=2026-12-27T21:32:00Z' \
   --with 'xflock==0.1.1' python -I -c \
   'import sys; from pathlib import Path; from xflock import release_xflock; print(release_xflock(Path(sys.argv[1]), token=sys.argv[2]))' \
-  /path/to/lock.lock "<owner-token-from-owner-json>"
+  '/path/to/lock.lock' '<owner-token-from-owner-json>'
 ```
 
 If a lock directory contains unexpected foreign files instead of `owner-*.json`, confirm

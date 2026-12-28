@@ -40,8 +40,9 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
-from strif import atomic_output_file
 from xflock import xflock
+
+from metaproc.io.secret_io import write_secret_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -918,7 +919,7 @@ class LocalFilesystemBackend:
             self._path.parent.chmod(0o700)
 
     def _write_document(self, doc: dict[str, Any]) -> None:
-        """Atomic write via strif.atomic_output_file + 0600 perms.
+        """Atomic owner-only (0600) write via write_secret_text.
 
         Every write stamps ``schema_version`` to the current value, so a
         v1 document loaded via the read shim is automatically upgraded
@@ -927,9 +928,7 @@ class LocalFilesystemBackend:
 
         doc["schema_version"] = self.SCHEMA_VERSION
         self._ensure_private_parent_dir()
-        with atomic_output_file(self._path) as tmp:
-            Path(tmp).write_text(_json.dumps(doc, indent=2), encoding="utf-8")
-            Path(tmp).chmod(0o600)
+        write_secret_text(self._path, _json.dumps(doc, indent=2))
 
     def upsert_entry(
         self,
