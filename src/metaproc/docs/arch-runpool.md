@@ -480,9 +480,10 @@ filesystems such as NFS, Filestore, and SMB:
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `xflock`. `host_admission.py` owns the RunPool slot lease format
-because it needs lease-content-aware stale checks using PID and process create-time
-evidence.
+The reusable helper is `xflock`. `host_admission.py` serializes mutations to its
+namespace slot table (`slots.json`) with a single `slots.lock` `xflock` directory lock
+and reclaims a slot only when both the owner and any recorded child process are proven
+dead in the same host/boot/PID-namespace scope.
 
 ## Visibility Contract
 
@@ -514,7 +515,7 @@ It should include:
 
 `pool host-slots` is the supported live view for the disk-backed host admission gate.
 Operators should use it instead of ad hoc reads of
-`~/.metaproc/runpool/host-slots/.../lease.json`.
+`~/.metaproc/runpool/host-slots/.../slots.json`.
 
 Readers must handle `.jsonl` and its compressed forms (`.jsonl.gz`, `.jsonl.zst`)
 transparently. Historical status files from before a new telemetry field existed should

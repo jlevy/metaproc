@@ -23,7 +23,7 @@ import time
 import traceback
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -236,7 +236,12 @@ from metaproc.engine.write_boundary import (
 from metaproc.errors import AttemptTerminalConflictError, CLIError, ValidationError
 from metaproc.io import from_yaml_string, read_yaml_file, to_yaml_string
 from metaproc.io.digests import file_sha256
-from metaproc.io.orchestrator_lease import LeaseHeartbeat, acquire_lease, release_lease
+from metaproc.io.orchestrator_lease import (
+    LeaseHeartbeat,
+    LeaseLostError,
+    acquire_lease,
+    release_lease,
+)
 from metaproc.io.overrides import (
     OverridesDocument,
     is_step_overridden,
@@ -7998,10 +8003,7 @@ def run_process_command(
             spec=spec,
             variables=variables,
         )
-        with (
-            LeaseHeartbeat(run_dir),
-            ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events,
-        ):
+        with ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events:
 
             async def _run_local_process() -> None:
                 execution_context = RunExecutionContext.create(
@@ -8029,22 +8031,53 @@ def run_process_command(
                     namespace_default_models=resume_record.namespace_default_models,
                     profile_model_overrides=profile_model_overrides,
                 )
+                loop = asyncio.get_running_loop()
+                lease_lost_reasons: list[str] = []
+                orchestrate_task: asyncio.Task[None] | None = None
+
+                def _cancel_for_lease_loss() -> None:
+                    execution_context.cancellation_event.set()
+                    if orchestrate_task is not None and not orchestrate_task.done():
+                        orchestrate_task.cancel()
+
+                def _on_lease_lost(reason: str) -> None:
+                    lease_lost_reasons.append(reason)
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_cancel_for_lease_loss)
+
                 primary_error: BaseException | None = None
                 try:
-                    await _orchestrate(
-                        spec=spec,
-                        plan=active_plan,
-                        collection_plan=plan,
-                        variables=variables,
-                        process_path=process_path,
-                        process_dir=process_dir,
-                        run_dir=run_dir,
-                        run_id=run_id,
-                        execution_context=execution_context,
-                        scope_execution_profile=variant or None,
-                        out=out,
-                        events=events,
-                    )
+                    with LeaseHeartbeat(run_dir, on_lease_lost=_on_lease_lost):
+                        orchestrate_task = asyncio.create_task(
+                            _orchestrate(
+                                spec=spec,
+                                plan=active_plan,
+                                collection_plan=plan,
+                                variables=variables,
+                                process_path=process_path,
+                                process_dir=process_dir,
+                                run_dir=run_dir,
+                                run_id=run_id,
+                                execution_context=execution_context,
+                                scope_execution_profile=variant or None,
+                                out=out,
+                                events=events,
+                            )
+                        )
+                        try:
+                            await orchestrate_task
+                        except asyncio.CancelledError as exc:
+                            execution_context.cancellation_event.set()
+                            if lease_lost_reasons:
+                                raise LeaseLostError(
+                                    f"Lost orchestrator lease for {run_dir}: "
+                                    f"{lease_lost_reasons[0]}"
+                                ) from exc
+                            raise
+                        if lease_lost_reasons:
+                            raise LeaseLostError(
+                                f"Lost orchestrator lease for {run_dir}: {lease_lost_reasons[0]}"
+                            )
                 except BaseException as exc:
                     primary_error = exc
                     if isinstance(exc, asyncio.CancelledError):
@@ -8094,30 +8127,32 @@ def run_process_command(
         raise
     finally:
         try:
-            try:
-                finalize_run_resources(
-                    run_dir,
-                    outcome=finalization_state,
-                    trigger="terminal",
-                    terminal_error=terminal_error,
-                    bundle=snapshot_bundle,
-                )
-            except Exception:  # noqa: BLE001 - reporting cannot replace process outcome
-                log.exception("resource finalization failed for %s", run_dir)
-            except BaseException:
-                # Preserve an already-propagating process failure even if reporting is
-                # interrupted. With no prior failure, retain normal BaseException
-                # semantics after releasing the lease below.
-                if terminal_error is None:
-                    raise
-                log.exception("resource finalization interrupted for %s", run_dir)
-            # Reads the resource summary written above and logs its own failures.
-            try:
-                finalize_operations_summary(run_dir, outcome=finalization_state)
-            except BaseException:
-                if terminal_error is None:
-                    raise
-                log.exception("operations summary interrupted for %s", run_dir)
+            # A displaced orchestrator must not overwrite the new owner's live summaries.
+            if not isinstance(terminal_error, LeaseLostError):
+                try:
+                    finalize_run_resources(
+                        run_dir,
+                        outcome=finalization_state,
+                        trigger="terminal",
+                        terminal_error=terminal_error,
+                        bundle=snapshot_bundle,
+                    )
+                except Exception:  # noqa: BLE001 - reporting cannot replace process outcome
+                    log.exception("resource finalization failed for %s", run_dir)
+                except BaseException:
+                    # Preserve an already-propagating process failure even if reporting is
+                    # interrupted. With no prior failure, retain normal BaseException
+                    # semantics after releasing the lease below.
+                    if terminal_error is None:
+                        raise
+                    log.exception("resource finalization interrupted for %s", run_dir)
+                # Reads the resource summary written above and logs its own failures.
+                try:
+                    finalize_operations_summary(run_dir, outcome=finalization_state)
+                except BaseException:
+                    if terminal_error is None:
+                        raise
+                    log.exception("operations summary interrupted for %s", run_dir)
         finally:
             release_lease(run_dir)
 

@@ -156,6 +156,14 @@ pressure:
         dead_status = status.model_copy(update={"pid": 999999999})
         assert is_pool_alive(dead_status) is False
 
+    def test_is_pool_alive_fails_closed_on_access_denied(self, monkeypatch):
+        import psutil  # noqa: PLC0415 -- test-only patch target
+
+        monkeypatch.setattr(
+            psutil, "Process", lambda pid: (_ for _ in ()).throw(psutil.AccessDenied(pid))
+        )
+        assert is_pool_alive(_sample_status()) is True
+
     def test_recent_completions_preserved_on_roundtrip(self, tmp_path: Path):
         status = _sample_status()
         # Add more completions.

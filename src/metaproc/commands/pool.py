@@ -425,9 +425,13 @@ def pool_host_slots(
         return
 
     alive = sum(1 for slot in slots if slot.status == "alive")
-    stale = len(slots) - alive
+    unknown = sum(1 for slot in slots if slot.status == "unknown")
+    stale = sum(1 for slot in slots if slot.status == "stale")
     out.data(f"Host admission namespace: {namespace}")
-    out.data(f"Slots: {alive} alive, {stale} stale")
+    if unknown:
+        out.data(f"Slots: {alive} alive, {unknown} unknown, {stale} stale")
+    else:
+        out.data(f"Slots: {alive} alive, {stale} stale")
     for slot in slots:
         age = fmt_timedelta(slot.age_s)
         limit = slot.limit if slot.limit is not None else "?"

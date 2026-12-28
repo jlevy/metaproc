@@ -45,6 +45,14 @@ development series.
 
 ### Fixed
 
+- **Orchestrator leases and RunPool host admission slots fail closed and eliminate
+  split-brain races.** Lease heartbeats now detect displacement or lost locks and cancel
+  the running orchestrator cleanly instead of continuing silently; lease takeover checks
+  scoped `(host, boot_id, pidns, pid, create_time)` liveness before age and uses
+  filesystem-clock mtime for remote staleness; forked children clear inherited lease
+  tokens; `is_pool_alive` fails closed on `AccessDenied`; and `host_admission.py`
+  serializes all slot mutations under one `xflock` (`slots.lock`) with atomic
+  `slots.json` writes instead of per-slot `rmtree` reclamation.
 - **Concurrent writes to `overrides.yaml`, the local credential pool, and JSONL event
   loggers are serialized.** Operator overrides now lock `.overrides.lock`, the local
   credential backend computes a single-open content etag and ensures a `0o700` parent

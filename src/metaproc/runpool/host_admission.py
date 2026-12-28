@@ -2,9 +2,9 @@
 
 Each RunPool still owns its own per-run status, events, and process lifecycle.
 This module only gates local subprocess admission across independent RunPool
-parents on the same host. The lock primitive is directory creation: `mkdir` is
-atomic across processes on normal local filesystems, so no daemon or RPC service
-is needed.
+parents on the same host. All slot mutations in a namespace are serialized by a
+single ``xflock`` directory lock (``slots.lock``) guarding an atomically
+published ``slots.json`` table, eliminating per-slot directory-removal races.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -21,16 +20,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-import psutil
-from strif import atomic_output_file
+from strif import atomic_write_text
+from xflock import LockLostError, LockTimeoutError, xflock
+
+from metaproc.io.process_liveness import (
+    LivenessState,
+    current_owner_scope,
+    current_process_create_time,
+    probe_owner_liveness,
+    process_create_time,
+)
 
 log = logging.getLogger(__name__)
 
 DEFAULT_HOST_ADMISSION_NAMESPACE = "local-agents"
 DEFAULT_HOST_ADMISSION_TIMEOUT_S = 300.0
-EMPTY_SLOT_GRACE_S = 30.0
 UNRECORDED_LEASE_GRACE_S = 120.0
-PROCESS_CREATE_TIME_TOLERANCE_S = 1.0
+SLOTS_SCHEMA = "metaproc.runpool.host-admission/v2"
+SLOTS_STATE_FILE = "slots.json"
+SLOTS_LOCK_DIR = "slots.lock"
+_LOCK_OP_TIMEOUT_S = 5.0
 
 
 def default_host_admission_root() -> Path:
@@ -52,7 +61,7 @@ class HostAdmissionLease:
 
     @property
     def lease_file(self) -> Path:
-        return self.slot_dir / "lease.json"
+        return self.slot_dir.parent / SLOTS_STATE_FILE
 
 
 @dataclass(frozen=True)
@@ -72,11 +81,17 @@ class HostAdmissionSlotSnapshot:
     age_s: float
     acquired_at: object
     updated_at: object
+    owner_state: LivenessState | None = None
+    child_state: LivenessState | None = None
 
     @property
     def status(self) -> str:
-        """Return ``alive`` when an owner or child process still holds the slot."""
-        return "alive" if self.owner_alive or self.child_alive else "stale"
+        """Return ``alive``, ``unknown``, or ``stale`` for this slot."""
+        if self.owner_alive or self.child_alive:
+            return "alive"
+        if self.owner_state == "unknown" or self.child_state == "unknown":
+            return "unknown"
+        return "stale"
 
     def as_dict(self) -> dict[str, object]:
         """Return a JSON-safe representation for CLI output."""
@@ -99,7 +114,7 @@ class HostAdmissionSlotSnapshot:
 
 
 class HostAdmissionGate:
-    """A tiny disk-backed semaphore shared by local RunPool processes."""
+    """A disk-backed semaphore shared by local RunPool processes."""
 
     def __init__(
         self,
@@ -122,6 +137,8 @@ class HostAdmissionGate:
         self.poll_interval_s: float = poll_interval_s
         self.acquire_timeout_s: float | None = acquire_timeout_s
         self.namespace_dir: Path = self.root_dir / self.namespace
+        self._lock_path: Path = self.namespace_dir / SLOTS_LOCK_DIR
+        self._state_path: Path = self.namespace_dir / SLOTS_STATE_FILE
 
     async def acquire(
         self,
@@ -145,15 +162,20 @@ class HostAdmissionGate:
         )
         reported_wait = False
         while True:
-            for slot_id in range(self.limit):
-                lease = self._try_acquire_slot(
-                    slot_id,
-                    label=label,
-                    pool_id=pool_id,
-                    metadata=metadata or {},
-                )
-                if lease is not None:
-                    return lease
+            remaining_s = None if deadline is None else max(0.0, deadline - time.monotonic())
+            lock_timeout = (
+                _LOCK_OP_TIMEOUT_S
+                if remaining_s is None
+                else min(_LOCK_OP_TIMEOUT_S, max(0.0, remaining_s))
+            )
+            lease = self._try_acquire_any_slot(
+                label=label,
+                pool_id=pool_id,
+                metadata=metadata or {},
+                lock_timeout_s=lock_timeout,
+            )
+            if lease is not None:
+                return lease
             if not reported_wait and on_wait is not None:
                 on_wait()
                 reported_wait = True
@@ -171,20 +193,24 @@ class HostAdmissionGate:
 
     def release(self, lease: HostAdmissionLease) -> None:
         """Release *lease* if this process still owns its token."""
-        current = self._read_lease(lease.lease_file)
-        if current is None:
-            return
-        if current.get("token") != lease.token:
-            log.warning(
-                "Host admission slot token mismatch on release; leaving slot intact: %s",
-                lease.slot_dir,
-            )
-            return
         try:
-            shutil.rmtree(lease.slot_dir)
+            with xflock(self._lock_path, timeout=_LOCK_OP_TIMEOUT_S, make_parents=False):
+                slots = _read_slots_map(self._state_path)
+                key = str(lease.slot_id)
+                current = slots.get(key)
+                if current is None:
+                    return
+                if current.get("token") != lease.token:
+                    log.warning(
+                        "Host admission slot token mismatch on release; leaving slot intact: %s",
+                        lease.slot_dir,
+                    )
+                    return
+                del slots[key]
+                _write_slots_map(self._state_path, self.namespace, slots)
         except FileNotFoundError:
             return
-        except OSError:
+        except LockTimeoutError, LockLostError, OSError:
             log.warning("Failed to release host admission slot %s", lease.slot_dir, exc_info=True)
 
     def record_child(
@@ -196,111 +222,90 @@ class HostAdmissionGate:
         backend: str,
     ) -> None:
         """Stamp the launched child identity onto an acquired lease."""
-        current = self._read_lease(lease.lease_file)
-        if current is None or current.get("token") != lease.token:
+        try:
+            with xflock(self._lock_path, timeout=_LOCK_OP_TIMEOUT_S, make_parents=False):
+                slots = _read_slots_map(self._state_path)
+                key = str(lease.slot_id)
+                current = slots.get(key)
+                if current is None or current.get("token") != lease.token:
+                    return
+                current["child_pid"] = child_pid
+                current["child_create_time"] = process_create_time(child_pid)
+                current["external_id"] = external_id
+                current["backend"] = backend
+                current["updated_at"] = _now()
+                slots[key] = current
+                _write_slots_map(self._state_path, self.namespace, slots)
+        except FileNotFoundError:
             return
-        current["child_pid"] = child_pid
-        current["child_create_time"] = _process_create_time(child_pid)
-        current["external_id"] = external_id
-        current["backend"] = backend
-        current["updated_at"] = _now()
-        self._write_lease(lease.lease_file, current)
+        except LockTimeoutError, LockLostError, OSError:
+            log.warning(
+                "Failed to record child PID %s on host admission slot %s",
+                child_pid,
+                lease.slot_dir,
+                exc_info=True,
+            )
 
-    def _try_acquire_slot(
+    def _try_acquire_any_slot(
         self,
-        slot_id: int,
         *,
         label: str,
         pool_id: str,
         metadata: dict[str, object],
+        lock_timeout_s: float,
     ) -> HostAdmissionLease | None:
-        slot_dir = self.namespace_dir / f"slot-{slot_id}"
         try:
-            slot_dir.mkdir()
-        except FileExistsError:
-            if not self._reclaim_if_stale(slot_dir):
+            with xflock(self._lock_path, timeout=lock_timeout_s, make_parents=True):
+                slots = _read_slots_map(self._state_path)
+                now_epoch = time.time()
+                for slot_id in range(self.limit):
+                    key = str(slot_id)
+                    existing = slots.get(key)
+                    if existing is not None and not _is_slot_reclaimable(
+                        existing, now_epoch=now_epoch
+                    ):
+                        continue
+                    scope = current_owner_scope()
+                    token = uuid.uuid4().hex
+                    now_iso = _now()
+                    slots[key] = {
+                        "schema": SLOTS_SCHEMA,
+                        "namespace": self.namespace,
+                        "slot_id": slot_id,
+                        "limit": self.limit,
+                        "token": token,
+                        "label": label,
+                        "pool_id": pool_id,
+                        "owner_host": scope.host,
+                        "owner_boot_id": scope.boot_id,
+                        "owner_pidns": scope.pidns,
+                        "owner_pid": os.getpid(),
+                        "owner_create_time": current_process_create_time(),
+                        "child_pid": None,
+                        "child_create_time": None,
+                        "external_id": None,
+                        "backend": None,
+                        "acquired_at": now_iso,
+                        "acquired_epoch": now_epoch,
+                        "updated_at": now_iso,
+                        "metadata": metadata,
+                    }
+                    _write_slots_map(self._state_path, self.namespace, slots)
+                    return HostAdmissionLease(
+                        namespace=self.namespace,
+                        slot_id=slot_id,
+                        slot_dir=self.namespace_dir / f"slot-{slot_id}",
+                        token=token,
+                        label=label,
+                        limit=self.limit,
+                        acquired_at=now_epoch,
+                    )
                 return None
-            try:
-                slot_dir.mkdir()
-            except FileExistsError:
-                return None
-
-        token = uuid.uuid4().hex
-        lease = HostAdmissionLease(
-            namespace=self.namespace,
-            slot_id=slot_id,
-            slot_dir=slot_dir,
-            token=token,
-            label=label,
-            limit=self.limit,
-            acquired_at=time.time(),
-        )
-        payload: dict[str, object] = {
-            "schema": "metaproc.runpool.host-admission/v1",
-            "namespace": self.namespace,
-            "slot_id": slot_id,
-            "limit": self.limit,
-            "token": token,
-            "label": label,
-            "pool_id": pool_id,
-            "owner_pid": os.getpid(),
-            "owner_create_time": _process_create_time(os.getpid()),
-            "child_pid": None,
-            "child_create_time": None,
-            "external_id": None,
-            "backend": None,
-            "acquired_at": _now(),
-            "updated_at": _now(),
-            "metadata": metadata,
-        }
-        try:
-            self._write_lease(lease.lease_file, payload)
-        except Exception:
-            _ = _remove_slot(slot_dir)
-            raise
-        return lease
-
-    def _reclaim_if_stale(self, slot_dir: Path) -> bool:
-        lease_file = slot_dir / "lease.json"
-        payload = self._read_lease(lease_file)
-        if payload is None:
-            if _age_s(slot_dir) < EMPTY_SLOT_GRACE_S:
-                return False
-            return _remove_slot(slot_dir)
-
-        if payload.get("child_pid") is None and _age_s(slot_dir) < UNRECORDED_LEASE_GRACE_S:
-            return False
-
-        owner_alive = _process_alive(
-            _int_or_none(payload.get("owner_pid")),
-            _float_or_none(payload.get("owner_create_time")),
-        )
-        child_alive = _process_alive(
-            _int_or_none(payload.get("child_pid")),
-            _float_or_none(payload.get("child_create_time")),
-        )
-        if owner_alive or child_alive:
-            return False
-        return _remove_slot(slot_dir)
-
-    def _read_lease(self, lease_file: Path) -> dict[str, object] | None:
-        return _read_lease_file(lease_file)
-
-    def _write_lease(self, lease_file: Path, payload: Mapping[str, object]) -> None:
-        with atomic_output_file(lease_file, make_parents=True) as tmp:
-            _ = Path(tmp).write_text(
-                json.dumps(payload, indent=2, sort_keys=True),
-                encoding="utf-8",
-            )
-
-
-def _process_create_time(pid: int | None) -> float | None:
-    if pid is None:
-        return None
-    try:
-        return float(psutil.Process(pid).create_time())
-    except psutil.NoSuchProcess, psutil.AccessDenied:
-        return None
+        except LockTimeoutError:
+            return None
+        except LockLostError as exc:
+            msg = f"Host admission lock lost while acquiring slot in {self.namespace!r}: {exc}"
+            raise OSError(msg) from exc
 
 
 def list_host_admission_slots(
@@ -316,111 +321,133 @@ def list_host_admission_slots(
     root = root_dir or default_host_admission_root()
     safe_namespace = _safe_segment(namespace)
     namespace_dir = root / safe_namespace
-    if not namespace_dir.exists():
+    state_path = namespace_dir / SLOTS_STATE_FILE
+    if not state_path.exists():
         return []
 
-    snapshots: list[HostAdmissionSlotSnapshot] = []
-    for slot_dir in sorted(namespace_dir.glob("slot-*")):
-        if not slot_dir.is_dir():
-            continue
-        payload = _read_lease_file(slot_dir / "lease.json")
-        if payload is None:
-            slot_id = _slot_id_from_dir(slot_dir)
-            snapshots.append(
-                HostAdmissionSlotSnapshot(
-                    namespace=safe_namespace,
-                    slot_id=slot_id,
-                    slot_dir=slot_dir,
-                    label="",
-                    pool_id="",
-                    limit=None,
-                    owner_pid=None,
-                    child_pid=None,
-                    owner_alive=False,
-                    child_alive=False,
-                    age_s=_age_s(slot_dir),
-                    acquired_at=None,
-                    updated_at=None,
-                )
-            )
-            continue
+    try:
+        slots = _read_slots_map(state_path)
+    except OSError:
+        return []
 
+    now_epoch = time.time()
+    snapshots: list[HostAdmissionSlotSnapshot] = []
+    for key in sorted(slots, key=lambda k: (_int_or_none(k) is None, _int_or_none(k) or 0, k)):
+        payload = slots[key]
+        slot_id = _int_or_none(payload.get("slot_id"))
+        if slot_id is None:
+            slot_id = _int_or_none(key)
+        slot_id = slot_id if slot_id is not None else -1
         owner_pid = _int_or_none(payload.get("owner_pid"))
         child_pid = _int_or_none(payload.get("child_pid"))
-        owner_alive = _process_alive(owner_pid, _float_or_none(payload.get("owner_create_time")))
-        child_alive = _process_alive(child_pid, _float_or_none(payload.get("child_create_time")))
-        slot_id = _int_or_none(payload.get("slot_id"))
+        owner_state, child_state = _probe_slot_states(payload)
+        acquired_epoch = _float_or_none(payload.get("acquired_epoch"))
+        age_s = max(0.0, now_epoch - acquired_epoch) if acquired_epoch is not None else 0.0
         snapshots.append(
             HostAdmissionSlotSnapshot(
                 namespace=str(payload.get("namespace") or safe_namespace),
-                slot_id=slot_id if slot_id is not None else _slot_id_from_dir(slot_dir),
-                slot_dir=slot_dir,
+                slot_id=slot_id,
+                slot_dir=namespace_dir / f"slot-{slot_id}",
                 label=str(payload.get("label") or ""),
                 pool_id=str(payload.get("pool_id") or ""),
                 limit=_int_or_none(payload.get("limit")),
                 owner_pid=owner_pid,
                 child_pid=child_pid,
-                owner_alive=owner_alive,
-                child_alive=child_alive,
-                age_s=_age_s(slot_dir),
+                owner_alive=owner_state == "alive",
+                child_alive=child_state == "alive",
+                age_s=age_s,
                 acquired_at=payload.get("acquired_at"),
                 updated_at=payload.get("updated_at"),
+                owner_state=owner_state,
+                child_state=child_state,
             )
         )
     return snapshots
 
 
-def _read_lease_file(lease_file: Path) -> dict[str, object] | None:
-    try:
-        raw = cast(object, json.loads(lease_file.read_text(encoding="utf-8")))
-    except FileNotFoundError, json.JSONDecodeError, OSError:
-        return None
-    if not isinstance(raw, dict):
-        return None
-    return {str(key): value for key, value in cast("dict[object, object]", raw).items()}
+def _probe_slot_states(payload: Mapping[str, object]) -> tuple[LivenessState, LivenessState]:
+    host = _str_or_none(payload.get("owner_host")) or current_owner_scope().host
+    boot_id = _str_or_none(payload.get("owner_boot_id"))
+    pidns = _str_or_none(payload.get("owner_pidns"))
+    owner_pid = _int_or_none(payload.get("owner_pid"))
+    owner_state = (
+        "dead"
+        if owner_pid is None
+        else probe_owner_liveness(
+            host=host,
+            pid=owner_pid,
+            boot_id=boot_id,
+            pidns=pidns,
+            create_time=_float_or_none(payload.get("owner_create_time")),
+            treat_prior_boot_as_dead=True,
+        )
+    )
+    child_pid = _int_or_none(payload.get("child_pid"))
+    child_state: LivenessState = (
+        "dead"
+        if child_pid is None
+        else probe_owner_liveness(
+            host=host,
+            pid=child_pid,
+            boot_id=boot_id,
+            pidns=pidns,
+            create_time=_float_or_none(payload.get("child_create_time")),
+            treat_prior_boot_as_dead=True,
+        )
+    )
+    return owner_state, child_state
 
 
-def _slot_id_from_dir(slot_dir: Path) -> int:
-    name = slot_dir.name
-    if name.startswith("slot-"):
-        parsed = _int_or_none(name.removeprefix("slot-"))
-        if parsed is not None:
-            return parsed
-    return -1
-
-
-def _process_alive(pid: int | None, create_time: float | None) -> bool:
-    if pid is None:
+def _is_slot_reclaimable(payload: Mapping[str, object], *, now_epoch: float) -> bool:
+    owner_state, child_state = _probe_slot_states(payload)
+    if owner_state != "dead" or child_state != "dead":
         return False
-    try:
-        proc = psutil.Process(pid)
-        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+    # If the owner died before record_child ran, wait UNRECORDED_LEASE_GRACE_S
+    # so a child spawned right before the crash is not double-booked.
+    if _int_or_none(payload.get("child_pid")) is None:
+        acquired_epoch = _float_or_none(payload.get("acquired_epoch"))
+        if acquired_epoch is not None and (now_epoch - acquired_epoch) < UNRECORDED_LEASE_GRACE_S:
             return False
-        if create_time is None:
-            return True
-        return abs(float(proc.create_time()) - create_time) < PROCESS_CREATE_TIME_TOLERANCE_S
-    except psutil.AccessDenied:
-        return True
-    except psutil.NoSuchProcess:
-        return False
-
-
-def _remove_slot(slot_dir: Path) -> bool:
-    try:
-        shutil.rmtree(slot_dir)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        log.warning("Failed to reclaim stale host admission slot %s", slot_dir, exc_info=True)
-        return False
     return True
 
 
-def _age_s(path: Path) -> float:
+def _read_slots_map(state_path: Path) -> dict[str, dict[str, object]]:
     try:
-        return max(0.0, time.time() - path.stat().st_mtime)
-    except OSError:
-        return 0.0
+        text = state_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    try:
+        raw = cast(object, json.loads(text))
+    except json.JSONDecodeError as exc:
+        msg = f"Corrupt host admission state file: {state_path}"
+        raise OSError(msg) from exc
+    if not isinstance(raw, dict):
+        msg = f"Invalid host admission state file shape: {state_path}"
+        raise OSError(msg)
+    raw_slots = cast("dict[object, object]", raw).get("slots")
+    if not isinstance(raw_slots, dict):
+        msg = f"Invalid host admission slots table: {state_path}"
+        raise OSError(msg)
+    out: dict[str, dict[str, object]] = {}
+    for key, val in cast("dict[object, object]", raw_slots).items():
+        if isinstance(val, dict):
+            out[str(key)] = {str(k): v for k, v in cast("dict[object, object]", val).items()}
+    return out
+
+
+def _write_slots_map(
+    state_path: Path, namespace: str, slots: Mapping[str, Mapping[str, object]]
+) -> None:
+    payload = {
+        "schema": SLOTS_SCHEMA,
+        "namespace": namespace,
+        "slots": slots,
+    }
+    atomic_write_text(
+        state_path,
+        json.dumps(payload, indent=2, sort_keys=True),
+        make_parents=True,
+    )
 
 
 def _int_or_none(value: object) -> int | None:
@@ -449,6 +476,12 @@ def _float_or_none(value: object) -> float | None:
         return float(value)
     except TypeError, ValueError:
         return None
+
+
+def _str_or_none(value: object) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    return None
 
 
 def _now() -> str:

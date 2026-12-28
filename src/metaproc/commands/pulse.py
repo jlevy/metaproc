@@ -26,12 +26,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-import psutil
 import typer
 
 from metaproc import paths as paths_mod
 from metaproc.cli import app
 from metaproc.io import read_yaml_file
+from metaproc.io.orchestrator_lease import is_orchestrator_alive
 
 # Pool-event names that signal a halt/failure worth surfacing in recent_halts.
 _HALT_EVENTS = frozenset({"step_fail", "item_fail", "process_failed", "host_suspended"})
@@ -127,7 +127,7 @@ def gather_pulse(run_dir: Path) -> PulseMetrics:
         raw_pid = data.get("owner_pid")
         orch_pid = raw_pid if isinstance(raw_pid, int) else None
         hb_age_s = _iso_age_s(data.get("last_heartbeat_at"))
-        if orch_pid is not None and psutil.pid_exists(orch_pid):
+        if is_orchestrator_alive(run_dir):
             orch_state = "alive"
 
     done: int | None = None
