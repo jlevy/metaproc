@@ -451,11 +451,11 @@ Create a new run ID only when a clean duplicate run is intentional.
 
 Local agent launches contend for shared host slots.
 Admission runs through a disk-backed semaphore under
-`~/.metaproc/runpool/host-slots/<namespace>/`, where a slot is claimed by atomic `mkdir`
-and holds a lease naming the owning process.
-Standalone pools acquire slots inside RunPool and propagate an admission timeout or
-error. Under `run-process`, agent leaves acquire an outer scalar-path gate before
-submitting to the run-owned pool.
+`~/.metaproc/runpool/host-slots/<namespace>/`, where an `xflock` directory lock
+(`slots.lock`) serializes an atomically written `slots.json` lease table naming each
+owning process. Standalone pools acquire slots inside RunPool and propagate an admission
+timeout or error. Under `run-process`, agent leaves acquire an outer scalar-path gate
+before submitting to the run-owned pool.
 This path fails open after a 60-second wait: it logs the failure, records
 `host_admission_denied` with `decision: bypass` and `waited_s`, and launches without a
 slot, including when the leaf belongs to a mapped step.

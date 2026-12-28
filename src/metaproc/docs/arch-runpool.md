@@ -413,17 +413,19 @@ A local agent leaf with no run-owned pool acquires an outer scalar-path gate aro
 launch instead. The default namespace is shared by local agent profiles:
 
 ```text
-~/.metaproc/runpool/host-slots/local-agents/slot-N/
+~/.metaproc/runpool/host-slots/local-agents/slots.json
+~/.metaproc/runpool/host-slots/local-agents/slots.lock/
 ```
 
-Each slot is acquired by atomic directory creation and contains a lease with the owner
-PID, label, pool id, limit, and timestamps.
+All slot mutations in a namespace are serialized by a single `xflock` directory lock
+(`slots.lock/`) guarding an atomically published `slots.json` table containing each
+slot’s owner scope (host, boot ID, PID namespace, PID, process create time), label, pool
+id, limit, and timestamps.
 Pool-owned admission also records the launched child identity; the outer scalar path
 records only the owner.
-Stale reclamation checks the recorded process identities and uses a grace period for
-incomplete leases. A surviving child is protected only when its identity was recorded.
-The stale check and removal are separate operations, so concurrent reclamation is not
-protected by the atomic slot-creation primitive.
+Stale reclamation checks the recorded process identities inside `slots.lock/` and uses a
+grace period for leases whose owner died before recording a child.
+A surviving child is protected once its identity is recorded.
 
 A pool configured to fail open, which is how `run-process` configures its run-owned
 pool, and the outer scalar path both wait 60 seconds and then launch without a lease:
@@ -461,9 +463,9 @@ needs, with the admission limitations above taken into account.
 
 ## Locking Primitive
 
-RunPool host coordination uses atomic directory creation as its locking primitive.
-A held slot is a directory, and lease metadata inside that directory describes the
-owner, child process, timestamps, and stale-reclaim evidence.
+RunPool host coordination uses `xflock` directory locks (`slots.lock/`) as its
+shared-filesystem locking primitive, guarding an atomically written `slots.json` slot
+table containing owner, child process, timestamps, and stale-reclaim evidence.
 
 Use the existing mkdir-based helpers and patterns for RunPool and RunPool-adjacent
 coordination. Do not introduce `flock(2)`, `fcntl.flock`, `fcntl.lockf`, `filelock`,
@@ -480,9 +482,10 @@ filesystems such as NFS, Filestore, and SMB:
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `xflock`. `host_admission.py` owns the RunPool slot lease format
-because it needs lease-content-aware stale checks using PID and process create-time
-evidence.
+The reusable helper is `xflock`. `host_admission.py` serializes mutations to its
+namespace slot table (`slots.json`) with a single `slots.lock` `xflock` directory lock
+and reclaims a slot only when both the owner and any recorded child process are proven
+dead in the same host/boot/PID-namespace scope.
 
 ## Visibility Contract
 
@@ -514,7 +517,7 @@ It should include:
 
 `pool host-slots` is the supported live view for the disk-backed host admission gate.
 Operators should use it instead of ad hoc reads of
-`~/.metaproc/runpool/host-slots/.../lease.json`.
+`~/.metaproc/runpool/host-slots/.../slots.json`.
 
 Readers must handle `.jsonl` and its compressed forms (`.jsonl.gz`, `.jsonl.zst`)
 transparently. Historical status files from before a new telemetry field existed should

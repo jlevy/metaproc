@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import psutil
 import pytest
 from strif import atomic_output_file
 from xflock import ForeignEntriesLeftoverError, LockLostError, acquire_xflock, release_xflock
@@ -17,10 +18,12 @@ from xflock import ForeignEntriesLeftoverError, LockLostError, acquire_xflock, r
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
 from metaproc.io.orchestrator_lease import (
+    LEASE_SCHEMA_VERSION,
     LeaseHeartbeat,
     _lease_lock_path,
     _LeaseWriteLock,
     _now_iso,
+    _reset_owned_lease_tokens_in_child,
     acquire_lease,
     clear_orchestrator_lease,
     is_orchestrator_alive,
@@ -236,7 +239,7 @@ class TestReleaseLease:
 
 class TestLeaseLiveness:
     def test_permission_denied_pid_probe_counts_as_alive(self, tmp_path: Path) -> None:
-        """EPERM means the PID exists, so status must not mark the lease stale."""
+        """AccessDenied means the PID exists, so status must not mark the lease stale."""
         state_dir = tmp_path / STATE_DIR
         state_dir.mkdir(parents=True)
         lease_path = state_dir / ORCHESTRATOR_LEASE_FILE
@@ -252,8 +255,64 @@ class TestLeaseLiveness:
         with atomic_output_file(lease_path) as tmp:
             Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
 
-        with patch("metaproc.io.orchestrator_lease.os.kill", side_effect=PermissionError):
+        with patch(
+            "metaproc.io.process_liveness.psutil.Process",
+            side_effect=psutil.AccessDenied(424242),
+        ):
             assert is_orchestrator_alive(tmp_path) is True
+
+    def test_does_not_evict_proven_live_local_owner_even_with_expired_heartbeat(
+        self, tmp_path: Path
+    ) -> None:
+        """Same-scope live PID is never taken over by age alone."""
+        path = acquire_lease(tmp_path)
+        data = read_yaml_file(path)
+        data["last_heartbeat_at"] = "2020-01-01T00:00:00"
+        with atomic_output_file(path) as tmp:
+            Path(tmp).write_text(to_yaml_string(data), encoding="utf-8")
+
+        assert is_orchestrator_alive(tmp_path) is True
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(tmp_path)
+
+    def test_remote_schema2_lease_uses_fs_mtime_not_skewed_wall_clock(self, tmp_path: Path) -> None:
+        state_dir = tmp_path / STATE_DIR
+        state_dir.mkdir(parents=True)
+        lease_path = state_dir / ORCHESTRATOR_LEASE_FILE
+        remote = {
+            "lease_schema": LEASE_SCHEMA_VERSION,
+            "owner_type": "local",
+            "owner_host": "other-host.invalid",
+            "owner_boot_id": "remote-boot",
+            "owner_pid": 12345,
+            "owner_token": "remote-tok",
+            "started_at": "2020-01-01T00:00:00",
+            "last_heartbeat_at": "2020-01-01T00:00:00",
+            "heartbeat_seq": 4,
+        }
+        with atomic_output_file(lease_path) as tmp:
+            Path(tmp).write_text(to_yaml_string(remote), encoding="utf-8")
+
+        # Fresh mtime (just written) despite skewed old ISO timestamp -> refuse takeover.
+        with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
+            acquire_lease(tmp_path)
+
+        # Future ISO timestamp + old mtime -> stale, allow takeover.
+        remote["last_heartbeat_at"] = "2099-01-01T00:00:00"
+        with atomic_output_file(lease_path) as tmp:
+            Path(tmp).write_text(to_yaml_string(remote), encoding="utf-8")
+        old_mtime = time.time() - 600
+        os.utime(lease_path, (old_mtime, old_mtime))
+
+        acquired = acquire_lease(tmp_path)
+        assert read_yaml_file(acquired)["owner_pid"] == os.getpid()
+
+    def test_fork_reset_prevents_child_from_mutating_parent_lease(self, tmp_path: Path) -> None:
+        path = acquire_lease(tmp_path)
+        _reset_owned_lease_tokens_in_child()
+        assert update_heartbeat(tmp_path) is False
+        release_lease(tmp_path)
+        assert path.exists()
 
 
 class TestLeaseHeartbeat:
@@ -266,9 +325,129 @@ class TestLeaseHeartbeat:
     def test_heartbeat_updates(self, tmp_path: Path) -> None:
         acquire_lease(tmp_path)
 
-        with LeaseHeartbeat(tmp_path, interval=1):
-            time.sleep(1.5)  # Wait for at least one heartbeat
+        with LeaseHeartbeat(tmp_path, interval=0.05):
+            time.sleep(0.2)
 
         second = read_yaml_file(tmp_path / STATE_DIR / ORCHESTRATOR_LEASE_FILE)
-        # The heartbeat should have been updated at least once.
         assert "last_heartbeat_at" in second
+        assert second["heartbeat_seq"] >= 1
+
+    def test_heartbeat_detects_displacement_and_invokes_callback(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        reasons: list[str] = []
+        with LeaseHeartbeat(tmp_path, interval=0.05, on_lease_lost=reasons.append) as hb:
+            # Another orchestrator takes over the lease.
+            acquire_lease(tmp_path, force=True)
+            assert hb.lost_event.wait(timeout=2.0) is True
+        assert hb.lost is True
+        assert reasons and "taken over" in reasons[0]
+
+    def test_heartbeat_treats_lock_lost_error_as_fatal(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        reasons: list[str] = []
+        with (
+            patch(
+                "metaproc.io.orchestrator_lease.update_heartbeat",
+                side_effect=LockLostError(
+                    "stolen", lock_path=_lease_lock_path(tmp_path), token="t"
+                ),
+            ),
+            LeaseHeartbeat(tmp_path, interval=0.05, on_lease_lost=reasons.append) as hb,
+        ):
+            assert hb.lost_event.wait(timeout=2.0) is True
+        assert reasons and "write lock lost" in reasons[0]
+
+    def test_heartbeat_aborts_after_sustained_transient_errors(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        reasons: list[str] = []
+        with (
+            patch(
+                "metaproc.io.orchestrator_lease.update_heartbeat",
+                side_effect=OSError("NFS EIO"),
+            ),
+            LeaseHeartbeat(
+                tmp_path,
+                interval=0.05,
+                stale_threshold_s=0.1,
+                on_lease_lost=reasons.append,
+            ) as hb,
+        ):
+            assert hb.lost_event.wait(timeout=2.0) is True
+        assert reasons and "NFS EIO" in reasons[0]
+
+    def test_acquire_lease_fails_closed_on_unreadable_lease_file(self, tmp_path: Path) -> None:
+        path = acquire_lease(tmp_path)
+        with (
+            patch(
+                "metaproc.io.orchestrator_lease.read_yaml_file",
+                side_effect=OSError("transient NFS EIO"),
+            ),
+            pytest.raises(CLIError, match="Cannot read existing orchestrator lease"),
+        ):
+            acquire_lease(tmp_path)
+        assert path.exists()
+
+    def test_heartbeat_retries_transient_read_error_before_aborting(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        calls = {"n": 0}
+        real_read = read_yaml_file
+
+        def flaky_read(p: Path) -> object:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("single transient NFS blip")
+            return real_read(p)
+
+        reasons: list[str] = []
+        with (
+            patch("metaproc.io.orchestrator_lease.read_yaml_file", side_effect=flaky_read),
+            LeaseHeartbeat(
+                tmp_path,
+                interval=0.05,
+                stale_threshold_s=1.0,
+                on_lease_lost=reasons.append,
+            ) as hb,
+        ):
+            time.sleep(0.25)
+            assert hb.lost is False
+        assert not reasons
+        assert calls["n"] >= 2
+
+    def test_release_lease_skips_lock_when_token_already_forgotten(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        _reset_owned_lease_tokens_in_child()
+        with patch.object(
+            _LeaseWriteLock, "__enter__", side_effect=AssertionError("should not acquire lock")
+        ):
+            release_lease(tmp_path)
+
+    def test_remote_schema2_stat_error_fails_closed(self, tmp_path: Path) -> None:
+        state_dir = tmp_path / STATE_DIR
+        state_dir.mkdir(parents=True)
+        lease_path = state_dir / ORCHESTRATOR_LEASE_FILE
+        remote = {
+            "lease_schema": LEASE_SCHEMA_VERSION,
+            "owner_type": "local",
+            "owner_host": "other-host.invalid",
+            "owner_boot_id": "remote-boot",
+            "owner_pid": 12345,
+            "owner_token": "remote-tok",
+            "started_at": "2020-01-01T00:00:00",
+            "last_heartbeat_at": "2020-01-01T00:00:00",
+            "heartbeat_seq": 1,
+        }
+        with atomic_output_file(lease_path) as tmp:
+            Path(tmp).write_text(to_yaml_string(remote), encoding="utf-8")
+
+        real_stat = Path.stat
+
+        def failing_stat(self: Path, *args: object, **kwargs: object) -> object:
+            if self == lease_path:
+                raise OSError("ESTALE")
+            return real_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch.object(Path, "stat", failing_stat),
+            pytest.raises(CLIError, match="Another orchestrator holds the lease"),
+        ):
+            acquire_lease(tmp_path)

@@ -529,6 +529,142 @@ def test_run_process_preserves_original_failure_when_pool_shutdown_also_fails(
     pool.shutdown.assert_awaited_once()
 
 
+def test_run_process_cancels_and_skips_finalizers_on_lease_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from metaproc.io.orchestrator_lease import (  # noqa: PLC0415 -- test-only lease helper
+        LeaseHeartbeat,
+    )
+
+    process_path = tmp_path / "lease-loss.process.md"
+    process_path.write_text(
+        "---\nprocess:\n  name: lease-loss\n  steps:\n    - id: noop\n"
+        "      mode: code\n      command: 'true'\n---\n"
+    )
+    run_dir = tmp_path / "runs" / "run-1"
+    context = RunExecutionContext.create(
+        max_concurrency=None,
+        run_dir=run_dir,
+        enable_run_pool=True,
+    )
+    assert context.run_pool_owner is not None
+    pool = MagicMock()
+    pool.shutdown = AsyncMock()
+    context.run_pool_owner.pool = pool
+
+    async def slow_orchestration(**_kwargs: object) -> None:
+        # Simulate another orchestrator process taking over the lease mid-run.
+        lease_file = run_dir / ".state" / "orchestrator-lease.yaml"
+        data = read_yaml_file(lease_file)
+        data["owner_token"] = "foreign-orchestrator-token"
+        lease_file.write_text(to_yaml_string(data), encoding="utf-8")
+        await asyncio.sleep(10)
+
+    finalizers_called: list[str] = []
+    monkeypatch.setattr("metaproc.commands.run_process._orchestrate", slow_orchestration)
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.RunExecutionContext.create",
+        lambda **_kwargs: context,
+    )
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.LeaseHeartbeat",
+        lambda rd, **kw: LeaseHeartbeat(rd, interval=0.05, **kw),
+    )
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.finalize_run_resources",
+        lambda *_a, **_kw: finalizers_called.append("resources"),
+    )
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.finalize_operations_summary",
+        lambda *_a, **_kw: finalizers_called.append("operations"),
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(process_path),
+            "--var",
+            f"RUNS_DIR={tmp_path / 'runs'}",
+            "--var",
+            "RUN_ID=run-1",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "Lost orchestrator lease" in (result.output + str(result.exception or ""))
+    pool.suppress_status_writes.assert_called_once_with()
+    pool.shutdown.assert_awaited_once_with(timeout_s=0.0)
+    assert finalizers_called == []
+    assert (run_dir / ".state" / "orchestrator-lease.yaml").exists()
+
+
+def test_run_process_skips_finalizers_when_non_cancel_error_and_lease_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from metaproc.io.orchestrator_lease import (  # noqa: PLC0415 -- test-only lease helper
+        LeaseHeartbeat,
+    )
+
+    process_path = tmp_path / "lease-loss-err.process.md"
+    process_path.write_text(
+        "---\nprocess:\n  name: lease-loss-err\n  steps:\n    - id: noop\n"
+        "      mode: code\n      command: 'true'\n---\n"
+    )
+    run_dir = tmp_path / "runs" / "run-1"
+    boom = RuntimeError("step boom")
+
+    async def fail_after_lease_loss(**kwargs: object) -> None:
+        exec_ctx = kwargs["execution_context"]
+        assert isinstance(exec_ctx, RunExecutionContext)
+        lease_file = run_dir / ".state" / "orchestrator-lease.yaml"
+        data = read_yaml_file(lease_file)
+        data["owner_token"] = "foreign-orchestrator-token"
+        lease_file.write_text(to_yaml_string(data), encoding="utf-8")
+        # Wait for the heartbeat thread to observe displacement and cancel us,
+        # then exit via a non-CancelledError exception (simulating a task that
+        # failed with a domain error at the same moment the lease was lost).
+        try:
+            await asyncio.sleep(2.0)
+        except asyncio.CancelledError:
+            pass
+        assert exec_ctx.lease_lost_event.is_set()
+        raise boom
+
+    finalizers_called: list[str] = []
+    monkeypatch.setattr("metaproc.commands.run_process._orchestrate", fail_after_lease_loss)
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.LeaseHeartbeat",
+        lambda rd, **kw: LeaseHeartbeat(rd, interval=0.05, **kw),
+    )
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.finalize_run_resources",
+        lambda *_a, **_kw: finalizers_called.append("resources"),
+    )
+    monkeypatch.setattr(
+        "metaproc.commands.run_process.finalize_operations_summary",
+        lambda *_a, **_kw: finalizers_called.append("operations"),
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(process_path),
+            "--var",
+            f"RUNS_DIR={tmp_path / 'runs'}",
+            "--var",
+            "RUN_ID=run-1",
+        ],
+    )
+
+    assert result.exception is boom
+    assert finalizers_called == []
+    assert (run_dir / ".state" / "orchestrator-lease.yaml").exists()
+
+
 def test_agent_subprocesses_do_not_block_the_dag_event_loop(tmp_path: Path) -> None:
     """Independent non-fan-out agent steps can occupy the same DAG level."""
     barrier_script = tmp_path / "barrier.py"

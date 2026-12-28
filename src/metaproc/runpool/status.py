@@ -12,10 +12,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-import psutil
 from pydantic import BaseModel, Field
 
 from metaproc.io import atomic_output_file, new_dump_yaml, read_yaml_file
+from metaproc.io.process_liveness import is_local_pid_alive
 from metaproc.osutils.memory_pressure import PressureLevel
 from metaproc.runpool.concurrency import ConcurrencyPlan
 
@@ -266,11 +266,7 @@ def write_scale_override(path: Path, scale_override: ScaleOverride) -> None:
 
 
 def is_pool_alive(status: RunPoolStatus) -> bool:
-    """Check if the pool process is still running."""
+    """Check if the pool process is still running (fail-closed on AccessDenied)."""
     if status.stopped_at is not None:
         return False
-    try:
-        proc = psutil.Process(status.pid)
-        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-    except psutil.NoSuchProcess, psutil.AccessDenied:
-        return False
+    return is_local_pid_alive(status.pid)

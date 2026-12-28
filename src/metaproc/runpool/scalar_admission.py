@@ -126,6 +126,6 @@ async def admitted_launch(
     finally:
         if lease is not None:
             try:
-                gate.release(lease)
+                await gate.arelease(lease)
             except OSError as exc:
                 logger.warning("could not release host admission slot for %s: %s", label, exc)

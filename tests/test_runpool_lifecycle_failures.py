@@ -13,7 +13,7 @@ from typing import override
 import pytest
 
 from metaproc.runpool.backend import LaunchHandle, LocalBackend, PreparedLaunch
-from metaproc.runpool.host_admission import HostAdmissionLease
+from metaproc.runpool.host_admission import HostAdmissionLease, list_host_admission_slots
 from metaproc.runpool.pool import ProcessConfig, RunPool, RunPoolConfig
 
 
@@ -94,7 +94,7 @@ def _run_failure_case(
             with pytest.raises(OSError, match=expected):
                 await pool.submit(_sleeping_process())
             await _assert_capacity_reusable(pool, external)
-            assert not any((tmp_path / "host-slots").rglob("lease.json"))
+            assert list_host_admission_slots(root_dir=tmp_path / "host-slots") == []
             if backend.handles:
                 assert lifecycle.index("kill") < lifecycle.index("release")
                 assert backend.handles[0]._process is not None
@@ -205,7 +205,7 @@ def test_host_slot_released_logging_failure_does_not_leak_capacity(
             )
             assert result.exit_code == 0
             await _assert_capacity_reusable(pool, external)
-            assert not any((tmp_path / "host-slots").rglob("lease.json"))
+            assert list_host_admission_slots(root_dir=tmp_path / "host-slots") == []
         finally:
             with contextlib.suppress(BaseException):
                 await pool.shutdown(timeout_s=0)

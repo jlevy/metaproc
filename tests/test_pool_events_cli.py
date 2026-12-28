@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from metaproc import paths as paths_mod
 from metaproc.cli import app
+from metaproc.io.process_liveness import current_owner_scope
 from metaproc.runpool.status import (
     ControllerStatus,
     ScaleOverride,
@@ -205,24 +206,32 @@ def test_pool_health_reads_v2_scoped_streams(tmp_path: Path) -> None:
 
 
 def test_pool_host_slots_lists_disk_backed_leases(tmp_path: Path) -> None:
-    slot_dir = tmp_path / "local-agents" / "slot-0"
-    slot_dir.mkdir(parents=True)
+    namespace_dir = tmp_path / "local-agents"
+    namespace_dir.mkdir(parents=True)
     current_pid = os.getpid()
-    (slot_dir / "lease.json").write_text(
+    (namespace_dir / "slots.json").write_text(
         json.dumps(
             {
-                "schema": "metaproc.runpool.host-admission/v1",
+                "schema": "metaproc.runpool.host-admission/v2",
                 "namespace": "local-agents",
-                "slot_id": 0,
-                "limit": 8,
-                "label": "ticker=TEST",
-                "pool_id": "pool-test",
-                "owner_pid": current_pid,
-                "owner_create_time": psutil.Process(current_pid).create_time(),
-                "child_pid": None,
-                "child_create_time": None,
-                "acquired_at": "2026-05-18T00:00:00Z",
-                "updated_at": "2026-05-18T00:00:00Z",
+                "slots": {
+                    "0": {
+                        "schema": "metaproc.runpool.host-admission/v2",
+                        "namespace": "local-agents",
+                        "slot_id": 0,
+                        "limit": 8,
+                        "token": "tok-0",
+                        "label": "ticker=TEST",
+                        "pool_id": "pool-test",
+                        "owner_host": current_owner_scope().host,
+                        "owner_pid": current_pid,
+                        "owner_create_time": psutil.Process(current_pid).create_time(),
+                        "child_pid": None,
+                        "child_create_time": None,
+                        "acquired_at": "2026-05-18T00:00:00Z",
+                        "updated_at": "2026-05-18T00:00:00Z",
+                    }
+                },
             }
         ),
         encoding="utf-8",

@@ -19,11 +19,12 @@ import re
 import shlex
 import subprocess
 import textwrap
+import threading
 import time
 import traceback
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -241,7 +242,12 @@ from metaproc.engine.write_boundary import (
 from metaproc.errors import AttemptTerminalConflictError, CLIError, ValidationError
 from metaproc.io import from_yaml_string, read_yaml_file, to_yaml_string
 from metaproc.io.digests import file_sha256
-from metaproc.io.orchestrator_lease import LeaseHeartbeat, acquire_lease, release_lease
+from metaproc.io.orchestrator_lease import (
+    LeaseHeartbeat,
+    LeaseLostError,
+    acquire_lease,
+    release_lease,
+)
 from metaproc.io.overrides import (
     OverridesDocument,
     is_step_overridden,
@@ -498,10 +504,12 @@ class RunPoolOwner:
         self.lane_profiles = set() if code_only else {execution_profile}
         return self.pool
 
-    async def close(self) -> None:
+    async def close(self, *, immediate: bool = False, skip_status_write: bool = False) -> None:
         """Drain every submission before the parent run releases its lease."""
         if self.pool is not None:
-            await self.pool.shutdown()
+            if skip_status_write:
+                self.pool.suppress_status_writes()
+            await self.pool.shutdown(timeout_s=0.0 if immediate else None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -547,6 +555,7 @@ class RunExecutionContext(_PlanningProfiles):
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
     finish_pass_only: bool = False
+    lease_lost_event: threading.Event = dataclasses.field(default_factory=threading.Event)
 
     @classmethod
     def create(
@@ -640,9 +649,13 @@ class RunExecutionContext(_PlanningProfiles):
 
     async def aclose(self) -> None:
         """Drain the adaptive pool, then the run-owned synchronous executor."""
+        lease_lost = self.lease_lost_event.is_set()
         try:
             if self.run_pool_owner is not None:
-                await self.run_pool_owner.close()
+                await self.run_pool_owner.close(
+                    immediate=lease_lost,
+                    skip_status_write=lease_lost,
+                )
         finally:
             self.close()
 
@@ -6948,23 +6961,24 @@ async def _orchestrate(
                 ]
             )
         except asyncio.CancelledError:
-            for step_id in runnable:
-                if step_states[step_id].get("state") == "running":
-                    step_states[step_id] = {
-                        "state": "cancelled",
-                        "started_at": step_states[step_id].get("started_at"),
-                        "completed_at": _now_iso(),
-                    }
-            _write_process_status(
-                run_dir,
-                spec.name,
-                step_states,
-                started_at,
-                active_step_ids=active_ids,
-                selected_scope_step=status_selection,
-                selected_scope_steps=batch_paths,
-                selected_scope_mode=status_mode,
-            )
+            if not execution_context.lease_lost_event.is_set():
+                for step_id in runnable:
+                    if step_states[step_id].get("state") == "running":
+                        step_states[step_id] = {
+                            "state": "cancelled",
+                            "started_at": step_states[step_id].get("started_at"),
+                            "completed_at": _now_iso(),
+                        }
+                _write_process_status(
+                    run_dir,
+                    spec.name,
+                    step_states,
+                    started_at,
+                    active_step_ids=active_ids,
+                    selected_scope_step=status_selection,
+                    selected_scope_steps=batch_paths,
+                    selected_scope_mode=status_mode,
+                )
             raise
         events.level_complete(_level_idx, time.monotonic() - level_start_t)
 
@@ -8090,6 +8104,7 @@ def run_process_command(
 
     finalization_state = FinalizationState.COMPLETED
     terminal_error: BaseException | None = None
+    lease_lost_flag = False
     try:
         _publish_run_plan(
             run_dir,
@@ -8099,12 +8114,10 @@ def run_process_command(
             spec=spec,
             variables=variables,
         )
-        with (
-            LeaseHeartbeat(run_dir),
-            ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events,
-        ):
+        with ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events:
 
             async def _run_local_process() -> None:
+                nonlocal lease_lost_flag
                 execution_context = RunExecutionContext.create(
                     backend_name=backend,
                     max_concurrency=max_concurrency,
@@ -8130,40 +8143,78 @@ def run_process_command(
                     namespace_default_models=resume_record.namespace_default_models,
                     profile_model_overrides=profile_model_overrides,
                 )
+                loop = asyncio.get_running_loop()
+                orchestrate_task: asyncio.Task[None] | None = None
+
+                def _cancel_for_lease_loss() -> None:
+                    execution_context.cancellation_event.set()
+                    if orchestrate_task is not None and not orchestrate_task.done():
+                        orchestrate_task.cancel()
+
+                def _on_lease_lost(_reason: str) -> None:
+                    execution_context.lease_lost_event.set()
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_cancel_for_lease_loss)
+
+                heartbeat = LeaseHeartbeat(run_dir, on_lease_lost=_on_lease_lost)
                 primary_error: BaseException | None = None
+                heartbeat.start()
                 try:
-                    await _orchestrate(
-                        spec=spec,
-                        plan=active_plan,
-                        collection_plan=plan,
-                        variables=variables,
-                        process_path=process_path,
-                        process_dir=process_dir,
-                        run_dir=run_dir,
-                        run_id=run_id,
-                        execution_context=execution_context,
-                        scope_execution_profile=variant or None,
-                        out=out,
-                        events=events,
-                    )
-                except BaseException as exc:
-                    primary_error = exc
-                    if isinstance(exc, asyncio.CancelledError):
-                        execution_context.cancellation_event.set()
-                    raise
-                finally:
                     try:
-                        await execution_context.aclose()
-                    except BaseException as cleanup_exc:
-                        if primary_error is None:
-                            raise
-                        primary_error.add_note(
-                            f"run-owned execution cleanup also failed: {cleanup_exc!r}"
+                        orchestrate_task = asyncio.create_task(
+                            _orchestrate(
+                                spec=spec,
+                                plan=active_plan,
+                                collection_plan=plan,
+                                variables=variables,
+                                process_path=process_path,
+                                process_dir=process_dir,
+                                run_dir=run_dir,
+                                run_id=run_id,
+                                execution_context=execution_context,
+                                scope_execution_profile=variant or None,
+                                out=out,
+                                events=events,
+                            )
                         )
-                        log.exception(
-                            "run-owned execution cleanup failed after process failure for %s",
-                            run_dir,
-                        )
+                        await orchestrate_task
+                    except BaseException as exc:
+                        primary_error = exc
+                        if isinstance(exc, asyncio.CancelledError):
+                            execution_context.cancellation_event.set()
+                        raise
+                    finally:
+                        try:
+                            await execution_context.aclose()
+                        except BaseException as cleanup_exc:
+                            if primary_error is None:
+                                primary_error = cleanup_exc
+                                raise
+                            primary_error.add_note(
+                                f"run-owned execution cleanup also failed: {cleanup_exc!r}"
+                            )
+                            log.exception(
+                                "run-owned execution cleanup failed after process failure for %s",
+                                run_dir,
+                            )
+                except BaseException:
+                    heartbeat.stop()
+                    if heartbeat.lost:
+                        lease_lost_flag = True
+                        reason = heartbeat.lost_reason or "lease was displaced"
+                        if isinstance(primary_error, asyncio.CancelledError):
+                            raise LeaseLostError(
+                                f"Lost orchestrator lease for {run_dir}: {reason}"
+                            ) from primary_error
+                        if primary_error is not None:
+                            primary_error.add_note(f"orchestrator lease was also lost: {reason}")
+                    raise
+                else:
+                    heartbeat.stop()
+                    if heartbeat.lost:
+                        lease_lost_flag = True
+                        reason = heartbeat.lost_reason or "lease was displaced"
+                        raise LeaseLostError(f"Lost orchestrator lease for {run_dir}: {reason}")
 
             asyncio.run(_run_local_process())
 
@@ -8195,32 +8246,35 @@ def run_process_command(
         raise
     finally:
         try:
-            try:
-                finalize_run_resources(
-                    run_dir,
-                    outcome=finalization_state,
-                    trigger="terminal",
-                    terminal_error=terminal_error,
-                    bundle=snapshot_bundle,
-                )
-            except Exception:  # noqa: BLE001 - reporting cannot replace process outcome
-                log.exception("resource finalization failed for %s", run_dir)
-            except BaseException:
-                # Preserve an already-propagating process failure even if reporting is
-                # interrupted. With no prior failure, retain normal BaseException
-                # semantics after releasing the lease below.
-                if terminal_error is None:
-                    raise
-                log.exception("resource finalization interrupted for %s", run_dir)
-            # Reads the resource summary written above and logs its own failures.
-            try:
-                finalize_operations_summary(run_dir, outcome=finalization_state)
-            except BaseException:
-                if terminal_error is None:
-                    raise
-                log.exception("operations summary interrupted for %s", run_dir)
+            # A displaced orchestrator must not overwrite the new owner's live summaries.
+            if not lease_lost_flag and not isinstance(terminal_error, LeaseLostError):
+                try:
+                    finalize_run_resources(
+                        run_dir,
+                        outcome=finalization_state,
+                        trigger="terminal",
+                        terminal_error=terminal_error,
+                        bundle=snapshot_bundle,
+                    )
+                except Exception:  # noqa: BLE001 - reporting cannot replace process outcome
+                    log.exception("resource finalization failed for %s", run_dir)
+                except BaseException:
+                    # Preserve an already-propagating process failure even if reporting is
+                    # interrupted. With no prior failure, retain normal BaseException
+                    # semantics after releasing the lease below.
+                    if terminal_error is None:
+                        raise
+                    log.exception("resource finalization interrupted for %s", run_dir)
+                # Reads the resource summary written above and logs its own failures.
+                try:
+                    finalize_operations_summary(run_dir, outcome=finalization_state)
+                except BaseException:
+                    if terminal_error is None:
+                        raise
+                    log.exception("operations summary interrupted for %s", run_dir)
         finally:
-            release_lease(run_dir)
+            if not lease_lost_flag and not isinstance(terminal_error, LeaseLostError):
+                release_lease(run_dir)
 
     overall_elapsed = fmt_timedelta(time.monotonic() - overall_start)
     out.progress(f"\n=== Process '{spec.name}' completed ({overall_elapsed}) ===")
