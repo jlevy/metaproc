@@ -10,6 +10,10 @@ listed on GitHub. See the [changelog](CHANGELOG.md) and
 
 ## Release Follow-Ups
 
+- **Split verify/build from OIDC publish in `.github/workflows/publish.yml`**
+  (`mp-jan7`): isolate `make verify` and distribution building in a read-only job before
+  the minimal `environment: pypi` / `id-token: write` publish job, and verify job
+  topology in `devtools/check_supply_chain.py` before tagging v0.8.0.
 - **Re-port the Metabrowser plugin to browser SDK 0.7**: the port’s plugin code is in
   main and runs on the pinned Metabrowser 0.9.1, so only the host contract was withdrawn
   for v0.6.1 — the `metabrowser==0.12.0` pin, its cool-off exception and cutoff, and the
@@ -56,6 +60,12 @@ listed on GitHub. See the [changelog](CHANGELOG.md) and
   owns client upgrades, October Vertex retirements, and uncertain routes and pricing.
   [Catalog maintenance](docs/project/model-catalog-maintenance.md) defines the recurring
   review procedure.
+
+- **Agent operations summary (draft)** (`mp-enxg`): the
+  [draft plan](docs/project/specs/active/plan-2026-09-11-agent-operations-summary.md)
+  tracks automatic trace extraction, primary-evidence freshness, and run-to-run
+  comparison phases beyond the shipped on-disk summary slice (not yet decomposed into
+  implementation beads).
 
 ## Deferred Quality Ratchets
 

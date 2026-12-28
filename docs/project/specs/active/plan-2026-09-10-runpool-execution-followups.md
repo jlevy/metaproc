@@ -8,14 +8,17 @@ tracking_bead: mp-7p3z
 ---
 # Plan: Execution Stability, Operator Diagnostics, and Flexibility
 
-**Date:** 2026-09-10 (last updated 2026-09-15)
+**Date:** 2026-09-10 (last updated 2026-12-28)
 
 **Status:** In review.
 F1–F3 are implemented in [pull request 75](https://github.com/jlevy/metaproc/pull/75);
-F4–F10 remain open.
-The pooled native-transcript preservation foundation for `mp-83g2` is
-implemented in [pull request 82](https://github.com/jlevy/metaproc/pull/82); direct-log
-discovery and drilldown remain open.
+F6 (`mp-zmpo`) is resolved in
+[pull request 148](https://github.com/jlevy/metaproc/pull/148) (namespace-level
+`slots.lock` via `xflock` + atomic `slots.json`, with v0.8.0 non-rolling cutover); F4–F5
+and F7–F10 remain open.
+The pooled native-transcript preservation foundation for `mp-83g2` is implemented in
+[pull request 82](https://github.com/jlevy/metaproc/pull/82); direct-log discovery and
+drilldown remain open.
 
 ## Overview
 
@@ -49,7 +52,7 @@ finding.
 | --- | --- | --- | --- |
 | F4: run-level causes | `mp-4en5` | The same bead owns the bounded summary contract and its implementation. | This plan |
 | F5: host-safety rollout | `mp-p71a` | `mp-3c0g` produces broker and owned-launch behavior; `mp-g3si` integrates it under the retained RunPool. `mp-bd6v` remains the package epic. | [Host safety](plan-2026-09-01-runpool-host-safety.md) and [Safeproc](plan-2026-09-01-safeproc-local-incubation.md) |
-| F6: stale-slot replacement | `mp-zmpo` | This bead owns the Metaproc race reproducer and closure decision, coordinated with `mp-3c0g`, `mp-c225`, and `mp-g3si`. | [Host safety](plan-2026-09-01-runpool-host-safety.md) |
+| F6: stale-slot replacement | `mp-zmpo` (closed) | Resolved in [pull request 148](https://github.com/jlevy/metaproc/pull/148) via namespace `slots.lock` (`xflock`) + atomic `slots.json` and v0.8.0 non-rolling cutover; future Safeproc broker mixed-client rollout stays under F5 (`mp-p71a`). | [Host safety](plan-2026-09-01-runpool-host-safety.md) |
 | F7: durable publication and budgets | `mp-bawb` | `mp-82ls` owns `mp-rfnm`, `mp-2wtc`, `mp-c5wt`, `mp-g315`, and `mp-vu2v`. | This plan |
 | F8: admission waits and attempts | `mp-skoo` | `mp-ux0f` owns the correction. `mp-f5m5` is its duplicate; its exception-ordering and compatibility requirements are retained. | This plan |
 | F9: empty-run completion | `mp-q8xq` | The same bead owns the compatibility decision and implementation; `mp-rrfn` supplies broader recovery evidence. | This plan |
@@ -57,9 +60,10 @@ finding.
 
 F5, F7, F8, and F10 are acceptance gates for existing implementation work.
 Their blocking edges point to the relevant implementation beads.
-F6 remains actionable for a reproducer and rollout decision before the new broker is
-available; coordination does not require blocking that investigation on a package
-release.
+F6 closed with [pull request 148](https://github.com/jlevy/metaproc/pull/148)
+(`slots.lock` + atomic `slots.json` and deterministic concurrency tests), unblocking
+`mp-g3si`; future Safeproc broker mixed-client guarantees remain gated by F5
+(`mp-p71a`).
 
 ## Operator Diagnostics: No Unexplained Failure
 
@@ -197,12 +201,14 @@ available remain part of the unchecked acceptance criteria below.
   Cover scalar and mapped routes, mixed client versions and limits, broker failure,
   parent death with a surviving child, blocked-parent behavior, and unrelated host
   pressure. Retain RunPool as the queue and adaptive controller.
-- [ ] **F6 — `mp-zmpo`:** reproduce two reclaimers observing one stale lease, followed
-  by one claimant replacing it before the other deletion.
-  Serialize reclaim and reserve with identity or epoch fencing.
-  Prove no fresh lease is removed and capacity cannot be over-admitted.
-  Validate macOS and Linux behavior and the old-client rollout; a lock observed only by
-  new clients is insufficient.
+- [x] **F6 — `mp-zmpo`:** resolved in
+  [pull request 148](https://github.com/jlevy/metaproc/pull/148) (`2c90186`).
+  `host_admission.py` serializes all namespace slot mutations and stale reclamation
+  under a single `xflock` (`slots.lock`) guarding an atomically written `slots.json`,
+  eliminating per-slot `rmtree` replacement races, with deterministic concurrency and
+  mid-commit cancellation tests validated on macOS and Linux CI and v0.8.0 non-rolling
+  upgrade documented. Future Safeproc broker mixed-client rollout remains tracked under
+  F5 (`mp-p71a`).
 - [ ] **F7 — `mp-bawb`:** require current-generation commit acceptance (`mp-rfnm`),
   private output staging (`mp-2wtc`), and retry budgets derived across resumes
   (`mp-c5wt`). Cover force/resume while an old attempt finishes, rejected or superseded
