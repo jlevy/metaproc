@@ -67,9 +67,10 @@ makes the destination briefly absent and several of these are polled continuousl
 | `pool-kill-requested.yaml` | `<run>/.state/` or `<run>/.state/steps/<step>/` | ad-hoc dict | atomic, once | `runpool/kill.py:_write_sentinel` | engine pool loop |
 
 Directory locks (`*.lock/`) managed by `xflock` are transient while mutations are in
-flight (for example `orchestrator-lease.lock/`, `.overrides.lock/`, `.claim.lock/`, and
-`.metaproc-settings.lock/`); their sibling staging directories (`.<name>.locktmp/`, or
-`<name>.locktmp/` for dotfile locks) remain empty beside the lock path after release.
+flight (for example `orchestrator-lease.lock/`, `.overrides.lock/`, `.claim.lock/`,
+`.dispatch-manifest.lock/`, and `.metaproc-settings.lock/`); their sibling staging
+directories (`.<name>.locktmp/`, or `<name>.locktmp/` for dotfile locks) remain empty
+beside the lock path after release.
 
 ## Stream artifacts (JSONL)
 
