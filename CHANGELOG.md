@@ -37,6 +37,28 @@ development series.
 
 ### Changed
 
+- **Agent CLI pins move to December 2026 releases.** The adapters now pin Claude Code
+  2.1.358 (from 2.1.325), Codex 0.177.4 (from 0.166.0), Gemini CLI 0.73.0 (from 0.66.0),
+  and Pi 1.12.0 (from 1.5.2). Codex and Gemini CLI are the newest stable releases
+  outside the 14-day cool-off.
+  Claude Code and Pi were adopted inside it under reviewed exemptions for
+  `claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-helium`, headless `claude -p` fixes,
+  and Pi’s `semver@7.8.6` fix for `GHSA-rfgr-cjwv-66j6`; see
+  [supply-chain security](SUPPLY-CHAIN-SECURITY.md#audited-third-party-cool-off-exceptions).
+  Rebuild any image that installs these CLIs.
+- **Model catalog, pricing, Pi overlay, and execution profiles refreshed (2026-12-28).**
+  Added `claude-opus-5-6`, `claude-sonnet-5-6`, `gpt-6.3-astra`, `gemini-helium`, and
+  `kimi-k3.2-flash`; accepted Codex `persistent` reasoning effort (listed by
+  `gpt-6.3-astra` in Codex 0.177.4); moved Gemini 4 Carbon/Hydrogen/Neon and GPT-6.2/6.3
+  into Pi 1.12.0 native models while packaging `gemini-helium` for `google-vertex`;
+  restricted `gemini-4-argon` in Pi to `google-vertex` after the 2026-12-15 Developer
+  API redirect to Carbon; tombstoned `kimi-k2.6` ahead of Moonshot’s end-of-December K2
+  shutdown; moved expired 2026-11-30 promotional rates for Gemini 4 Argon/Carbon and
+  GPT-5.6 Sol to standard rates; added experimental profiles `gemini-helium`,
+  `pi-gemini-helium`, and `codex-gpt63`; and recorded moving alias targets (`opus` →
+  `claude-opus-5-6`, `sonnet` → `claude-sonnet-5-6`) for resume warnings.
+  See
+  [December refresh record](docs/project/research/research-2026-12-28-model-and-harness-refresh.md).
 - **Shared-filesystem directory locks now use `xflock` (v0.2.0).** All lock sites
   (orchestrator lease mutations, local credential pool, Vehicle B slot locks, step item
   claims, operator overrides, resume daemon, and Gemini workspace settings) replaced the

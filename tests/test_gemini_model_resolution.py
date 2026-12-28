@@ -1,8 +1,8 @@
-"""How Metaproc's Gemini settings and result check follow gemini-cli 0.66.0 model routing.
+"""How Metaproc's Gemini settings and result check follow gemini-cli 0.73.0 model routing.
 
-The facts pinned here come from the 0.66.0 bundle (`packages/core/src/config/models.ts`,
+The facts pinned here come from the 0.73.0 bundle (`packages/core/src/config/models.ts`,
 `defaultModelConfigs.ts`, `services/modelConfigService.ts`) and from live probes on the
-Gemini API on 2026-11-18. A pin bump must re-check them.
+Gemini API. A pin bump must re-check them.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from metaproc.settings import (
     GEMINI_VALID_MODELS,
 )
 
-# Models gemini-cli 0.66.0's internal utility aliases (classifier, loop detection,
+# Models gemini-cli 0.73.0's internal utility aliases (classifier, loop detection,
 # compression, web fetch, edit correction) name as their base model. A `{model: <id>}`
 # override for one of these would also reach that utility call and could pair a
 # thinking level with the utility's own thinking budget, which the API refuses.
@@ -59,7 +59,7 @@ def _thinking_matches() -> list[dict[str, str]]:
 
 
 def test_the_pin_is_the_version_these_facts_were_read_from() -> None:
-    assert PINNED_GEMINI_CLI_VERSION == "0.66.0"
+    assert PINNED_GEMINI_CLI_VERSION == "0.73.0"
 
 
 class TestThinkingOverrides:
@@ -74,7 +74,13 @@ class TestThinkingOverrides:
         concrete = {model for model in GEMINI_VALID_MODELS if model.startswith("gemini-")}
         unaliased = concrete - GEMINI_CLI_CHAT_BASE_3_MODELS
         assert set(GEMINI_UNALIASED_CHAT_MODELS) == unaliased
-        assert {"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen"} <= unaliased
+        assert {
+            "gemini-helium",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+        } <= unaliased
         assert {match["model"] for match in _thinking_matches()[1:]} == unaliased
 
     def test_no_override_reaches_a_cli_utility_model(self) -> None:

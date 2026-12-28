@@ -28,6 +28,8 @@ def _selected_model(command: list[str], flag: str) -> str:
 @pytest.mark.parametrize(
     ("model", "flag"),
     [
+        ("claude-opus-5-6", "--model"),
+        ("claude-sonnet-5-6", "--model"),
         ("claude-fable-5-2", "--model"),
         ("claude-opus-5-5", "--model"),
         ("claude-sonnet-5-5", "--model"),
@@ -60,6 +62,7 @@ def test_claude_preserves_accepted_explicit_models(
 @pytest.mark.parametrize(
     "model",
     [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6.1-sol",
@@ -93,7 +96,8 @@ def test_codex_preserves_accepted_explicit_models(
 
 
 @pytest.mark.parametrize(
-    "effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    "effort",
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
 )
 def test_codex_accepts_pinned_cli_effort_syntax(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effort: str
@@ -110,6 +114,7 @@ def test_codex_accepts_pinned_cli_effort_syntax(
 @pytest.mark.parametrize(
     "model",
     [
+        "gemini-helium",
         "gemini-4-carbon",
         "gemini-4-argon",
         "gemini-4-hydrogen",
@@ -143,6 +148,8 @@ def test_gemini_preserves_accepted_explicit_models(
     [
         ("anthropic", "opus"),
         ("anthropic", "sonnet"),
+        ("anthropic", "claude-opus-5-6"),
+        ("anthropic", "claude-sonnet-5-6"),
         ("anthropic", "claude-fable-5-2"),
         ("anthropic", "claude-fable-5-1"),
         ("anthropic", "claude-opus-5-5"),
@@ -150,9 +157,14 @@ def test_gemini_preserves_accepted_explicit_models(
         ("anthropic", "claude-haiku-5-5"),
         ("anthropic", "claude-opus-5"),
         ("anthropic", "claude-sonnet-5"),
+        ("openai", "gpt-6.3-astra"),
+        ("openai", "gpt-6.2-astra"),
+        ("openai", "gpt-6.2-sol"),
         ("openai", "gpt-6.1-sol"),
         ("openai", "gpt-6-astra"),
         ("openai", "gpt-5.6-sol"),
+        ("google", "gemini-helium"),
+        ("google-vertex", "gemini-helium"),
         ("google-vertex", "gemini-4-argon"),
         ("google-vertex", "gemini-4-neon"),
         ("google-vertex", "gemini-4-carbon"),
@@ -165,6 +177,7 @@ def test_gemini_preserves_accepted_explicit_models(
         ("google-vertex", "gemini-3.1-flash-lite"),
         ("google-vertex", "gemini-3-flash-preview"),
         ("google-vertex", "gemini-3.1-pro-preview-customtools"),
+        ("moonshot", "kimi-k3.2-flash"),
     ],
 )
 def test_pi_preserves_accepted_explicit_models(
@@ -193,6 +206,7 @@ def test_pi_preserves_accepted_explicit_models(
         ("vertex-maas", "zai-org/glm-5-maas"),
         ("vertex-maas", "glm-5-maas"),
         ("openai", "gpt-5.4-mini"),
+        ("moonshot", "kimi-k2.6"),
     ],
 )
 def test_pi_rejects_retired_models(provider: str, model: str) -> None:
@@ -203,11 +217,12 @@ def test_pi_rejects_retired_models(provider: str, model: str) -> None:
 @pytest.mark.parametrize(
     "model",
     [
+        "gemini-4-argon",
+        "gemini-4-neon",
         "gemini-3.7-flash",
         "gemini-3.5-flash",
         "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-4-neon",
     ],
 )
 def test_pi_requires_the_vertex_route_for_provider_specific_models(
@@ -339,6 +354,11 @@ def test_unknown_explicit_model_raises(
             "gpt-6.1-sol",
         ),
         (PiCliAdapter(), {"provider": "vertex-maas", "model": "glm-5-maas"}, "glm-5.2-maas"),
+        (
+            PiCliAdapter(),
+            {"provider": "moonshot", "model": "kimi-k2.6"},
+            "kimi-k3.1-pro or kimi-k3.2-flash",
+        ),
     ],
 )
 def test_removed_model_rejection_names_the_replacement(

@@ -114,9 +114,9 @@ custom model uses. The `google-vertex` provider block must use the native API pa
 naked model IDs (no `google/` prefix — the publisher path is baked into the
 `@google/genai` SDK). It lists only the Gemini models Pi does not ship; a `models[]`
 entry with a built-in ID would replace Pi’s definition wholesale.
-Pi 1.5.2 ships `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.6-flash`,
-`gemini-3.5-flash-lite`, `gemini-3.1-pro-preview`, and
-`gemini-3.1-pro-preview-customtools` on `google-vertex`:
+Pi 1.12.0 ships all four Gemini 4 models (`gemini-4-argon`, `gemini-4-carbon`,
+`gemini-4-hydrogen`, `gemini-4-neon`) and the Gemini 3 Flash and Pro variants on
+`google-vertex`, leaving only `gemini-helium` in the packaged `google-vertex` block:
 
 ```jsonc
 "google-vertex": {
@@ -124,8 +124,7 @@ Pi 1.5.2 ships `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.6-flash`,
   "api": "google-vertex",
   "apiKey": "gcp-vertex-credentials",  // sentinel; ADC drives actual auth
   "models": [
-    { "id": "gemini-4-carbon", ... },
-    { "id": "gemini-4-hydrogen", ... }
+    { "id": "gemini-helium", ... }
   ]
 }
 ```

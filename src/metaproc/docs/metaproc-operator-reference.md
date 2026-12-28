@@ -931,8 +931,8 @@ retain access until 2027-01-28.
 
 ### Agent CLI Versions
 
-Each adapter pins the CLI version it was tested against: Claude Code 2.1.325, Codex
-0.166.0, Gemini CLI 0.66.0 and Pi 1.5.2 (the `PINNED_*_VERSION` constants in
+Each adapter pins the CLI version it was tested against: Claude Code 2.1.358, Codex
+0.177.4, Gemini CLI 0.73.0 and Pi 1.12.0 (the `PINNED_*_VERSION` constants in
 `src/metaproc/adapters/`). At launch, `run-process` checks every adapter the launched
 process’s own agent steps use against its pin and prints a drift banner when they
 differ; drift does not stop the run.
@@ -953,9 +953,9 @@ dynamic path sends an explicit `gemini-3.1-pro-preview` as
 Under Vertex, API-key and gateway auth either path sends `gemini-3.5-flash` and
 `gemini-3-flash` as `gemini-3.8-flash` and `gemini-3.1-flash-lite` as
 `gemini-3.5-flash-lite`, so the catalog does not accept those IDs.
-The same settings set thinking level `HIGH` for every chat model, including Gemini 4 and
-3.6 Flash, which the CLI would otherwise run at the server default.
-A step’s own `native_settings` override Metaproc’s, so a step or adapter config
+The same settings set thinking level `HIGH` for every chat model, including Gemini
+Helium, Gemini 4, and 3.6 Flash, which the CLI would otherwise run at the server
+default. A step’s own `native_settings` override Metaproc’s, so a step or adapter config
 transform must not turn the flag on or replace `modelConfigs.overrides`.
 
 By default each Gemini launch reads those settings from a private Gemini home
@@ -1010,7 +1010,7 @@ no model billed. The pass and fail lines list each model that billed with its to
 count. A run holds every Gemini step to the same rule and refuses a result in which the
 requested model billed no tokens.
 For the moving aliases `flash`, `flash-lite`, `pro` and `auto`, a run accepts the model
-Gemini CLI 0.66.0 resolves the alias to (`flash`: `gemini-3.8-flash`; `flash-lite`:
+Gemini CLI 0.73.0 resolves the alias to (`flash`: `gemini-3.8-flash`; `flash-lite`:
 `gemini-3.5-flash-lite`; `pro`: `gemini-3.1-pro-preview` or its `-customtools` variant;
 `auto`: either Pro ID or `gemini-3.8-flash`); any other model is refused.
 
@@ -1023,7 +1023,7 @@ models that billed it:
 - Pi: `message.model` on the first assistant `message_start` event.
 - Codex: the model Codex requested, read from a legacy config preamble when one is
   printed, else from the `turn_context` of the thread’s session rollout, else the
-  probe’s `-m`. Codex 0.166.0 reports no served model anywhere, so the check confirms
+  probe’s `-m`. Codex 0.177.4 reports no served model anywhere, so the check confirms
   the request, and the adapter’s refusal of unknown models is the first safeguard.
 
 For Codex, `OPENAI_API_KEY` is an API-platform credential and uses API billing.

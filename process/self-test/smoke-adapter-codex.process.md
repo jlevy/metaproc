@@ -33,7 +33,7 @@ process:
       description: >-
         Send a trivial "Respond with exactly: OK" prompt via
         `codex exec --json` and assert that the model Codex requested
-        contains "gpt". codex-cli 0.166.0 names no model in its event
+        contains "gpt". codex-cli 0.177.4 names no model in its event
         stream and prints no config preamble, so the check reads the
         `turn_context` model from the thread's session rollout under
         `$CODEX_HOME/sessions` (plain or `.jsonl.zst`). With no rollout
@@ -56,7 +56,7 @@ Serial because each step gates the next; total wall clock ≈ 10–15 seconds en
 3. **live-probe** — `metaproc auth-check --live --variant codex-cli --assert-model gpt`.
    Dispatches the trivial “Respond with exactly: OK” prompt through the real OpenAI
    backend and asserts that the model Codex requested contains “gpt”.
-   codex-cli 0.166.0 names no model in its event stream and prints no config preamble,
+   codex-cli 0.177.4 names no model in its event stream and prints no config preamble,
    so the check reads the `turn_context` model from the thread’s session rollout under
    `$CODEX_HOME/sessions` (plain or `.jsonl.zst`). With no rollout the step fails as not
    verifiable rather than matching the probe’s own `-m`. That is the requested model; no

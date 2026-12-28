@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: Testing
 
-**Date:** 2026-04-24 (last updated 2026-11-18) **Status:** Approved
+**Date:** 2026-04-24 (last updated 2026-12-28) **Status:** Approved
 
 Testing is organized into tiers by cost and scope.
 Each tier is a named process spec you run via `metaproc run-process`; the table below
@@ -91,7 +91,7 @@ The helper parses the CLI’s JSONL stdout for the event that names the model:
 | `codex-cli` | session rollout `turn_context` (legacy config preamble when printed) | `model` (requested, not served) | `gpt` |
 
 Claude Code and Pi match a substring; Gemini requires an exact billed model, or for an
-alias one of the models Gemini CLI 0.66.0 resolves it to.
+alias one of the models Gemini CLI 0.73.0 resolves it to.
 Only the Gemini check reads which model billed the call.
 Its `init` event is emitted from the configured model before any request leaves the
 process, so asserting on it would pass a call the CLI rewrote to another model.
@@ -109,7 +109,7 @@ missing:
   does not read it yet.
 - Pi’s is `message.model` on the first assistant `message_start` event.
 - Codex’s is the requested model, read from the thread’s session rollout because
-  codex-cli 0.166.0 prints no config preamble and reports no served model.
+  codex-cli 0.177.4 prints no config preamble and reports no served model.
   It names the configured model, not the one that answered, so the codex model guarantee
   rests on the adapter’s refusal of unknown models and the separate negative-control
   smoke (invalid `-m <model>` must exit non-zero) — see
@@ -209,7 +209,7 @@ Add `-k <pattern>` to run a subset.
   `METAPROC_GCP_SECRET_CLAUDE_CREDS` alongside a non-claude variant no longer pollutes
   the per-adapter signal.
 - `--assert-model` for `codex-cli` reads the requested model from the session rollout
-  (or a legacy config preamble), because codex-cli 0.166.0 reports no served model.
+  (or a legacy config preamble), because codex-cli 0.177.4 reports no served model.
   The model guarantee for codex comes from the adapter’s refusal of unknown models and
   the separate negative-control smoke, not from stream parsing.
   See

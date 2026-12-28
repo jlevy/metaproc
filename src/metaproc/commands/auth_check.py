@@ -398,7 +398,7 @@ _MODEL_EVENT_MATCHERS: dict[str, tuple[str | None, str | None, tuple[str, ...]]]
     "pi-cli": ("message_start", None, ("message", "model")),
     # Older codex-cli releases (0.124.0) printed an untyped config-dump line
     # first (e.g. `{"model":"gpt-5","provider":"openai",...}`). The pinned
-    # 0.166.0 prints none under `--json`, and its typed stream carries no model
+    # 0.177.4 prints none under `--json`, and its typed stream carries no model
     # at all, so `_evaluate_codex_model_assertion` falls back to the session
     # rollout and then the argv.
     "codex-cli": (None, None, ("model",)),
@@ -839,7 +839,7 @@ def _codex_requested_model(stdout: str, env: Mapping[str, str] | None) -> tuple[
     """Return Codex's requested model and where it was read, or None when Codex recorded none.
 
     1. An untyped config preamble, which codex-cli 0.124.0 printed and the pinned
-       0.166.0 does not.
+       0.177.4 does not.
     2. The `turn_context` record of the thread's session rollout (plain `.jsonl`
        or compressed `.jsonl.zst`) under `$CODEX_HOME/sessions`: the model Codex
        sent the request for after its own config resolution.
@@ -878,7 +878,7 @@ def _evaluate_codex_model_assertion(
 ) -> tuple[bool, str]:
     """Assert *expected* against the model Codex *requested*, labelled as such.
 
-    `codex exec --json` (0.166.0) names no model in its events, and its rollout
+    `codex exec --json` (0.177.4) names no model in its events, and its rollout
     records only the requested model, so no evidence shows which model served the
     call. The assertion therefore confirms the request Codex made, not the answer,
     and every message says so. Without a rollout or preamble naming the model it

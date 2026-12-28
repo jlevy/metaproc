@@ -179,67 +179,84 @@ deployment images install that release.
 A pin therefore changes which binary the adapter’s version check expects, not this
 repository’s dependency closure, but it is held to the same 14-day cool-off.
 
-The 2026-11-18 refresh moved Codex to `0.166.0` and Gemini CLI to `0.66.0`, each the
-newest stable release outside the window at review time; no advisory is fixed only in a
-later release of either.
+The 2026-12-28 refresh moved Codex to `0.177.4` (published 2026-12-12T22:05Z) and Gemini
+CLI to `0.73.0` (published 2026-12-08T22:52Z), each the newest stable release outside
+the 14-day cool-off window at review time (cutoff 2026-12-14); no advisory is fixed only
+in a later release of either.
+Codex `0.177.4` ships byte-identical `models.json` presets to `0.180.0` (including
+`gpt-6.3-astra` and `gpt-6.2-*`), and Gemini CLI `0.73.0` ships byte-identical
+`models.ts` routing to `0.74.1`.
 
 ### Audited Third-Party Cool-Off Exceptions
 
 Two third-party releases are adopted inside the cool-off by the owner’s explicit,
-case-by-case exemption on 2026-11-18. The reason for both is model support, not an
-advisory: Claude Fable 5.2 (`claude-fable-5-2`, released 2026-11-09) first appears in
-Claude Code `2.1.321` and Pi `1.5.1`, both published that day.
-Each exemption lapses when its release clears the window; a later version needs a fresh
+case-by-case exemption on 2026-12-28 (replacing the lapsed 2026-11-18 exemptions for
+Claude Code `2.1.325` and Pi `1.5.2`). The primary reason is model support paired with
+headless and advisory fixes: Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6
+(`claude-sonnet-5-6`, released 2026-12-21) first appear in Claude Code `2.1.354` and Pi
+`1.11.0`, and Pi `1.12.0` adds `semver@7.8.6` fixing `GHSA-rfgr-cjwv-66j6`. Each
+exemption lapses when its release clears the window; a later version needs a fresh
 review.
 
-- **Claude Code `2.1.325`** (`@anthropic-ai/claude-code`, published 2026-11-13T20:07Z),
-  replacing `2.1.234`; it clears the window on 2026-11-27. It is chosen over the
-  `2.1.321` minimum because `2.1.323` removes long tool results
-  `--no-session-persistence` left on disk and stops `--debug-file` replacing a `latest`
-  file in the slot, and `2.1.325` fixes a security issue in zstd response decoding, a
-  path every API response and `WebFetch` reach.
-  `2.1.326` and `2.1.327` are not adopted.
-  Reviewed against `2.1.234`:
-  - Same package name and `SEE LICENSE IN README.md` license, with byte-identical README
-    and LICENSE files.
-  - Same seven-file wrapper and install model: a `postinstall` `install.cjs` copies the
-    platform binary from an exact-version optional dependency over the `bin/claude.exe`
-    placeholder. The script reads files and, on macOS only, runs `sysctl`; it fetches
-    nothing.
-  - No `dependencies`, the same `node >=22.0.0` floor, and no transitive growth.
-  - The publisher changed: from `2.1.288` on, npm records GitHub Actions trusted
-    publishing (OIDC) in place of a maintainer account.
-  - Neither release carries an npm provenance attestation; both the wrapper and the
-    `linux-x64` package pass `npm audit signatures`.
-  - The `linux-x64` binary installed with `--ignore-scripts` reports `2.1.325` and its
-    SHA-256 matches an independently downloaded tarball of the same version.
-- **Pi `1.5.2`** (`@earendil-works/pi-coding-agent`, published 2026-11-10T12:24Z),
-  replacing `0.84.2`; it clears the window on 2026-11-24. It is chosen over `1.5.1`
-  because its shipped code differs only in an interactive prompt, an `/import` cleanup
-  and the Claude Code version Anthropic OAuth requests report, with identical
-  dependencies and built-in catalogs for every provider Metaproc uses.
-  The npm advisory endpoint lists nothing against Pi’s packages at any of these
-  versions. Reviewed against `0.84.2` and `1.5.0`:
-  - Same MIT license, `earendil-works/pi` repository, maintainers and publisher (GitHub
-    Actions trusted publishing).
-  - SLSA v1 provenance names `build-binaries.yml@refs/tags/v1.5.2` at commit
-    `b4afdddf44e059c67ccf5097e5317d913521b470`, which matches the tag; the attested
-    SHA-512 matches the downloaded tarball, and the seven exact-pinned first-party
-    `@earendil-works` packages carry provenance from the same tag.
-  - The Pi packages define no install scripts; the transitive `@google/genai` (a no-op
-    `preinstall`) and `protobufjs` (`postinstall`) are the same pair as `0.84.2`.
-  - Pi has shipped no `npm-shrinkwrap.json` since `1.0.2`, so its third-party
-    dependencies float and stay under the cool-off; only the `@earendil-works` scope is
-    exempt. The adapter’s install hint keeps the gate:
-    `npm install -g --ignore-scripts --min-release-age=14 '--min-release-age-exclude=@earendil-works/*' @earendil-works/pi-coding-agent@1.5.2`.
-    That resolves 122 packages, every third-party one outside the window, and
-    `npm audit` reports none; a `0.84.2` tree reported seven, two high.
-  - Behavior changed since `0.84.2` is pinned back where Pi allows it: the adapter
-    passes `--no-mcp` and sets `PI_TELEMETRY=0`, and the packaged
-    `pi-models.default.json`, which GCP dispatch installs on workers, turns `1.5.1`’s
-    default Anthropic message threads off.
-    Local runs read the operator’s own `~/.pi/agent/models.json`, where threads stay on
-    unless the operator turns them off.
+- **Claude Code `2.1.358`** (`@anthropic-ai/claude-code`, published 2026-12-24T03:45Z),
+  replacing `2.1.325`; it clears the 14-day window on 2027-01-07. It is chosen over the
+  `2.1.354` minimum for `claude-opus-5-6` and `claude-sonnet-5-6` because `2.1.354` also
+  fixes headless `claude -p` regressions (`--json-schema` reporting success after a
+  content-filter stop, `--no-session-persistence` leaving background temp output on
+  disk, and `mcp_tool` hooks skipped after session expiry), and `2.1.355`–`2.1.358`
+  follow with reliability and auto-mode fixes.
+  Reviewed against `2.1.325`:
+  - Same package name and `SEE LICENSE IN README.md` license, with a byte-identical
+    `LICENSE.md` file.
+  - Same seven-file wrapper and install model: `postinstall`
+    (`node -e "require('./install.cjs')"`) copies the platform binary from an
+    exact-version optional dependency over the `bin/claude.exe` placeholder.
+    `install.cjs` adds only a 15-line partial-unpack error diagnostic; it still reads
+    files and, on macOS only, runs `sysctl`, and fetches nothing.
+  - Zero `dependencies`, the same eight exact-pinned platform `optionalDependencies`, no
+    transitive growth, and `engines.node` lowered from `>=22.0.0` to `>=18.0.0`.
+  - Same publisher: GitHub Actions trusted publishing (OIDC).
+  - Neither release carries an npm provenance attestation; both the wrapper and
+    installed platform package pass `npm audit signatures`.
+  - The installed `darwin-arm64` binary reports `2.1.358 (Claude Code)` and its SHA-256
+    (`82c0947e258f28cc8531d6d37fb367f06f2731c9bc06368a54038250c34b8d89`) matches an
+    independently downloaded `@anthropic-ai/claude-code-darwin-arm64@2.1.358` tarball.
+- **Pi `1.12.0`** (`@earendil-works/pi-coding-agent`, published 2026-12-25T18:49Z),
+  replacing `1.5.2`; it clears the 14-day window on 2027-01-08. Paired with Claude Code
+  `2.1.358` because `1.11.0` adds `claude-opus-5-6`, `claude-sonnet-5-6`, and
+  `gemini-helium` (alongside `gpt-6.3-astra` in `1.10.0` and the Gemini 4 / GPT-6.2
+  built-ins), and `1.12.0` updates `semver` to `7.8.6` (published 2026-11-02T17:05Z,
+  cleanly outside the cool-off) fixing `GHSA-rfgr-cjwv-66j6` (moderate ReDoS), building
+  on `1.8.0`’s `cross-spawn@7.1.2` (`GHSA-ghv9-86vm-4v8m`) and `minimatch@11.0.13`
+  (`GHSA-cf2h-pxjq-68xw`, `GHSA-hqmv-qgp3-jx75`, `GHSA-c859-jr93-m5j4`) updates.
+  Reviewed against `1.5.2`:
+  - Same MIT license, `earendil-works/pi` repository, and GitHub Actions OIDC trusted
+    publishing.
+  - SLSA v1 provenance names `build-binaries.yml@refs/tags/v1.12.0` at commit
+    `145f6b3a1f9239e82e587ad60a17290227ae1b55` for
+    `@earendil-works/pi-coding-agent@1.12.0` and all seven sibling exact-pinned
+    `@earendil-works/*@1.12.0` packages; the attested SHA-512 matches the tarball.
+  - Direct dependency diff vs `1.5.2`: exactly one added direct dependency, the
+    first-party `@earendil-works/pi-schema@1.12.0` (MIT license, same repository, same
+    SLSA tag and commit); no removed dependencies; four third-party minor/patch bumps
+    (`semver` `7.8.5` → `7.8.6`, `undici` `8.12.3` → `8.12.4`, `minimatch` `11.0.3` →
+    `11.0.13`, `cross-spawn` `7.0.6` → `7.1.2`), all published outside the 14-day
+    window.
+  - The Pi packages define no install scripts; `protobufjs@7.6.6` is the only package in
+    the resolved tree with an install script.
+  - Pi ships no `npm-shrinkwrap.json`, so third-party dependencies float and stay under
+    the cool-off; only the `@earendil-works` scope is exempt.
+    The adapter’s install hint keeps the gate:
+    `npm install -g --ignore-scripts --min-release-age=14 '--min-release-age-exclude=@earendil-works/*' @earendil-works/pi-coding-agent@1.12.0`.
+    Verified in a clean temporary directory on 2026-12-28: resolves 121 packages
+    (including `semver@7.8.6`), every third-party package outside the window,
+    `npm audit` reports 0 vulnerabilities, and `npm audit signatures` verifies all 121
+    registry signatures and 41 attestations.
+  - Behavior pinned back where Pi allows it: the adapter passes `--no-mcp`, and the
+    packaged `pi-models.default.json` keeps
+    `anthropic.compat.supportsMessageThreads: false` (verified valid in Pi `1.12.0`’s
+    `models.schema.json`). Pi `1.7.0` removed install telemetry, so the adapter’s
+    `PI_TELEMETRY=0` is now a harmless no-op kept for older installed binaries.
 
 ## Audited Advisory Waivers
 

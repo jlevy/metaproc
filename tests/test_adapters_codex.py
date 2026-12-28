@@ -804,19 +804,19 @@ _CODEX_0166_EXEC_JSON = """\
 """
 
 
-def test_pin_is_codex_0_166_0() -> None:
-    assert PINNED_CODEX_CLI_VERSION == "0.166.0"
+def test_pin_is_codex_0_177_4() -> None:
+    assert PINNED_CODEX_CLI_VERSION == "0.177.4"
 
 
-def test_verify_codex_version_parses_0_166_0_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verify_codex_version_parses_0_177_4_banner(monkeypatch: pytest.MonkeyPatch) -> None:
     def banner_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(
-            args=["codex", "--version"], returncode=0, stdout="codex-cli 0.166.0\n", stderr=""
+            args=["codex", "--version"], returncode=0, stdout="codex-cli 0.177.4\n", stderr=""
         )
 
     monkeypatch.setattr("metaproc.adapters.codex_cli.subprocess.run", banner_run)
 
-    assert verify_codex_version(expected="0.166.0") == "0.166.0"
+    assert verify_codex_version(expected="0.177.4") == "0.177.4"
 
 
 class TestCodexApprovalPolicyMigration:
@@ -885,13 +885,19 @@ class TestCodexEffortAndModels:
         prompt.write_text("Say hello.")
         return self.adapter.build_command(prompt, cfg, {})
 
-    def test_persistent_effort_is_rejected(self) -> None:
-        # Codex 0.166.0 parses `persistent`, but it selects persistent-execution
-        # mode, no bundled model lists it, and the API answered HTTP 400 for
-        # gpt-6.1-sol (2026-11-18), so Metaproc refuses it at plan time.
-        assert "persistent" not in CODEX_VALID_EFFORTS
-        rejections = self.adapter.validate_config({"effort": "persistent"})
-        assert [r.key for r in rejections] == ["effort"]
+    def test_persistent_effort_is_accepted_in_0_177_4(self, tmp_path: Path) -> None:
+        # Codex 0.177.4 includes `persistent` in `ReasoningEffort` and lists it
+        # in `gpt-6.3-astra`'s `supported_reasoning_levels`; availability stays
+        # model-specific (earlier models such as `gpt-6.1-sol` reject it).
+        assert "persistent" in CODEX_VALID_EFFORTS
+        assert (
+            self.adapter.validate_config({"model": "gpt-6.3-astra", "effort": "persistent"}) == []
+        )
+        cmd = self._cmd(
+            tmp_path,
+            {"permission_mode": "default", "model": "gpt-6.3-astra", "effort": "persistent"},
+        )
+        assert "model_reasoning_effort=persistent" in cmd
 
     @pytest.mark.parametrize("model", sorted(CODEX_VALID_MODELS))
     def test_every_accepted_model_reaches_argv_unchanged(self, tmp_path: Path, model: str) -> None:

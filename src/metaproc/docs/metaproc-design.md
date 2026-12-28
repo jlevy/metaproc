@@ -2225,7 +2225,7 @@ Registered adapters (in `ADAPTER_REGISTRY`):
   Grammar-aware flag placement is load-bearing: `-a/--ask-for-approval` and `--search`
   are top-level-only and must precede `exec` or codex rejects them with
   `unexpected argument`. Two auth modes.
-  Codex 0.166.0 uses, in order, `CODEX_API_KEY`, then `CODEX_ACCESS_TOKEN`, then the
+  Codex 0.177.4 uses, in order, `CODEX_API_KEY`, then `CODEX_ACCESS_TOKEN`, then the
   stored login; `codex exec` never reads `OPENAI_API_KEY`:
   1. ChatGPT-plan OAuth blob at `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`)
      with top-level `auth_mode: "chatgpt"` (Vehicle B; subscription-billed,
@@ -2247,7 +2247,7 @@ Registered adapters (in `ADAPTER_REGISTRY`):
      child-process leaks, and rejects `apikey` blobs (API-key auth should arrive as
      `OPENAI_API_KEY` directly).
      Event parsing uses the flat top-level `type` envelope codex-cli has emitted from
-     0.124.0 through the pinned 0.166.0: terminal events are `turn.completed` (success;
+     0.124.0 through the pinned 0.177.4: terminal events are `turn.completed` (success;
      carries `usage` inline: `input_tokens`, `cached_input_tokens`, `output_tokens`,
      and, where the release reports it, `cache_write_input_tokens`) and `turn.failed`
      (failure; `error.message`). Intermediate `error` events are codex-internal
@@ -2294,21 +2294,21 @@ packaged `pi-models.default.json`. The authoritative list is
 `known_model_ids("pi-cli")`, which combines the reviewed Pi built-in IDs in
 `src/metaproc/config/model_catalog.py` with the packaged catalog:
 
-- **Anthropic**: fable, opus, sonnet, haiku, and full IDs such as claude-fable-5-2 and
-  claude-opus-5-5
-- **OpenAI**: gpt-6.1-sol, gpt-6.1-terra, gpt-6-astra, gpt-5.5, and the packaged
-  gpt-6.2-astra and gpt-6.2-sol
-- **Google (`google-vertex`)**: gemini-4-argon, gemini-3.8-flash, gemini-3.7-flash,
+- **Anthropic**: fable, opus, sonnet, haiku, and full IDs such as claude-opus-5-6,
+  claude-sonnet-5-6, claude-fable-5-2, and claude-opus-5-5
+- **OpenAI**: built-in gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol,
+  gpt-6.1-terra, gpt-6-astra, and gpt-5.5 (with packaged context-window and post-promo
+  `gpt-5.6-sol` cost overrides)
+- **Google (`google-vertex`)**: built-in gemini-4-argon, gemini-4-carbon,
+  gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash, gemini-3.7-flash,
   gemini-3.6-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite,
-  gemini-3-flash-preview, gemini-3.1-pro-preview, and the packaged gemini-4-carbon,
-  gemini-4-hydrogen, and gemini-4-neon.
-  Gemini 3.6 Flash remains available to active projects until 2027-01-28. Vertex
-  restricted access for new and inactive projects on 2026-11-19. Gemini 3.7 Flash also
-  retires on Vertex on 2027-01-28.
+  gemini-3-flash-preview, and gemini-3.1-pro-preview, plus the packaged gemini-helium.
+  Gemini 3.6 Flash and Gemini 3.7 Flash shut down on Vertex on 2027-01-28 (Vertex
+  restricted 3.6 Flash access for new and inactive projects on 2026-11-19).
   [Gemini 3.6 Flash availability](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-6-flash).
-- **DeepSeek**: deepseek-flash, deepseek-v4-pro
-- **Moonshot** (packaged custom provider): kimi-k3.1-pro, kimi-k3.1-pro-highspeed,
-  kimi-k3, kimi-k2.6
+- **DeepSeek**: deepseek-flash (`DeepSeek-V4.1-Flash-1214`), deepseek-v4-pro
+- **Moonshot** (packaged custom provider): kimi-k3.2-flash, kimi-k3.1-pro,
+  kimi-k3.1-pro-highspeed, kimi-k3
 - **Vertex AI MaaS** (packaged custom provider): zai-org/glm-5.2-maas,
   deepseek-ai/deepseek-v4.1-flash-maas, deepseek-ai/deepseek-v4.1-flash-1017-maas
 

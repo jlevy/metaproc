@@ -316,14 +316,15 @@ class TestPricing:
         # Anthropic has no list_* fields — list == actual
         assert abs(actual - list_cost) < 0.001
 
-    def test_introductory_rate_is_actual_and_standard_rate_is_list(self) -> None:
-        """gemini-3.8-flash bills Google's introductory rate and lists its standard rate."""
+    @pytest.mark.parametrize("model", ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"])
+    def test_introductory_rate_is_actual_and_standard_rate_is_list(self, model: str) -> None:
+        """Gemini 3.6/3.7/3.8 Flash retain their introductory rates through 2026-12-31."""
         pricing = load_pricing()
         stats = UsageStats(
             input_tokens=1_000_000,
             output_tokens=100_000,
             cache_read_tokens=1_000_000,
-            model="gemini-3.8-flash",
+            model=model,
             has_token_usage=True,
         )
         # 1M * 0.75 + 100K * 3.75 + 1M * 0.075 per 1M
@@ -334,16 +335,21 @@ class TestPricing:
     @pytest.mark.parametrize(
         "model",
         [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "claude-fable-5-2",
+            "gpt-6.3-astra",
             "gpt-6.1-sol",
             "gpt-6.2-sol",
+            "gemini-helium",
             "gemini-4-argon",
             "gemini-4-hydrogen",
             "gemini-3.1-pro-preview-customtools",
             "deepseek-flash",
+            "kimi-k3.2-flash",
             "zai-org/glm-5.2-maas",
             "deepseek-ai/deepseek-v4.1-flash-maas",
         ],
@@ -365,19 +371,71 @@ class TestPricing:
             assert pricing[alias]["actual_price"] == pricing[target]["actual_price"]
             assert pricing[alias].get("list_price") == pricing[target].get("list_price")
 
-    def test_promotional_gemini_4_rate_is_actual_and_standard_rate_is_list(self) -> None:
-        """gemini-4-carbon bills the promotion and lists the 2026-12-01 standard rate."""
+    @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-4-carbon"])
+    def test_gemini_4_argon_and_carbon_bill_standard_rates_after_promo(self, model: str) -> None:
+        """After 2026-11-30, Gemini 4 Argon and Carbon store standard rates as actual_price."""
         pricing = load_pricing()
+        assert "list_price" not in pricing[model]
+        assert pricing[model]["actual_price"] == {
+            "input_per_1m": 4.00,
+            "output_per_1m": 20.00,
+            "cache_read_per_1m": 0.20,
+            "cache_write_per_1m": 0.0,
+        }
         stats = UsageStats(
             input_tokens=1_000_000,
             output_tokens=1_000_000,
             cache_read_tokens=1_000_000,
-            model="gemini-4-carbon",
+            model=model,
             has_token_usage=True,
         )
-        # 2.00 + 10.00 + 0.10 promotional; 4.00 + 20.00 + 0.20 standard.
-        assert compute_cost(stats, pricing) == pytest.approx(12.10)
+        # 4.00 + 20.00 + 0.20 standard rate for both actual and list fallback.
+        assert compute_cost(stats, pricing) == pytest.approx(24.20)
         assert estimate_list_cost(stats, pricing) == pytest.approx(24.20)
+
+    @pytest.mark.parametrize("model", ["gpt-5.6-sol", "gpt-5.6"])
+    def test_gpt_5_6_sol_and_alias_bill_standard_rates_after_promo(self, model: str) -> None:
+        """After 2026-11-30, GPT-5.6 Sol and its gpt-5.6 alias bill OpenAI standard <=272K rates."""
+        pricing = load_pricing()
+        assert "list_price" not in pricing[model]
+        assert pricing[model]["actual_price"] == {
+            "input_per_1m": 5.00,
+            "output_per_1m": 30.00,
+            "cache_read_per_1m": 0.50,
+            "cache_write_per_1m": 6.25,
+        }
+        stats = UsageStats(
+            input_tokens=1_000_000,
+            output_tokens=1_000_000,
+            cache_read_tokens=1_000_000,
+            cache_write_tokens=1_000_000,
+            model=model,
+            has_token_usage=True,
+        )
+        # 5.00 + 30.00 + 0.50 + 6.25 standard <=272K rates.
+        assert compute_cost(stats, pricing) == pytest.approx(41.75)
+        assert estimate_list_cost(stats, pricing) == pytest.approx(41.75)
+
+    @pytest.mark.parametrize(
+        ("model", "expected"),
+        [
+            ("claude-opus-5-6", (4.00, 20.00, 0.20, 5.00)),
+            ("claude-sonnet-5-6", (2.00, 10.00, 0.10, 2.50)),
+            ("gpt-6.3-astra", (8.00, 40.00, 0.40, 10.00)),
+            ("gemini-helium", (1.50, 7.50, 0.075, 0.0)),
+            ("kimi-k3.2-flash", (0.30, 1.20, 0.006, 0.30)),
+        ],
+    )
+    def test_december_2026_models_store_verified_rates(
+        self, model: str, expected: tuple[float, float, float, float]
+    ) -> None:
+        rates = load_pricing()[model]["actual_price"]
+        assert (
+            rates["input_per_1m"],
+            rates["output_per_1m"],
+            rates["cache_read_per_1m"],
+            rates["cache_write_per_1m"],
+        ) == expected
 
     def test_gemini_neon_usage_has_a_standard_api_cost_estimate(self) -> None:
         [stats] = extract_gemini_usage(
