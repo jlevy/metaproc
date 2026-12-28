@@ -39,9 +39,18 @@ def test_should_render_follows_tty_by_default() -> None:
 def test_help_no_topic_lists_topics() -> None:
     result = runner.invoke(app, ["help"])
     assert result.exit_code == 0
+    assert "features" in result.stdout
     assert "operator" in result.stdout
     assert "developer" in result.stdout
     assert "concepts" in result.stdout
+
+
+def test_help_features_raw_outputs_feature_guide() -> None:
+    result = runner.invoke(app, ["help", "features", "--raw"])
+    assert result.exit_code == 0
+    assert "Metaproc Feature Guide" in result.stdout
+    assert "repeat.max_iterations" in result.stdout
+    assert not result.stdout.startswith("---")
 
 
 def test_help_topic_raw_outputs_markdown() -> None:

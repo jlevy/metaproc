@@ -58,7 +58,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "features",
         "features",
         "Find the built-in feature and manual for a workflow task.",
-        550,
+        650,
     ),
     Topic(
         "concepts",
