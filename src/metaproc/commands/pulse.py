@@ -125,7 +125,7 @@ def gather_pulse(run_dir: Path) -> PulseMetrics:
     if lease.exists():
         data = read_yaml_file(lease) or {}
         raw_pid = data.get("owner_pid")
-        orch_pid = raw_pid if isinstance(raw_pid, int) else None
+        orch_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
         hb_age_s = _iso_age_s(data.get("last_heartbeat_at"))
         if is_orchestrator_alive(run_dir):
             orch_state = "alive"

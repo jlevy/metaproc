@@ -77,7 +77,7 @@ def current_owner_scope() -> ProcessOwnerScope:
 
 def process_create_time(pid: int | None) -> float | None:
     """Return ``psutil`` create_time for *pid*, or ``None`` if unavailable."""
-    if pid is None or pid <= 0:
+    if pid is None or isinstance(pid, bool) or pid <= 0:
         return None
     try:
         return float(psutil.Process(pid).create_time())
@@ -97,7 +97,7 @@ def is_local_pid_alive(
     tolerance_s: float = DEFAULT_CREATE_TIME_TOLERANCE_S,
 ) -> bool:
     """Return True if *pid* is running on this host (fail-closed on AccessDenied)."""
-    if pid <= 0:
+    if isinstance(pid, bool) or pid <= 0:
         return False
     try:
         proc = psutil.Process(pid)
@@ -131,7 +131,7 @@ def probe_owner_liveness(
     ``treat_prior_boot_as_dead=True``). Otherwise returns ``"unknown"`` so callers
     fail closed instead of evicting remote or unprovable owners.
     """
-    if pid is None or pid <= 0:
+    if pid is None or isinstance(pid, bool) or pid <= 0:
         return "unknown"
     local = current_owner_scope()
     if not host or host != local.host:

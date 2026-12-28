@@ -389,3 +389,36 @@ def test_list_slots_warns_on_corrupt_state_file(
     with caplog.at_level("WARNING", logger="metaproc.runpool.host_admission"):
         assert list_host_admission_slots(root_dir=tmp_path / "slots") == []
     assert any("Failed to read host admission state" in r.getMessage() for r in caplog.records)
+
+
+def test_acquire_cancellation_mid_commit_does_not_leak_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from metaproc.runpool import host_admission as ha_mod  # noqa: PLC0415 -- test seam
+
+    root = tmp_path / "slots"
+    gate = HostAdmissionGate(root_dir=root, limit=1, poll_interval_s=0.01, acquire_timeout_s=5.0)
+    committed = threading.Event()
+    proceed = threading.Event()
+    real_write = ha_mod._write_slots_map
+    first_write = {"done": False}
+
+    def slow_write(state_path: Path, namespace: str, slots: Any) -> None:
+        real_write(state_path, namespace, slots)
+        if not first_write["done"]:
+            first_write["done"] = True
+            committed.set()
+            proceed.wait(timeout=5.0)
+
+    monkeypatch.setattr(ha_mod, "_write_slots_map", slow_write)
+
+    async def _run() -> None:
+        task = asyncio.create_task(gate.acquire(label="victim", pool_id="p"))
+        await asyncio.to_thread(committed.wait, 5.0)
+        task.cancel()
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    assert list_host_admission_slots(root_dir=root) == []

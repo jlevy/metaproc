@@ -10,9 +10,11 @@ published ``slots.json`` table, eliminating per-slot directory-removal races.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -168,13 +170,39 @@ class HostAdmissionGate:
                 if remaining_s is None
                 else min(_LOCK_OP_TIMEOUT_S, max(0.0, remaining_s))
             )
-            lease = await asyncio.to_thread(
-                self._try_acquire_any_slot,
-                label=label,
-                pool_id=pool_id,
-                metadata=metadata or {},
-                lock_timeout_s=lock_timeout,
+            cancelled = threading.Event()
+            attempt_task = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self._try_acquire_any_slot,
+                    label=label,
+                    pool_id=pool_id,
+                    metadata=metadata or {},
+                    lock_timeout_s=lock_timeout,
+                    cancelled=cancelled,
+                )
             )
+            try:
+                lease = await asyncio.shield(attempt_task)
+            except asyncio.CancelledError:
+                cancelled.set()
+                while not attempt_task.done():
+                    try:
+                        await asyncio.shield(attempt_task)
+                    except asyncio.CancelledError:
+                        continue
+                late_lease: HostAdmissionLease | None = None
+                with contextlib.suppress(BaseException):
+                    late_lease = attempt_task.result()
+                if late_lease is not None:
+                    release_task = asyncio.ensure_future(self.arelease(late_lease))
+                    while not release_task.done():
+                        try:
+                            await asyncio.shield(release_task)
+                        except asyncio.CancelledError:
+                            continue
+                    with contextlib.suppress(BaseException):
+                        release_task.result()
+                raise
             if lease is not None:
                 return lease
             if not reported_wait and on_wait is not None:
@@ -275,10 +303,13 @@ class HostAdmissionGate:
         pool_id: str,
         metadata: dict[str, object],
         lock_timeout_s: float,
+        cancelled: threading.Event | None = None,
     ) -> HostAdmissionLease | None:
         lease: HostAdmissionLease | None = None
         try:
             with xflock(self._lock_path, timeout=lock_timeout_s, make_parents=True):
+                if cancelled is not None and cancelled.is_set():
+                    return None
                 slots = _read_slots_map(self._state_path)
                 now_epoch = time.time()
                 for slot_id in range(self.limit):
@@ -288,6 +319,8 @@ class HostAdmissionGate:
                         existing, now_epoch=now_epoch
                     ):
                         continue
+                    if cancelled is not None and cancelled.is_set():
+                        return None
                     scope = current_owner_scope()
                     token = uuid.uuid4().hex
                     now_iso = _now()
