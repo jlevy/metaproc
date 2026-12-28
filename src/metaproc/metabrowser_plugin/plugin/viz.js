@@ -732,6 +732,32 @@
     return '<span class="viz-chip viz-chip-' + kind + '"' + attrs + ">" + escHtml(text) + "</span>";
   }
 
+  function _repeatChip(rep) {
+    if (!rep) {
+      return "";
+    }
+    var repParts = [];
+    if (rep.max_iterations != null) {
+      repParts.push("max " + rep.max_iterations);
+    }
+    if (rep.max_duration_s != null) {
+      repParts.push(rep.max_duration_s + "s");
+    }
+    if (rep.deadline != null && repParts.length === 0) {
+      repParts.push("deadline");
+    }
+    var tipParts = repParts.slice();
+    if (rep.deadline != null && tipParts.indexOf("deadline") === -1) {
+      tipParts.push("deadline");
+    }
+    var repText = "↻ " + (repParts.length ? repParts.join(" · ") : "repeat");
+    var repTip =
+      "repeat" +
+      (tipParts.length ? ": " + tipParts.join(", ") : "") +
+      (rep.until ? " (until " + rep.until + ")" : "");
+    return _chip("fan", repText, repTip);
+  }
+
   function renderStepChips(step) {
     if (!step) {
       return "";
@@ -756,6 +782,9 @@
       var tip =
         "fan-out over " + over + (count && count > 0 ? " (" + count + " items)" : " (unresolved)");
       chips.push(_chip("fan", text, tip));
+    }
+    if (step.repeat) {
+      chips.push(_repeatChip(step.repeat));
     }
     if (step.variant) {
       chips.push(_chip("variant", step.variant));
@@ -809,6 +838,9 @@
         '<span class="viz-card-title-text">' +
         escHtmlWrappable(node.label) +
         "</span>" +
+        (compact && node.kind === "step" && node.step?.repeat
+          ? _repeatChip(node.step.repeat)
+          : "") +
         "</div>",
     );
     if (compact) {
@@ -1893,6 +1925,38 @@
         ),
       );
     }
+    if (step.repeat) {
+      var r = step.repeat;
+      var deadlineStr =
+        r.deadline == null
+          ? null
+          : typeof r.deadline === "string"
+            ? escHtml(r.deadline)
+            : (r.deadline.path === "<external>"
+                ? escHtml(r.deadline.path)
+                : _pathLink(r.deadline.path)) +
+              " → " +
+              escHtml(r.deadline.extract);
+      parts.push(
+        _section(
+          "Repeat",
+          [
+            _row(
+              "max_iterations",
+              r.max_iterations != null ? escHtml(String(r.max_iterations)) : null,
+            ),
+            _row(
+              "max_duration_s",
+              r.max_duration_s != null ? escHtml(String(r.max_duration_s)) : null,
+            ),
+            _row("deadline", deadlineStr),
+            _row("until", r.until ? escHtml(r.until) : null),
+            _row("condition", r.condition ? escHtml(r.condition) : null),
+            _row("preserve_outputs", _formatMap(r.preserve_outputs)),
+          ].join(""),
+        ),
+      );
+    }
     parts.push(_section("Inputs", _ioTableFull(step.inputs_summary, step.inputs)));
     parts.push(_section("Outputs", _ioTableFull(step.outputs_summary, step.outputs)));
     // `with:` parameter bindings — primarily relevant for composite steps
@@ -2312,6 +2376,7 @@
     filterVizByPlanes: filterVizByPlanes,
     loadViewState: loadViewState,
     saveViewState: saveViewState,
+    renderCardBody: renderCardBody,
     renderSidePanel: renderSidePanel,
     VIZ_ELK_OPTIONS: VIZ_ELK_OPTIONS,
     VIZ_ELK_NODE_OPTIONS: VIZ_ELK_NODE_OPTIONS,

@@ -46,6 +46,7 @@ from starlette.responses import JSONResponse
 from metaproc.engine.write_boundary import WriteBoundaryOverlapError
 from metaproc.errors import CLIError as MetaprocCLIError
 from metaproc.io import read_yaml_file
+from metaproc.models.authored import RepeatDeadline
 from metaproc.models.plan_bundle import PlanBundle
 from metaproc.paths import run_config_file
 from metaproc.runtime_projection import scan_task_output_projection
@@ -140,6 +141,17 @@ def _relativize_viz_paths(viz: Any) -> None:
                 node.step.fan_out.source = (
                     relativize_path(node.step.fan_out.source) or node.step.fan_out.source
                 )
+            if node.step.repeat is not None and isinstance(
+                node.step.repeat.deadline, RepeatDeadline
+            ):
+                raw_deadline_path = node.step.repeat.deadline.path
+                rel_deadline_path = relativize_path(raw_deadline_path)
+                if rel_deadline_path and not Path(rel_deadline_path).is_absolute():
+                    node.step.repeat.deadline.path = rel_deadline_path
+                else:
+                    # Redact out-of-root absolute host paths so external filesystem
+                    # locations are never disclosed to browser clients.
+                    node.step.repeat.deadline.path = "<external>"
         if node.dep is not None:
             node.dep.path = relativize_path(node.dep.path) or node.dep.path
             node.dep.source_path = relativize_path(node.dep.source_path) or node.dep.source_path

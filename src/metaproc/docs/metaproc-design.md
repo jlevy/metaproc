@@ -6,7 +6,7 @@ status: Approved
 ---
 # Metaproc Design
 
-**Date:** 2026-03-23 (last updated 2026-12-14) **Status:** Approved
+**Date:** 2026-03-23 (last updated 2026-12-28) **Status:** Approved
 
 Also readable as `metaproc help design`.
 
@@ -849,12 +849,16 @@ The full step, including any child steps and output checks, still runs on that p
 The optional `until` names a required, unconditional JSON file output.
 Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
 Only a boolean `true` ends the loop early.
-Write the decision on every attempt, including a retry.
-A missing or malformed decision fails the step.
-Metaproc also rejects a file left unchanged by the attempt, so a failed attempt’s
-decision cannot end a later pass.
-It detects a rewrite by comparing file identity, size and timestamps before and after
-the attempt. Keep one writer for that path.
+Each pass must write a fresh regular decision file (and any failed decision or retry
+after a crash/exit-code failure must be rewritten on the retry).
+A missing, malformed, or stale decision fails output validation (`repeat.until`) — for
+an agent step with a retry budget, it enters the ordinary output-retry loop with failure
+feedback instead of aborting immediately unless `on_invalid` opts out.
+Metaproc also rejects a file left unchanged by the pass, so a failed attempt’s decision
+cannot end a later pass.
+It detects a rewrite by comparing file identity, size, timestamps, and content SHA-256
+before and after the attempt.
+Keep one writer for that path.
 Reaching a bound still permits downstream work with the last valid result, even when
 `done` is false. A consumer that needs convergence should check the decision itself.
 
@@ -918,11 +922,15 @@ again on resume.
 After it passes, the last valid result becomes final even if the overall
 deadline is later. A decision cannot extend the loop’s bounds.
 
-`preserve_outputs` maps required file outputs to distinct run-relative directories.
-Before another pass, Metaproc copies each file to its directory under the successful
-attempt ID with the file extension.
+`preserve_outputs` maps required file outputs to distinct run-relative directories
+outside `.state` and `.logs` (templates are validated without deferred variables and
+resolved and re-checked at plan time against run variables).
+Before another pass, Metaproc copies each regular file to its directory under the
+successful attempt ID with the file extension (preserving compound extensions such as
+`.json.gz` on compressed outputs) and verifies its SHA-256 before atomic publish.
 The working file stays available.
-Each attempt must rewrite it.
+Each pass must write a fresh regular file (and any output that fails validation, or any
+retry after a crash/exit-code failure, must be rewritten).
 Metaproc checks the recorded SHA-256 on recovery and refuses a conflicting archive.
 If the last counted pass still owns the workspace, a missing or invalid result blocks
 the next pass until the validated files are restored.
@@ -932,6 +940,10 @@ Only selected files are copied.
 It controls admission of the next iteration.
 An admitted iteration can finish, including its ordinary retries, and can exceed the
 duration. Allow time for finalization when sizing an external job.
+When the run sets `--max-spend-usd`, Metaproc also checks the cumulative spend ledger
+before admitting each new iteration and stops with a `budget-stopped` dispatch record
+once the cap is reached; raising `--max-spend-usd` lets a resume continue from the
+checkpointed iteration.
 Retries retain their iteration number.
 A terminal failure blocks dependent steps under the usual failure policy.
 See [resuming a loop](metaproc-operator-reference.md#resuming-a-loop).

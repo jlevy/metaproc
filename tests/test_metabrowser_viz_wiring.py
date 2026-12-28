@@ -20,7 +20,7 @@ from metabrowser import server as proc_browser
 
 from metaproc.metabrowser_plugin import plugin_dir as metaproc_plugin_dir
 from metaproc.metabrowser_plugin import sidekick
-from metaproc.models.authored import IOSpec
+from metaproc.models.authored import IOSpec, RepeatDeadline, RepeatPolicy
 from metaproc.models.viz import (
     AcceptedOutputProjection,
     DepDetails,
@@ -222,6 +222,10 @@ def test_relativize_viz_paths_walks_every_path_field(tmp_path: Path) -> None:
             over="roster",
             source=root + "/p/data/roster.md",
         ),
+        repeat=RepeatPolicy(
+            max_iterations=3,
+            deadline=RepeatDeadline(path=root + "/p/cutoff.json", extract="end"),
+        ),
     )
     dep = DepDetails(
         dep_name="d",
@@ -294,6 +298,9 @@ def test_relativize_viz_paths_walks_every_path_field(tmp_path: Path) -> None:
     assert model.nodes[0].step.outputs["report"].template == "p/templates/report.md"
     assert model.nodes[0].step.fan_out is not None
     assert model.nodes[0].step.fan_out.source == "p/data/roster.md"
+    assert model.nodes[0].step.repeat is not None
+    assert isinstance(model.nodes[0].step.repeat.deadline, RepeatDeadline)
+    assert model.nodes[0].step.repeat.deadline.path == "p/cutoff.json"
     assert model.nodes[1].dep is not None
     assert model.nodes[1].dep.path == "p/data/d.yaml"
     assert model.nodes[1].dep.source_path == "p/process.md"
@@ -308,3 +315,30 @@ def test_relativize_viz_paths_walks_every_path_field(tmp_path: Path) -> None:
     assert model.task_projection.tasks[0].accepted_outputs[0].path == ("runs/2026-04-23/report.md")
     assert model.task_projection.tasks[0].unaccepted_outputs[0].path == ("runs/2026-04-23/draft.md")
     assert model.task_projection.tasks[0].unaccepted_outputs[1].path is None
+
+
+def test_relativize_viz_paths_redacts_external_repeat_deadline_path(tmp_path: Path) -> None:
+    proc_browser._set_root_dir(tmp_path)  # noqa: SLF001
+    step = StepDetails(
+        step_id="refine",
+        mode="code",
+        process_schema_token="metaproc:ProcessSpec/0.1",
+        source_path=str(tmp_path / "p" / "process.md"),
+        repeat=RepeatPolicy(
+            max_iterations=2,
+            deadline=RepeatDeadline(path="/etc/private/cutoff.json", extract="end"),
+        ),
+    )
+    model = VizModel(
+        root_process=str(tmp_path / "p" / "process.md"),
+        header=ProcessHeader(
+            name="p",
+            process_schema_token="metaproc:ProcessSpec/0.1",
+            source_path=str(tmp_path / "p" / "process.md"),
+        ),
+        nodes=[VizNode(id="refine", kind="step", label="refine", step=step)],
+    )
+    sidekick._relativize_viz_paths(model)  # noqa: SLF001
+    assert model.nodes[0].step is not None and model.nodes[0].step.repeat is not None
+    assert isinstance(model.nodes[0].step.repeat.deadline, RepeatDeadline)
+    assert model.nodes[0].step.repeat.deadline.path == "<external>"

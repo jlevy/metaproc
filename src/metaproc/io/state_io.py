@@ -95,10 +95,26 @@ def write_repeat_at(state_dir: Path, record: RepeatRecord) -> Path:
     return _write_record_at(state_dir, REPEAT_FILE, record.model_dump(mode="json", by_alias=True))
 
 
-def read_repeat_at(state_dir: Path) -> RepeatRecord | None:
+_MAX_REPEAT_RECORD_BYTES = 256 * 1024
+
+
+def read_repeat_at(
+    state_dir: Path,
+    *,
+    root: Path | None = None,
+    max_bytes: int = _MAX_REPEAT_RECORD_BYTES,
+) -> RepeatRecord | None:
     path = state_dir / REPEAT_FILE
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink for repeat checkpoint: {path}")
     if not path.exists():
         return None
+    if not path.is_file():
+        raise ValueError(f"repeat checkpoint must be a regular file: {path}")
+    if root is not None and not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"repeat checkpoint escapes run tree {root}: {path}")
+    if path.stat().st_size > max_bytes:
+        raise ValueError(f"repeat checkpoint exceeds {max_bytes} bytes: {path}")
     return RepeatRecord.model_validate(read_yaml_file(path))
 
 

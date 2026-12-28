@@ -7,7 +7,7 @@ before plan resolution: steps, IO contracts, adapter config, fan-out.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import PurePath
 from typing import ClassVar, Literal
 
@@ -646,6 +646,51 @@ class ForEach(BaseModel):
 # ── ProcessStep (unified) ───────────────────────────────────────
 
 
+# Internal harness-owned run directories (paths.STATE_DIR and paths.LOGS_DIR).
+# Defined as literals here so models.authored stays free of paths/io imports.
+_RESERVED_ARCHIVE_PREFIXES = frozenset({".state", ".logs"})
+
+
+def validate_preserve_output_dirs(
+    preserve_outputs: Mapping[str, str] | None,
+    *,
+    allow_templates: bool = False,
+) -> dict[str, str]:
+    """Validate ``repeat.preserve_outputs`` directories before or after template expansion.
+
+    Enforces non-empty run-relative subdirectories, rejects anchors, ``..``, backslashes,
+    and reserved internal run directories (``.state``, ``.logs``), rejects unresolved
+    ``{{...}}`` placeholders when ``allow_templates`` is False, and rejects duplicate or
+    case-colliding archive directories.
+    """
+    if not preserve_outputs:
+        return {}
+    validated: dict[str, str] = {}
+    seen_folded: set[tuple[str, ...]] = set()
+    for output_name, raw_dir in preserve_outputs.items():
+        if not raw_dir or not raw_dir.strip():
+            raise ValueError("repeat.preserve_outputs requires run-relative directories")
+        if not allow_templates and ("{{" in raw_dir or "}}" in raw_dir):
+            raise ValueError(
+                f"repeat.preserve_outputs '{output_name}' has unresolved placeholder: {raw_dir!r}"
+            )
+        if "\\" in raw_dir:
+            raise ValueError("repeat.preserve_outputs requires run-relative directories")
+        pure = PurePath(raw_dir)
+        if not pure.parts or pure.anchor or ".." in pure.parts:
+            raise ValueError("repeat.preserve_outputs requires run-relative directories")
+        if pure.parts[0].lower() in _RESERVED_ARCHIVE_PREFIXES:
+            raise ValueError(
+                f"repeat.preserve_outputs cannot target internal run directory {pure.parts[0]!r}"
+            )
+        folded = tuple(part.lower() for part in pure.parts)
+        if folded in seen_folded:
+            raise ValueError("repeat.preserve_outputs requires distinct directories")
+        seen_folded.add(folded)
+        validated[output_name] = raw_dir
+    return validated
+
+
 class RepeatDeadline(BaseModel):
     """An absolute time in a JSON file produced before the first iteration."""
 
@@ -670,14 +715,7 @@ class RepeatPolicy(BaseModel):
     def bounded(self) -> RepeatPolicy:
         if self.deadline == "" or not (self.max_iterations or self.max_duration_s or self.deadline):
             raise ValueError("repeat requires max_iterations, max_duration_s or deadline")
-        folders = list((self.preserve_outputs or {}).values())
-        if any(
-            not PurePath(d).parts or PurePath(d).anchor or ".." in PurePath(d).parts
-            for d in folders
-        ):
-            raise ValueError("repeat.preserve_outputs requires run-relative directories")
-        if len(set(map(PurePath, folders))) != len(folders):
-            raise ValueError("repeat.preserve_outputs requires distinct directories")
+        validate_preserve_output_dirs(self.preserve_outputs, allow_templates=True)
         return self
 
 

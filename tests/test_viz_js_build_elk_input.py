@@ -552,3 +552,59 @@ def test_render_side_panel_process_shows_defaults_and_schemas_and_body() -> None
     # Body markdown in a collapsible details block, not dumped as plain text.
     assert "<details" in html
     assert "Lifecycle orchestrator" in html
+
+
+def test_render_repeat_chip_tooltip_composite_header_and_side_panel() -> None:
+    """viz.js renders repeat chips, tooltips, composite headers, deadline links, and XSS escaping."""
+
+    def _node(nid: str, mode: str, rep: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": nid,
+            "kind": "step",
+            "label": nid,
+            "parent": "process:root",
+            "step": {"step_id": nid, "mode": mode, "repeat": rep, "inputs": {}, "outputs": {}},
+        }
+
+    s = _node(
+        "refine",
+        "agent",
+        {
+            "max_iterations": 5,
+            "max_duration_s": 60,
+            "deadline": {"path": "p/cutoff.json", "extract": "end"},
+            "until": "decision",
+            "condition": "mode == refine",
+            "preserve_outputs": {"draft": "drafts/r1"},
+        },
+    )
+    c = _node("loop", "composite", {"max_iterations": 3, "until": "stop"})
+    x = _node(
+        "xss",
+        "agent",
+        {
+            "max_iterations": 2,
+            "deadline": {"path": "<external>", "extract": '<img src=x onerror="alert(1)">'},
+            "until": "<script>x</script>",
+            "condition": 'a == "<b>"',
+            "preserve_outputs": {"draft": "dir/<img>"},
+        },
+    )
+    out = _run_node(
+        f"const s={json.dumps(s)}, c={json.dumps(c)}, x={json.dumps(x)};\n"
+        "window.__OUT__ = {"
+        "card: window.MetaprocViz.renderCardBody(s, {}),"
+        "compact: window.MetaprocViz.renderCardBody(c, {compact: true}),"
+        "panel: window.MetaprocViz.renderSidePanel(s),"
+        "xss: window.MetaprocViz.renderSidePanel(x)};"
+    )
+    assert "↻ max 5 · 60s" in out["card"]
+    assert 'title="repeat: max 5, 60s, deadline (until decision)"' in out["card"]
+    assert "↻ max 3" in out["compact"]
+    assert 'title="repeat: max 3 (until stop)"' in out["compact"]
+    assert all(
+        tok in out["panel"]
+        for tok in ("Repeat", 'data-path="p/cutoff.json"', "→ end", "drafts/r1", "mode == refine")
+    )
+    assert "&lt;external&gt;" in out["xss"]
+    assert all(bad not in out["xss"] for bad in ('data-path="<external>"', "<script>", "<img "))

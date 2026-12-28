@@ -15,7 +15,10 @@ development series.
   Use `repeat.condition` to select between a single pass and a loop.
   Use `preserve_outputs` to save a file before the next pass overwrites it.
   An optional `until` output can end the loop early with a JSON boolean `done`. Retries
-  keep the same iteration number, and a resume continues from the last validated pass.
+  keep the same iteration number (agent content retries also cover malformed `until`
+  decisions and untouched `preserve_outputs`), `--max-spend-usd` stops admitting further
+  passes once reached, `--dry-run`, `metaproc status`, and Metabrowser surface repeat
+  bounds and progress, and a resume continues from the last validated pass.
   Downstream steps wait for the loop to finish.
   See
   [sequential iterations](src/metaproc/docs/metaproc-design.md#sequential-iterations).

@@ -606,6 +606,11 @@ that result once on resume if its outputs still validate and the recorded stop s
 matches the current file.
 An intermediate pass stays pending in the task view and its outputs remain unavailable
 to dependents until the loop stops.
+`metaproc status <run> --steps` shows completed iteration counts and stop reasons, and
+`run-process --dry-run` shows declared repeat bounds.
+When `--max-spend-usd` is active, Metaproc stops admitting new iterations once measured
+spend reaches the cap (`Status: BUDGET-STOPPED`); resume with a higher `--max-spend-usd`
+to continue from the saved iteration.
 After a loop stops, status and resume both recheck the decision and the SHA-256 digests
 of preserved outputs.
 A changed decision or mismatched digest makes the result unavailable.

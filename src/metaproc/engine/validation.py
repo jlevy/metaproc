@@ -26,7 +26,7 @@ from metaproc.engine.placeholders import (
 )
 from metaproc.engine.process_scope import is_dep_ref
 from metaproc.engine.yaml_repair import repair_frontmatter_file
-from metaproc.io import FmFormatError, artifact_exists, read_yaml_file, resolve_existing_artifact
+from metaproc.io import FmFormatError, read_yaml_file, resolve_existing_artifact
 from metaproc.io.frontmatter import fmf_read_frontmatter_artifact
 from metaproc.models.authored import IOSpec, ProcessSpec
 from metaproc.models.runtime import OutputFailure, OutputFailureKind
@@ -377,12 +377,24 @@ def validate_item_outputs_detailed(
             continue
 
         fpath = resolve_output_fpath(rendered, item_dir)
-        if not fpath.exists() and not artifact_exists(fpath):
+        resolved = (
+            fpath if (fpath.is_symlink() or fpath.exists()) else resolve_existing_artifact(fpath)
+        )
+        if not resolved.is_symlink() and not resolved.exists():
             if not io_spec.optional:
                 fail(OutputFailureKind.missing, "file not found")
             continue
-        if artifact_exists(fpath):
-            fpath = resolve_existing_artifact(fpath)
+        if resolved.is_symlink():
+            fail(OutputFailureKind.unreadable, "expected a regular file, not a symlink")
+            continue
+        if resolved.is_dir():
+            if io_spec.kind == "file":
+                fail(OutputFailureKind.unreadable, "expected a regular file, not a directory")
+                continue
+        elif not resolved.is_file():
+            fail(OutputFailureKind.unreadable, "expected a regular file, not a special file")
+            continue
+        fpath = resolved
         fmt = io_spec.format or ""
 
         if not schema:

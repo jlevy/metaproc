@@ -322,13 +322,15 @@ def _referenced_runbook_paths(step: ResolvedStep) -> list[str]:
     return referenced
 
 
-def _repeat_complete(state_dir: Path, step: ResolvedStep) -> bool:
+def _repeat_complete(
+    state_dir: Path, step: ResolvedStep, *, variables: Mapping[str, str] | None = None
+) -> bool:
     try:
         status = read_status_at(state_dir)
     except _STATE_READ_ERRORS as exc:
         log.debug("skipping malformed status.yaml in %s: %s", state_dir, exc)
         return False
-    return repeat_finished(state_dir, status, step)
+    return repeat_finished(state_dir, status, step, variables=variables)
 
 
 def infer_dep_states(plan: Plan, run_dir: Path | None = None) -> dict[str, str]:
@@ -342,7 +344,7 @@ def infer_dep_states(plan: Plan, run_dir: Path | None = None) -> dict[str, str]:
             if step.repeat is None:
                 continue
             state_dir = step_task_state_dir(run_dir, step.step_id)
-            if not _repeat_complete(state_dir, step):
+            if not _repeat_complete(state_dir, step, variables=plan.params):
                 unfinished.add(step.step_id)
 
     states: dict[str, str] = {}
@@ -591,7 +593,7 @@ def compute_step_state(run_dir: Path, plan: Plan, step_id: str) -> StepState:
 
     if step.repeat is not None:
         state_dir = step_task_state_dir(run_dir, step_id)
-        if not _repeat_complete(state_dir, step):
+        if not _repeat_complete(state_dir, step, variables=plan.params):
             return StepState.missing
 
     recorded = recorded_step_hash(run_dir, step_id)

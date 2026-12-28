@@ -23,7 +23,8 @@ class DispatchStop(BaseModel):
     reason: DispatchStopReason
     phase: Literal["pre-dispatch", "in-run"]
     step_id: str
-    not_dispatched: int = Field(ge=0)
+    not_dispatched: int | None = Field(default=None, ge=0)
+    unit: Literal["items", "iterations"] = "items"
     message: str
     stopped_at: str
     cap_usd: float | None = None
