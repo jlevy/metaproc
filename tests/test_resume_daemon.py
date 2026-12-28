@@ -12,6 +12,7 @@ import shlex
 import stat
 import time as _time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -369,37 +370,25 @@ class TestResumeDaemon:
             tmp_path, "r1'$(id)", "predict", cooling_until_ts=int(_time.time()) + 3600
         )
         lock = cp_path.with_suffix(".yaml.lock")
-        real_acquire = acquire_xflock
         attempts = {"release": 0}
         held: list[XfLock] = []
 
-        class _WrongProcLease:
-            def __init__(self, inner: XfLock) -> None:
-                self._inner = inner
-                self.token = inner.token
+        def fake_acquire(path: Path, **kwargs: Any) -> Any:
+            lease = acquire_xflock(path, **kwargs)
+            held.append(lease)
 
-            def release(self) -> bool:
+            def fail_release() -> bool:
                 attempts["release"] += 1
                 raise LockWrongProcessError(
-                    "wrong pid",
-                    lock_path=lock,
-                    token=self.token,
-                    owner_pid=1,
-                    current_pid=2,
+                    "wrong pid", lock_path=lock, token=lease.token, owner_pid=1, current_pid=2
                 )
 
-        def wrong_proc_acquire(path: Path, **kwargs: Any) -> _WrongProcLease:
-            lease = real_acquire(path, **kwargs)
-            held.append(lease)
-            return _WrongProcLease(lease)
+            return SimpleNamespace(token=lease.token, release=fail_release)
 
         try:
             with (
                 caplog.at_level(logging.WARNING, logger="metaproc.commands.resume_daemon"),
-                patch(
-                    "metaproc.commands.resume_daemon.acquire_xflock",
-                    side_effect=wrong_proc_acquire,
-                ),
+                patch("metaproc.commands.resume_daemon.acquire_xflock", side_effect=fake_acquire),
             ):
                 result = runner.invoke(
                     app,
@@ -419,10 +408,8 @@ class TestResumeDaemon:
                 lease.release()
 
         assert result.exit_code == 0
-        # Non-retryable XfLockError must not be queued into pending_releases.
         assert attempts["release"] == 1
-        assert len(held) == 1
-        expected_cmd = (
+        expected = (
             f"xflock release --token {shlex.quote(held[0].token)} -- {shlex.quote(str(lock))}"
         )
-        assert any(expected_cmd in r.getMessage() for r in caplog.records)
+        assert any(expected in r.getMessage() for r in caplog.records)

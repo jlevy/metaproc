@@ -69,6 +69,47 @@ def _lock_path_for(checkpoint_path: Path) -> Path:
     return checkpoint_path.with_suffix(".yaml.lock")
 
 
+def _release_checkpoint_lock(
+    lock_path: Path, lock_lease: XfLock, *, retrying: bool = False
+) -> bool:
+    """Release *lock_lease*; return True when done or False to retry on transient OSError."""
+    try:
+        released = lock_lease.release()
+    except ForeignEntriesLeftoverError as exc:
+        log.warning(
+            "resume-daemon: released lock %s (token %s), foreign entries remain (%s); "
+            "remove them so the next scan can acquire it",
+            lock_path,
+            lock_lease.token,
+            ", ".join(exc.entries),
+        )
+        return True
+    except (XfLockError, OSError) as exc:
+        retryable = isinstance(exc, OSError)
+        if retrying and retryable:
+            log.debug("resume-daemon: retry release still failing for %s", lock_path)
+            return False
+        suffix = " (will retry on next scan)" if retryable else ""
+        log.warning(
+            "resume-daemon: failed to release lock %s%s; if it remains stuck after "
+            "confirming no re-dispatch is active, run: xflock release --token %s -- %s",
+            lock_path,
+            suffix,
+            shlex.quote(lock_lease.token),
+            shlex.quote(str(lock_path)),
+            exc_info=True,
+        )
+        return not retryable
+    if not released and not retrying:
+        log.warning(
+            "resume-daemon: lock %s (token %s) was no longer held at release; "
+            "another process released or reclaimed it",
+            lock_path,
+            lock_lease.token,
+        )
+    return True
+
+
 def _archive_checkpoint(
     checkpoint_path: Path,
     *,
@@ -156,27 +197,7 @@ def resume_daemon_cmd(
         spawned = 0
         archived = 0
         for p_path, p_lease in list(pending_releases.items()):
-            try:
-                p_lease.release()
-            except ForeignEntriesLeftoverError as exc:
-                log.warning(
-                    "resume-daemon: released lock %s (token %s), foreign entries remain (%s)",
-                    p_path,
-                    p_lease.token,
-                    ", ".join(exc.entries),
-                )
-                pending_releases.pop(p_path, None)
-            except XfLockError as exc:
-                log.warning(
-                    "resume-daemon: dropping unrecoverable release retry for %s (token %s): %s",
-                    p_path,
-                    p_lease.token,
-                    exc,
-                )
-                pending_releases.pop(p_path, None)
-            except OSError:
-                log.debug("resume-daemon: retry release still failing for %s", p_path)
-            else:
+            if _release_checkpoint_lock(p_path, p_lease, retrying=True):
                 pending_releases.pop(p_path, None)
 
         checkpoints = _find_pending_checkpoints(runs_dir)
@@ -305,46 +326,8 @@ def resume_daemon_cmd(
                         (result.stderr or "")[:200],
                     )
             finally:
-                try:
-                    released = lock_lease.release()
-                except ForeignEntriesLeftoverError as exc:
-                    log.warning(
-                        "resume-daemon: released lock %s (token %s), but foreign entries "
-                        "remain (%s); remove them so the next scan can acquire it",
-                        lock_path,
-                        lock_lease.token,
-                        ", ".join(exc.entries),
-                    )
-                except XfLockError:
-                    log.warning(
-                        "resume-daemon: failed to release lock %s (token %s); "
-                        "if it remains stuck after confirming no re-dispatch is active, run "
-                        "xflock release --token %s -- %s",
-                        lock_path,
-                        lock_lease.token,
-                        shlex.quote(lock_lease.token),
-                        shlex.quote(str(lock_path)),
-                        exc_info=True,
-                    )
-                except OSError:
+                if not _release_checkpoint_lock(lock_path, lock_lease):
                     pending_releases[lock_path] = lock_lease
-                    log.warning(
-                        "resume-daemon: failed to release lock %s (will retry on next scan); "
-                        "if it remains stuck after confirming no re-dispatch is active, run "
-                        "xflock release --token %s -- %s",
-                        lock_path,
-                        shlex.quote(lock_lease.token),
-                        shlex.quote(str(lock_path)),
-                        exc_info=True,
-                    )
-                else:
-                    if not released:
-                        log.warning(
-                            "resume-daemon: lock %s (token %s) was no longer held at release; "
-                            "another process released or reclaimed it",
-                            lock_path,
-                            lock_lease.token,
-                        )
 
         out.progress(
             f"resume-daemon iter={iters}: scanned={scanned} spawned={spawned} archived={archived}"
