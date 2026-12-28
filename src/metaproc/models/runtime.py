@@ -12,9 +12,17 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
-from metaproc.ids import typed_id_pattern
+from metaproc.ids import require_typed_id, typed_id_pattern
 from metaproc.models.authored import StepStatus
 
 
@@ -268,6 +276,9 @@ class ItemInputDigests(BaseModel):
     """
 
 
+RepeatStopReason = Literal["until", "max_iterations", "max_duration_s", "deadline", "latest_start"]
+
+
 class RepeatRecord(BaseModel):
     """Committed progress of a repeated scalar task in a process run."""
 
@@ -281,9 +292,7 @@ class RepeatRecord(BaseModel):
     completed: int = Field(default=0, ge=0)
     last_attempt_id: str | None = Field(default=None, pattern=typed_id_pattern("att"))
     deadline: AwareDatetime | None = None
-    stop_reason: (
-        Literal["until", "max_iterations", "max_duration_s", "deadline", "latest_start"] | None
-    ) = None
+    stop_reason: RepeatStopReason | None = None
 
 
 class ResultRecord(BaseModel):
@@ -304,6 +313,20 @@ class ResultRecord(BaseModel):
     item_inputs: ItemInputDigests | None = None
     """Input digests of a mapped code item, or ``None`` for any other task and for a
     result written before this field existed, which keeps its key-based reuse."""
+
+    @field_validator("repeat_producers")
+    @classmethod
+    def _validate_repeat_producers(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        for output_name, producer_id in value.items():
+            try:
+                require_typed_id(producer_id, "att")
+            except ValueError as exc:
+                raise ValueError(
+                    f"repeat_producers[{output_name!r}] must be a valid attempt ID: {exc}"
+                ) from exc
+        return value
 
 
 class ManualAckRecord(BaseModel):

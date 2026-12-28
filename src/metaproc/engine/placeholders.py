@@ -244,11 +244,20 @@ def validate_spec_placeholders(
     allowed = collect_deferred_variables(spec)
     errors: list[str] = []
 
-    def _check(text: str | None, context: str, *, repeated: bool = False) -> None:
+    def _check(
+        text: str | None,
+        context: str,
+        *,
+        repeated: bool = False,
+        allow_deferred: bool = True,
+    ) -> None:
         if not text:
             return
         resolved = resolve_templates(text, variables)
-        permitted = allowed | {"step.iteration"} if repeated else allowed
+        if not allow_deferred:
+            permitted: set[str] = set()
+        else:
+            permitted = allowed | {"step.iteration"} if repeated else allowed
         errors.extend(check_unresolved_placeholders(resolved, context=context, allowed=permitted))
 
     for name, decl in spec.inputs.items():
@@ -263,11 +272,13 @@ def validate_spec_placeholders(
                 _check(
                     deadline if isinstance(deadline, str) else deadline.path,
                     f"step '{step.id}' repeat deadline",
+                    allow_deferred=False,
                 )
             for out_name, archive_dir in (step.repeat.preserve_outputs or {}).items():
                 _check(
                     archive_dir,
                     f"step '{step.id}' repeat preserve_outputs '{out_name}'",
+                    allow_deferred=False,
                 )
         _check(
             step.prompt_prefix, f"step '{step.id}' prompt_prefix", repeated=step.repeat is not None

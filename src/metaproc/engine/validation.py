@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import stat as stat_mod
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -27,6 +28,8 @@ from metaproc.engine.placeholders import (
 from metaproc.engine.process_scope import is_dep_ref
 from metaproc.engine.yaml_repair import repair_frontmatter_file
 from metaproc.io import FmFormatError, artifact_exists, read_yaml_file, resolve_existing_artifact
+from metaproc.io.artifact_io import compressed_sibling
+from metaproc.io.compression import CODECS
 from metaproc.io.frontmatter import fmf_read_frontmatter_artifact
 from metaproc.models.authored import IOSpec, ProcessSpec
 from metaproc.models.runtime import OutputFailure, OutputFailureKind
@@ -377,12 +380,37 @@ def validate_item_outputs_detailed(
             continue
 
         fpath = resolve_output_fpath(rendered, item_dir)
-        if not fpath.exists() and not artifact_exists(fpath):
+        resolved_fpath: Path | None = None
+        if fpath.is_symlink() or fpath.exists():
+            resolved_fpath = fpath
+        else:
+            for codec in CODECS:
+                sibling = compressed_sibling(fpath, codec)
+                if sibling.is_symlink() or sibling.exists():
+                    resolved_fpath = sibling
+                    break
+        if resolved_fpath is None and artifact_exists(fpath):
+            resolved_fpath = resolve_existing_artifact(fpath)
+        if resolved_fpath is None:
             if not io_spec.optional:
                 fail(OutputFailureKind.missing, "file not found")
             continue
-        if artifact_exists(fpath):
-            fpath = resolve_existing_artifact(fpath)
+        if resolved_fpath.is_symlink():
+            fail(OutputFailureKind.unreadable, "expected a regular file, not a symlink")
+            continue
+        try:
+            st = resolved_fpath.lstat()
+        except OSError as exc:
+            fail(OutputFailureKind.unreadable, f"cannot stat file: {exc}")
+            continue
+        if stat_mod.S_ISDIR(st.st_mode):
+            if io_spec.kind == "file":
+                fail(OutputFailureKind.unreadable, "expected a regular file, not a directory")
+                continue
+        elif not stat_mod.S_ISREG(st.st_mode):
+            fail(OutputFailureKind.unreadable, "expected a regular file, not a special file")
+            continue
+        fpath = resolved_fpath
         fmt = io_spec.format or ""
 
         if not schema:

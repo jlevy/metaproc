@@ -552,3 +552,93 @@ def test_render_side_panel_process_shows_defaults_and_schemas_and_body() -> None
     # Body markdown in a collapsible details block, not dumped as plain text.
     assert "<details" in html
     assert "Lifecycle orchestrator" in html
+
+
+def test_render_repeat_chip_tooltip_composite_header_and_side_panel() -> None:
+    """viz.js renders repeat chips, tooltips with deadline, compact composite headers,
+    clickable deadline links, external redaction, and escapes untrusted fields."""
+    step_node = {
+        "id": "refine",
+        "kind": "step",
+        "label": "refine",
+        "parent": "process:root",
+        "step": {
+            "step_id": "refine",
+            "mode": "agent",
+            "repeat": {
+                "max_iterations": 5,
+                "max_duration_s": 60,
+                "deadline": {"path": "p/cutoff.json", "extract": "end"},
+                "until": "decision",
+                "condition": "mode == refine",
+                "preserve_outputs": {"draft": "drafts/r1"},
+            },
+            "inputs": {},
+            "outputs": {},
+        },
+    }
+    composite_node = {
+        "id": "loop",
+        "kind": "step",
+        "label": "loop",
+        "parent": "process:root",
+        "step": {
+            "step_id": "loop",
+            "mode": "composite",
+            "repeat": {"max_iterations": 3, "until": "stop"},
+            "inputs": {},
+            "outputs": {},
+        },
+    }
+    external_xss_node = {
+        "id": "xss",
+        "kind": "step",
+        "label": "xss",
+        "parent": "process:root",
+        "step": {
+            "step_id": "xss",
+            "mode": "agent",
+            "repeat": {
+                "max_iterations": 2,
+                "deadline": {"path": "<external>", "extract": '<img src=x onerror="alert(1)">'},
+                "until": "<script>x</script>",
+                "condition": 'a == "<b>"',
+                "preserve_outputs": {"draft": "dir/<img>"},
+            },
+            "inputs": {},
+            "outputs": {},
+        },
+    }
+    script = (
+        "const s = " + json.dumps(step_node) + ";\n"
+        "const c = " + json.dumps(composite_node) + ";\n"
+        "const x = " + json.dumps(external_xss_node) + ";\n"
+        "window.__OUT__ = {\n"
+        "  card: window.MetaprocViz.renderCardBody(s, {}),\n"
+        "  compact: window.MetaprocViz.renderCardBody(c, { compact: true }),\n"
+        "  panel: window.MetaprocViz.renderSidePanel(s),\n"
+        "  xssPanel: window.MetaprocViz.renderSidePanel(x),\n"
+        "};\n"
+    )
+    out = _run_node(script)
+
+    # Scalar card chip stays compact while hover tooltip still mentions deadline + until.
+    assert "↻ max 5 · 60s" in out["card"]
+    assert 'title="repeat: max 5, 60s, deadline (until decision)"' in out["card"]
+
+    # Repeated composite compact header surfaces its repeat indicator.
+    assert "↻ max 3" in out["compact"]
+    assert 'title="repeat: max 3 (until stop)"' in out["compact"]
+
+    # Side panel renders RepeatDeadline.path via _pathLink and shows preserve_outputs.
+    assert "Repeat" in out["panel"]
+    assert 'data-path="p/cutoff.json"' in out["panel"]
+    assert "→ end" in out["panel"]
+    assert "drafts/r1" in out["panel"]
+    assert "mode == refine" in out["panel"]
+
+    # External deadline is plain escaped text (no broken link), and XSS payloads are escaped.
+    assert "&lt;external&gt;" in out["xssPanel"]
+    assert 'data-path="<external>"' not in out["xssPanel"]
+    assert "<script>" not in out["xssPanel"]
+    assert "<img " not in out["xssPanel"]

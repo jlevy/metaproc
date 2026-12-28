@@ -28,6 +28,7 @@ from metaproc.engine.run_status import (
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file
 from metaproc.io.overrides import read_overrides
+from metaproc.models.dispatch_stop import DispatchStop
 from metaproc.models.plan import Plan
 from metaproc.models.runtime import StepState
 from metaproc.output import OutputFormat
@@ -215,11 +216,7 @@ def _format_text(status: RunStatus, *, steps_only: bool = False, stale_only: boo
     if status.process_error is not None and terminal_execution:
         lines.append(f"Failure: {status.process_error}")
     if terminal_execution:
-        lines.extend(
-            f"Stopped: step '{stop.step_id}' is {stop.label} ({stop.phase}), "
-            f"{stop.not_dispatched} items not dispatched"
-            for stop in status.dispatch_stops
-        )
+        lines.extend(_format_dispatch_stop_line(stop) for stop in status.dispatch_stops)
     if status.process_state is not None and not terminal_execution:
         non_current = sum(
             1 for entry in status.steps if entry.state in (StepState.stale, StepState.invalidated)
@@ -321,6 +318,18 @@ def _format_text(status: RunStatus, *, steps_only: bool = False, stale_only: boo
     return "\n".join(lines)
 
 
+def _format_dispatch_stop_line(stop: DispatchStop) -> str:
+    """Format one dispatch-stop summary line using the stop's unit and optional remainder."""
+    base = f"Stopped: step '{stop.step_id}' is {stop.label} ({stop.phase})"
+    if stop.not_dispatched is None:
+        return base
+    if stop.unit == "iterations":
+        unit = "iteration" if stop.not_dispatched == 1 else "iterations"
+    else:
+        unit = "items"
+    return f"{base}, {stop.not_dispatched} {unit} not dispatched"
+
+
 _STATE_LABEL_WIDTH = 11  # widest StepState string is "invalidated"
 
 
@@ -360,12 +369,13 @@ def _format_steps_section(status: RunStatus, *, stale_only: bool = False) -> str
                 f"{entry.item_counts.get('completed', 0)}/{entry.item_counts.get('total', 0)} items"
             )
         if entry.repeat is not None:
-            count_text = (
-                f"{entry.repeat.completed}/{entry.repeat.max_iterations}"
-                if entry.repeat.max_iterations is not None
-                else str(entry.repeat.completed)
-            )
-            label = f"{count_text} iterations"
+            if entry.repeat.max_iterations is not None:
+                count_text = f"{entry.repeat.completed}/{entry.repeat.max_iterations}"
+                unit_word = "iterations"
+            else:
+                count_text = str(entry.repeat.completed)
+                unit_word = "iteration" if entry.repeat.completed == 1 else "iterations"
+            label = f"{count_text} {unit_word}"
             if entry.repeat.stop_reason:
                 label = f"{label} ({entry.repeat.stop_reason})"
             annotations.append(label)

@@ -188,6 +188,7 @@ from metaproc.engine.repeat import (
     preserved_digests,
     repeat_decision,
     repeat_finished,
+    repeat_step_variables,
     resumable_repeat,
     run_repeated,
     validate_repeat_outputs,
@@ -217,6 +218,7 @@ from metaproc.engine.retry import (
 from metaproc.engine.runtime import prepare_step, resolve_batch_size, validate_step_inputs_exist
 from metaproc.engine.schema_conform import conform_declared_outputs
 from metaproc.engine.spend_cap import (
+    DispatchStop,
     DispatchStopped,
     MappedDispatch,
     SpendCeiling,
@@ -2487,6 +2489,11 @@ def _is_step_completed(
             step_id=step_id,
             item_key=None,
         )
+    effective_vars = (
+        repeat_step_variables(step, variables)
+        if step is not None and (step.repeat is not None or step.pass_key is not None)
+        else variables
+    )
     if (
         step is not None
         and step.repeat is not None
@@ -2494,7 +2501,7 @@ def _is_step_completed(
             paths_mod.step_task_state_dir(run_dir, step_id),
             record,
             target=step,
-            variables=variables,
+            variables=effective_vars,
         )
     ):
         return False
@@ -2510,7 +2517,7 @@ def _is_step_completed(
             or prior.state != "completed"
             or prior.attempt_id != record.attempt_id
             or prior.step_hash != fingerprint_step(step)
-            or not outputs_match(step, variables or {}, prior)
+            or not outputs_match(step, effective_vars or {}, prior)
         ):
             return False
     if record is not None and record.state == "completed":
@@ -2529,7 +2536,7 @@ def _is_step_completed(
     if decision is None:
         return False
 
-    output_errors = [] if is_fan_out else _declared_output_errors(outputs, variables, run_dir)
+    output_errors = [] if is_fan_out else _declared_output_errors(outputs, effective_vars, run_dir)
     if output_errors:
         log.warning(
             "step '%s' marked completed via %s but declared outputs do not validate; "
@@ -2867,8 +2874,8 @@ async def _execute_code_step(
     state_dir = compute_task_state_dir(run_dir, step_def, variables)
     artifact_dir = compute_item_dir(effective_outputs, variables)
     decision = decision_path(target, variables)
-    before_decision = decision_stamp(decision)
-    before_outputs = preservation_stamps(target, variables)
+    before_decision = decision_stamp(decision, label="repeat.until output", allow_unreadable=True)
+    before_outputs = preservation_stamps(target, variables, allow_unreadable=True)
 
     state_dir.mkdir(parents=True, exist_ok=True)
     item_record = {"step": step_id}
@@ -3818,6 +3825,10 @@ async def _execute_agent_step(
     content_retry_cap = max_retries_for(FailureClass.INVALID_OUTPUT, retry_policy.max_retries)
     attempt = 1
     output_failure_feedback: Sequence[OutputFailure] = ()
+    content_retry_prev = False
+    prev_failed_outputs: set[str] = set()
+    before_decision: DecisionStamp | None = None
+    before_outputs: dict[str, tuple[Path, DecisionStamp | None]] = {}
     try:
         pool_dispatch = _bind_pool_dispatch(
             execution_context.pool_dispatch_template if execution_context is not None else None,
@@ -3858,8 +3869,33 @@ async def _execute_agent_step(
                 out.warning(error)
                 raise CLIError(error)
         while True:
-            before_decision = decision_stamp(decision)
-            before_outputs = preservation_stamps(target, step_vars)
+            # Capture repeat freshness baselines before launch. Within-pass content
+            # retries keep baselines anchored for outputs that already succeeded on the
+            # prior clean attempt, while re-snapshotting any output that failed (so the
+            # retry must rewrite it). Operational/crash retries always reset every
+            # baseline so partial bytes from a crashed attempt can never satisfy freshness.
+            if not content_retry_prev:
+                before_decision = decision_stamp(
+                    decision, label="repeat.until output", allow_unreadable=True
+                )
+                before_outputs = preservation_stamps(target, step_vars, allow_unreadable=True)
+            else:
+                decision_name = target.repeat.until if target.repeat else target.decision_output
+                if decision_name is not None and decision_name in prev_failed_outputs:
+                    before_decision = decision_stamp(
+                        decision, label="repeat.until output", allow_unreadable=True
+                    )
+                for failed_name in prev_failed_outputs:
+                    if failed_name in before_outputs:
+                        failed_path = before_outputs[failed_name][0]
+                        before_outputs[failed_name] = (
+                            failed_path,
+                            decision_stamp(
+                                failed_path,
+                                label=f"preserved output '{failed_name}'",
+                                allow_unreadable=True,
+                            ),
+                        )
             # Reset per attempt: an anomaly accepted on an attempt that went on to fail
             # describes that attempt, not the retry that replaced it.
             accepted_anomalies: list[str] = []
@@ -4235,6 +4271,9 @@ async def _execute_agent_step(
                             attempt=attempt + 1,
                             backoff_s=backoff,
                         )
+                        content_retry_prev = False
+                        prev_failed_outputs = set()
+                        output_failure_feedback = ()
                         attempt += 1
                         continue
                     mark_failed_at(
@@ -4296,13 +4335,15 @@ async def _execute_agent_step(
                     output_failures = validate_item_outputs_detailed(
                         artifact_dir, effective_outputs, variables=step_vars
                     )
-                    if not output_failures:
-                        output_failures = validate_repeat_outputs(
+                    output_failures.extend(
+                        validate_repeat_outputs(
                             target,
                             step_vars,
                             before_decision=before_decision,
                             before_outputs=before_outputs,
+                            skip_outputs={f.output for f in output_failures},
                         )
+                    )
                     if output_failures:
                         output_errors = [f.summary() for f in output_failures]
                         error_str = f"output validation failed: {'; '.join(output_errors)}"
@@ -4329,6 +4370,8 @@ async def _execute_agent_step(
                                 output_failures=output_failures,
                             )
                             output_failure_feedback = output_failures
+                            content_retry_prev = True
+                            prev_failed_outputs = {f.output for f in output_failures}
                             backoff = compute_backoff(attempt, retry_policy)
                             out.progress(
                                 f"  Step '{step_id}': retryable ({error_str}), "
@@ -6490,6 +6533,7 @@ async def _orchestrate(
     )
 
     blocked_steps: set[str] = set()
+    recorded_stops: dict[str, DispatchStop] = {}
 
     async def _run_one_step(
         step_id: str,
@@ -6592,24 +6636,30 @@ async def _orchestrate(
         if target.repeat is None:
             success = await execute()
         else:
+            repeat_vars = repeat_step_variables(
+                target,
+                variables,
+                default_models=execution_context.namespace_default_models,
+            )
             success = await run_repeated(
                 target,
-                variables=variables,
+                variables=repeat_vars,
                 run_dir=run_dir,
                 run_id=run_id,
                 step_hash=fingerprint_step(target),
                 outputs_valid=lambda result, iteration: (
-                    not _declared_output_errors(target.outputs, variables, run_dir)
-                    and outputs_match(target, variables, result)
+                    not _declared_output_errors(target.outputs, repeat_vars, run_dir)
+                    and outputs_match(target, repeat_vars, result)
                     and (target.mode != "composite" or child_current(target, iteration))
                 ),
                 execute=execute,
                 progress=out.progress,
-                before_iteration=lambda completed: check_repeat_spend_cap(
+                before_iteration=lambda completed, admitted_this_run: check_repeat_spend_cap(
                     execution_context.spend_ledger,
                     step_id=target.step_id,
                     completed=completed,
                     max_iterations=target.repeat.max_iterations if target.repeat else None,
+                    admitted_this_run=admitted_this_run,
                 ),
             )
 
@@ -6679,12 +6729,23 @@ async def _orchestrate(
                         step_id=step_id,
                         item_key=None,
                     )
-                    mark_failed_at(
-                        state_dir,
-                        error=str(exc),
-                        running_record=current,
-                        output_failures=list(exc.output_failures),
-                    )
+                    try:
+                        mark_failed_at(
+                            state_dir,
+                            error=str(exc),
+                            running_record=current,
+                            output_failures=list(exc.output_failures),
+                        )
+                    except AttemptTerminalConflictError:
+                        # A prior retry attempt may already be finalized as retryable
+                        # while status.yaml remained running for the next attempt.
+                        mark_failed_at(
+                            state_dir,
+                            error=str(exc),
+                            running_record=current,
+                            output_failures=list(exc.output_failures),
+                            attempt_disposition=None,
+                        )
             step_states[step_id] = {
                 "state": "failed",
                 "started_at": step_states[step_id].get("started_at"),
@@ -6698,6 +6759,7 @@ async def _orchestrate(
                     for failure in exc.output_failures
                 ]
             if isinstance(exc, DispatchStopped):
+                recorded_stops[step_id] = exc.stop
                 step_states[step_id]["stopped"] = exc.stop.model_dump(
                     mode="json", exclude_none=True
                 )
@@ -6938,6 +7000,13 @@ async def _orchestrate(
                         if scope_path
                         else "continue-on-error is off"
                     )
+                    if scope_path and step_id in recorded_stops:
+                        child_stop = recorded_stops[step_id]
+                        raise DispatchStopped(
+                            child_stop.model_copy(
+                                update={"step_id": f"{scope_path[-1]}/{child_stop.step_id}"}
+                            )
+                        )
                     raise CLIError(
                         f"Step '{step_id}' failed (fail-fast: {fail_fast_reason})."
                         f"{detail_text} Blocked: "
@@ -6989,6 +7058,15 @@ async def _orchestrate(
     )
 
     if failed_steps:
+        if scope_path:
+            child_stops = [recorded_stops[sid] for sid in failed_steps if sid in recorded_stops]
+            if child_stops:
+                child_stop = child_stops[0]
+                raise DispatchStopped(
+                    child_stop.model_copy(
+                        update={"step_id": f"{scope_path[-1]}/{child_stop.step_id}"}
+                    )
+                )
         failures = []
         for step_id in failed_steps:
             error = step_states[step_id].get("error")

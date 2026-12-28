@@ -6,13 +6,16 @@ result records. All writes are atomic (write to temp, then rename).
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
+import stat as stat_mod
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
-from frontmatter_format import read_yaml_file
+from frontmatter_format import from_yaml_string, read_yaml_file
 from ruamel.yaml import YAMLError
 from strif import atomic_write_text
 
@@ -95,11 +98,56 @@ def write_repeat_at(state_dir: Path, record: RepeatRecord) -> Path:
     return _write_record_at(state_dir, REPEAT_FILE, record.model_dump(mode="json", by_alias=True))
 
 
-def read_repeat_at(state_dir: Path) -> RepeatRecord | None:
+_MAX_REPEAT_RECORD_BYTES = 256 * 1024
+
+
+def _verify_no_symlink_components(path: Path, root: Path) -> None:
+    """Refuse symlinks on any path component from *root* through *path*."""
+    root_resolved = root.resolve()
+    try:
+        rel = path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"state path {path} is outside run tree {root}") from exc
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"refusing symlink in runtime state path: {current}")
+    if not path.resolve().is_relative_to(root_resolved):
+        raise ValueError(f"runtime state path {path} escapes run tree {root_resolved}")
+
+
+def read_repeat_at(
+    state_dir: Path,
+    *,
+    root: Path | None = None,
+    max_bytes: int = _MAX_REPEAT_RECORD_BYTES,
+) -> RepeatRecord | None:
     path = state_dir / REPEAT_FILE
-    if not path.exists():
+    if root is not None and (path.exists() or path.is_symlink()):
+        _verify_no_symlink_components(path, root)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
         return None
-    return RepeatRecord.model_validate(read_yaml_file(path))
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EMLINK}:
+            raise ValueError(f"refusing symlink for repeat checkpoint: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode):
+            raise ValueError(f"repeat checkpoint must be a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"repeat checkpoint exceeds {max_bytes} bytes: {path}")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(max_bytes + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > max_bytes:
+        raise ValueError(f"repeat checkpoint exceeds {max_bytes} bytes: {path}")
+    return RepeatRecord.model_validate(from_yaml_string(raw.decode("utf-8")))
 
 
 def write_result_at(state_dir: Path, record: ResultRecord) -> Path:

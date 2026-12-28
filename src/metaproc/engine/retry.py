@@ -405,6 +405,10 @@ _RETRYABLE_OUTPUT_FAILURES: frozenset[OutputFailureKind] = frozenset(
     {OutputFailureKind.missing, OutputFailureKind.empty, OutputFailureKind.unreadable}
 )
 
+# Framework-owned repeat invariants (stale preserved output or malformed ``until``
+# decision) are retryable by default unless the output's ``on_invalid`` opts out.
+_RETRYABLE_REPEAT_INVARIANTS: frozenset[str] = frozenset({"repeat.fresh_output", "repeat.until"})
+
 
 # Actions a process may ask for when one of its outputs fails its contract. Each
 # is something only the framework can do, which is why the set is closed: a
@@ -493,6 +497,8 @@ def classify_output_failures(
     def retryable(failure: OutputFailure, action: OutputFailureAction | None) -> bool:
         if action is not None:
             return action == "retry"
+        if failure.invariant in _RETRYABLE_REPEAT_INVARIANTS:
+            return True
         return failure.kind in _RETRYABLE_OUTPUT_FAILURES
 
     if all(retryable(f, a) for f, a in zip(failures, actions, strict=True)):

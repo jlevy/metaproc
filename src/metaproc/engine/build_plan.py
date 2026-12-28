@@ -39,6 +39,7 @@ from metaproc.models.authored import (
     ProcessSpec,
     ProcessStep,
     RepeatPolicy,
+    validate_preserve_output_dirs,
 )
 from metaproc.models.execution_profile import (
     REMOVED_EXECUTION_PROFILES,
@@ -58,15 +59,28 @@ _STRICT_ENV_TRUE = frozenset({"1", "true", "yes", "on"})
 
 def _resolve_repeat(step: ProcessStep, params: dict[str, str]) -> RepeatPolicy | None:
     policy = step.repeat
-    if not policy or not policy.condition:
-        return policy
-    name, expected = parse_condition(policy.condition)
-    if name not in params:
-        raise ValueError(f"step '{step.id}': unknown repeat.condition variable {name!r}")
-    if params[name] == expected:
-        return policy
-    # Keep the same child steps and output checks on the single-pass path.
-    return policy.model_copy(update={"max_iterations": 1, "max_duration_s": None, "deadline": None})
+    if not policy:
+        return None
+    if policy.condition:
+        name, expected = parse_condition(policy.condition)
+        if name not in params:
+            raise ValueError(f"step '{step.id}': unknown repeat.condition variable {name!r}")
+        if params[name] != expected:
+            # Keep the same child steps and output checks on the single-pass path.
+            policy = policy.model_copy(
+                update={"max_iterations": 1, "max_duration_s": None, "deadline": None}
+            )
+    if policy.preserve_outputs:
+        resolved_preserve = {
+            out_name: resolve_templates(raw_dir, params)
+            for out_name, raw_dir in policy.preserve_outputs.items()
+        }
+        try:
+            validate_preserve_output_dirs(resolved_preserve, allow_templates=True)
+        except ValueError as exc:
+            raise ValueError(f"step '{step.id}': {exc}") from exc
+        policy = policy.model_copy(update={"preserve_outputs": resolved_preserve})
+    return policy
 
 
 def _coerce_config_value(key: str, value: str) -> object:

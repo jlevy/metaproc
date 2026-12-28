@@ -32,7 +32,7 @@ from metaproc.io.state_io import read_repeat_at, read_run_plan, read_status_at
 from metaproc.models.authored import ProgressCounts
 from metaproc.models.dispatch_stop import DispatchStop
 from metaproc.models.plan import Plan, ResolvedStep
-from metaproc.models.runtime import StatusRecord, StepState
+from metaproc.models.runtime import RepeatStopReason, StatusRecord, StepState
 from metaproc.models.viz import NodeProgress, ProgressSnapshot
 from metaproc.osutils.memory_pressure import measure as measure_pressure
 from metaproc.paths import POOL_STATUS_FILE, STATE_DIR, STATUS_FILE, step_task_state_dir
@@ -101,7 +101,7 @@ class RepeatStatusSummary(BaseModel):
 
     completed: int = 0
     max_iterations: int | None = None
-    stop_reason: str | None = None
+    stop_reason: RepeatStopReason | None = None
 
 
 class StepStatusEntry(BaseModel):
@@ -637,14 +637,36 @@ def _build_step_status_entry(
     repeat_summary: RepeatStatusSummary | None = None
     if step.repeat is not None:
         try:
-            repeat_record = read_repeat_at(step_task_state_dir(run_dir, step.step_id))
+            repeat_record = read_repeat_at(
+                step_task_state_dir(run_dir, step.step_id),
+                root=run_dir,
+            )
         except OSError, YAMLError, ValueError:
             repeat_record = None
-        repeat_summary = RepeatStatusSummary(
-            completed=repeat_record.completed if repeat_record is not None else 0,
-            max_iterations=step.repeat.max_iterations,
-            stop_reason=repeat_record.stop_reason if repeat_record is not None else None,
+        record_matches = (
+            repeat_record is not None
+            and repeat_record.step_id == step.step_id
+            and (current is None or repeat_record.step_hash == current)
+            and state not in (StepState.stale, StepState.invalidated)
         )
+        # When a stopped loop's outputs were invalidated/tampered, compute_step_state
+        # reports StepState.missing; do not display a contradictory stop_reason.
+        if (
+            record_matches
+            and repeat_record is not None
+            and not (repeat_record.stop_reason is not None and state == StepState.missing)
+        ):
+            repeat_summary = RepeatStatusSummary(
+                completed=repeat_record.completed,
+                max_iterations=step.repeat.max_iterations,
+                stop_reason=repeat_record.stop_reason,
+            )
+        else:
+            repeat_summary = RepeatStatusSummary(
+                completed=0,
+                max_iterations=step.repeat.max_iterations,
+                stop_reason=None,
+            )
 
     reason: str | None = None
     execution_error = step_errors.get(step.step_id)
@@ -863,7 +885,7 @@ def scan_step_progress(run_dir: Path, plan: Plan) -> ProgressSnapshot:
     """
     nodes: dict[str, NodeProgress] = {}
     for step in plan.steps:
-        nodes[step.step_id] = _scan_step(run_dir, step)
+        nodes[step.step_id] = _scan_step(run_dir, step, variables=plan.params)
     return ProgressSnapshot(
         run_dir=str(run_dir),
         generated_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -871,7 +893,9 @@ def scan_step_progress(run_dir: Path, plan: Plan) -> ProgressSnapshot:
     )
 
 
-def _scan_step(run_dir: Path, step: ResolvedStep) -> NodeProgress:
+def _scan_step(
+    run_dir: Path, step: ResolvedStep, *, variables: dict[str, str] | None = None
+) -> NodeProgress:
     step_state_root = run_dir / STATE_DIR / "tasks" / step.step_id
     if step.fan_out is not None:
         return _scan_fan_out_step(step_state_root, expected_total=len(step.fan_out.items))
@@ -880,7 +904,7 @@ def _scan_step(run_dir: Path, step: ResolvedStep) -> NodeProgress:
         if (
             status
             and status.state == "completed"
-            and not repeat_finished(step_state_root, status, step)
+            and not repeat_finished(step_state_root, status, step, variables=variables)
         ):
             return NodeProgress(state="pending", completed=0, total=1)
     return _scan_scalar_step(step_state_root)

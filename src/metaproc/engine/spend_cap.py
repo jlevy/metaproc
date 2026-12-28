@@ -250,19 +250,21 @@ def check_repeat_spend_cap(
     step_id: str,
     completed: int,
     max_iterations: int | None,
+    admitted_this_run: bool = False,
 ) -> None:
     """Stop admitting further repeat iterations once the run's spend cap is reached."""
     if ledger is None or not ledger.exhausted():
         return
-    remaining = max(1, max_iterations - completed) if max_iterations is not None else 1
+    remaining = max(1, max_iterations - completed) if max_iterations is not None else None
     measured = round(ledger.measured_usd, 6)
-    phase: Literal["pre-dispatch", "in-run"] = "pre-dispatch" if completed == 0 else "in-run"
+    phase: Literal["pre-dispatch", "in-run"] = "in-run" if admitted_this_run else "pre-dispatch"
     raise DispatchStopped(
         DispatchStop(
             reason="spend-cap",
             phase=phase,
             step_id=step_id,
             not_dispatched=remaining,
+            unit="iterations",
             message=(
                 f"Step '{step_id}' stopped repeating before iteration {completed + 1}: "
                 f"measured spend {measured:.2f} USD reached the {ledger.cap_usd:.2f} USD "

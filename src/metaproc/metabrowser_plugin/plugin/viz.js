@@ -732,6 +732,32 @@
     return '<span class="viz-chip viz-chip-' + kind + '"' + attrs + ">" + escHtml(text) + "</span>";
   }
 
+  function _repeatChip(rep) {
+    if (!rep) {
+      return "";
+    }
+    var repParts = [];
+    if (rep.max_iterations != null) {
+      repParts.push("max " + rep.max_iterations);
+    }
+    if (rep.max_duration_s != null) {
+      repParts.push(rep.max_duration_s + "s");
+    }
+    if (rep.deadline != null && repParts.length === 0) {
+      repParts.push("deadline");
+    }
+    var tipParts = repParts.slice();
+    if (rep.deadline != null && tipParts.indexOf("deadline") === -1) {
+      tipParts.push("deadline");
+    }
+    var repText = "↻ " + (repParts.length ? repParts.join(" · ") : "repeat");
+    var repTip =
+      "repeat" +
+      (tipParts.length ? ": " + tipParts.join(", ") : "") +
+      (rep.until ? " (until " + rep.until + ")" : "");
+    return _chip("fan", repText, repTip);
+  }
+
   function renderStepChips(step) {
     if (!step) {
       return "";
@@ -758,23 +784,7 @@
       chips.push(_chip("fan", text, tip));
     }
     if (step.repeat) {
-      var rep = step.repeat;
-      var repParts = [];
-      if (rep.max_iterations != null) {
-        repParts.push("max " + rep.max_iterations);
-      }
-      if (rep.max_duration_s != null) {
-        repParts.push(rep.max_duration_s + "s");
-      }
-      if (rep.deadline != null && repParts.length === 0) {
-        repParts.push("deadline");
-      }
-      var repText = "↻ " + (repParts.length ? repParts.join(" · ") : "repeat");
-      var repTip =
-        "repeat" +
-        (repParts.length ? ": " + repParts.join(", ") : "") +
-        (rep.until ? " (until " + rep.until + ")" : "");
-      chips.push(_chip("fan", repText, repTip));
+      chips.push(_repeatChip(step.repeat));
     }
     if (step.variant) {
       chips.push(_chip("variant", step.variant));
@@ -828,6 +838,9 @@
         '<span class="viz-card-title-text">' +
         escHtmlWrappable(node.label) +
         "</span>" +
+        (compact && node.kind === "step" && node.step?.repeat
+          ? _repeatChip(node.step.repeat)
+          : "") +
         "</div>",
     );
     if (compact) {
@@ -1919,7 +1932,11 @@
           ? null
           : typeof r.deadline === "string"
             ? escHtml(r.deadline)
-            : escHtml(r.deadline.path + " → " + r.deadline.extract);
+            : (r.deadline.path === "<external>"
+                ? escHtml(r.deadline.path)
+                : _pathLink(r.deadline.path)) +
+              " → " +
+              escHtml(r.deadline.extract);
       parts.push(
         _section(
           "Repeat",
@@ -2359,6 +2376,7 @@
     filterVizByPlanes: filterVizByPlanes,
     loadViewState: loadViewState,
     saveViewState: saveViewState,
+    renderCardBody: renderCardBody,
     renderSidePanel: renderSidePanel,
     VIZ_ELK_OPTIONS: VIZ_ELK_OPTIONS,
     VIZ_ELK_NODE_OPTIONS: VIZ_ELK_NODE_OPTIONS,

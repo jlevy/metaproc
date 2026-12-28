@@ -6,11 +6,13 @@ import gzip
 import json
 import os
 import shutil
+from compression import zstd
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from metaproc.adapters.registry import ADAPTER_REGISTRY
@@ -18,14 +20,21 @@ from metaproc.cli import app
 from metaproc.commands.run_process import _ScalarLaunchResult
 from metaproc.engine import repeat
 from metaproc.engine.dep_state import compute_step_state, infer_dep_states
-from metaproc.engine.run_status import scan_run_status, scan_step_progress
+from metaproc.engine.retry import RetryVerdict, classify_output_failures
+from metaproc.engine.run_status import RepeatStatusSummary, scan_run_status, scan_step_progress
 from metaproc.engine.spend_cap import read_spend_ledger
+from metaproc.engine.validation import validate_item_outputs_detailed
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file
-from metaproc.io.state_io import read_attempt_history_at, write_repeat_at
-from metaproc.models.authored import ProcessStep
+from metaproc.io.state_io import (
+    read_attempt_history_at,
+    read_repeat_at,
+    read_status_at,
+    write_repeat_at,
+)
+from metaproc.models.authored import IOSpec, ProcessStep
 from metaproc.models.plan import ResolvedDep
-from metaproc.models.runtime import RepeatRecord, StepState
+from metaproc.models.runtime import OutputFailureKind, RepeatRecord, ResultRecord, StepState
 from metaproc.paths import step_task_state_dir
 from metaproc.runtime_projection import scan_task_output_projection
 from metaproc.viz import build_viz_model
@@ -428,7 +437,7 @@ def test_counted_pass_requires_recoverable_evidence_before_advancing(
         raise OSError("interrupted before archive copy")
 
     with monkeypatch.context() as patch:
-        patch.setattr(repeat, "copyfile_atomic", interrupt)
+        patch.setattr(repeat, "atomic_output_file", interrupt)
         assert "interrupted before archive copy" in job.launch(failure=True)
     assert read_yaml_file(job.task / "repeat.yaml")["completed"] == 1
     path = {
@@ -1009,6 +1018,13 @@ process:
     assert read_yaml_file(step_task_state_dir(run_dir, "refine") / "repeat.yaml")["completed"] == 1
     status = scan_run_status(run_dir, include_system=False, plan=None)
     assert status.dispatch_stops and status.dispatch_stops[0].reason == "spend-cap"
+    status_text = CliRunner().invoke(app, ["status", str(run_dir)])
+    assert status_text.exit_code == 0, status_text.output
+    assert "Status: BUDGET-STOPPED" in status_text.output
+    assert (
+        "Stopped: step 'refine' is budget-stopped (in-run), 2 iterations not dispatched"
+        in status_text.output
+    )
 
     # Raising the cap lets resume complete passes 2 and 3.
     r2 = CliRunner().invoke(
@@ -1044,14 +1060,14 @@ def test_compressed_preserved_output_keeps_compound_extension(tmp_path: Path) ->
 
 
 def test_decision_stamp_detects_same_tick_equal_length_in_place_rewrite(tmp_path: Path) -> None:
-    """An equal-size in-place rewrite with identical mtime must count as updated."""
+    """An equal-size in-place rewrite with identical stat fields must be detected by SHA-256."""
     path = tmp_path / "decision.json"
     path.write_text('{"done": false, "v": 1}', encoding="utf-8")
     stat_before = path.stat()
     before = repeat.decision_stamp(path)
     assert before is not None
 
-    # Rewrite in-place with equal byte length and force identical mtime/atime.
+    # Rewrite in-place with equal byte length and restore mtime/atime.
     with path.open("r+", encoding="utf-8") as fh:
         fh.seek(0)
         fh.write('{"done": false, "v": 2}')
@@ -1059,9 +1075,16 @@ def test_decision_stamp_detects_same_tick_equal_length_in_place_rewrite(tmp_path
 
     after = repeat.decision_stamp(path)
     assert after is not None and after != before
-    assert repeat.repeat_decision(path, before) is not None
+    assert after[5] != before[5]
 
-    # Untouched file must still be rejected.
+    # Even when all 5 POSIX stat fields (dev, ino, size, mtime_ns, ctime_ns) are
+    # identical, the SHA-256 field alone distinguishes the equal-length rewrite.
+    same_stat_before: repeat.DecisionStamp = (*after[:5], before[5])
+    assert same_stat_before[:5] == after[:5]
+    assert after != same_stat_before
+    assert repeat.repeat_decision(path, same_stat_before) is not None
+
+    # Untouched file (identical stat and digest) must still be rejected.
     with pytest.raises(CLIError, match="Attempt did not update"):
         repeat.repeat_decision(path, after)
 
@@ -1092,11 +1115,28 @@ def test_repeat_visibility_in_dry_run_status_and_viz(
     dry = job.launch("--dry-run")
     assert "repeat: max 3x, until decision" in dry
 
-    # Interrupt mid-loop after pass 1 and inspect status.
+    # Interrupt mid-loop before checkpoint commit and inspect status (0/3).
     interrupt_checkpoint(job, monkeypatch, after=1)
     mid = CliRunner().invoke(app, ["status", str(job.run), "--steps"])
     assert mid.exit_code == 0, mid.output
     assert "0/3 iterations" in mid.output
+
+    # Fail pass 2 after pass 1 checkpoints completed=1 and verify mid-loop 1/3 status.
+    fail_2 = tmp_path / "fail-2"
+    fail_2.touch()
+    job.launch(failure=True)
+    mid_ckpt = CliRunner().invoke(app, ["status", str(job.run), "--steps"])
+    assert mid_ckpt.exit_code == 0, mid_ckpt.output
+    assert "1/3 iterations" in mid_ckpt.output
+    mid_json = CliRunner().invoke(app, ["status", str(job.run), "--steps", "--format", "json"])
+    assert mid_json.exit_code == 0, mid_json.output
+    mid_row = next(s for s in json.loads(mid_json.output)["steps"] if s["step_id"] == "refine")
+    assert mid_row["repeat"] == {
+        "completed": 1,
+        "max_iterations": 3,
+        "stop_reason": None,
+    }
+    fail_2.unlink()
 
     # Complete the loop and verify status text + JSON.
     job.launch()
@@ -1122,3 +1162,858 @@ def test_repeat_visibility_in_dry_run_status_and_viz(
     assert "pass_key" not in dumped
     assert "fresh_outputs" not in dumped
     assert "decision_output" not in dumped
+
+
+def test_pre_dispatch_spend_cap_refusal_does_not_start_repeat_duration_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-dispatch spend-cap refusal must not persist repeat.yaml or start max_duration_s."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    spec = tmp_path / "clock_spend.process.md"
+    spec.write_text(
+        f"""\
+---
+process:
+  name: clock-spend
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+  steps:
+    - id: prep
+      mode: agent
+      prompt_prefix: "Prep."
+      outputs:
+        seed: {{path: "{{{{run.dir}}}}/seed.json", kind: file, format: json}}
+    - id: refine
+      mode: agent
+      needs: [prep]
+      repeat:
+        max_iterations: 2
+        max_duration_s: 30
+        until: decision
+      prompt_prefix: "Refine {{{{step.iteration}}}}."
+      outputs:
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r1"
+    start = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    now_box = [start]
+    monkeypatch.setattr(repeat, "_now", lambda: now_box[0])
+    calls: list[str] = []
+
+    async def _fake_launch(cmd: list[str], *_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        prompt = Path(cmd[1]).read_text(encoding="utf-8")
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            '{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}\n'
+            '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.60}\n',
+            encoding="utf-8",
+        )
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if "Prep." in prompt:
+            calls.append("prep")
+            (run_dir / "seed.json").write_text('{"ok": true}', encoding="utf-8")
+        else:
+            calls.append("refine")
+            (run_dir / "decision.json").write_text('{"done": true}', encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _fake_launch)
+
+    r1 = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(spec),
+            "--var",
+            f"RUNS_DIR={tmp_path}",
+            "--var",
+            "RUN_ID=r1",
+            "--max-spend-usd",
+            "0.50",
+        ],
+    )
+    assert r1.exit_code != 0
+    assert calls == ["prep"]
+    assert not (step_task_state_dir(run_dir, "refine") / "repeat.yaml").exists()
+    status1 = scan_run_status(run_dir, include_system=False, plan=None)
+    assert status1.dispatch_stops and status1.dispatch_stops[0].phase == "pre-dispatch"
+
+    # Resume well after max_duration_s (60s > 30s) with a higher cap: must start cleanly.
+    now_box[0] = start + timedelta(seconds=60)
+    r2 = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(spec),
+            "--var",
+            f"RUNS_DIR={tmp_path}",
+            "--var",
+            "RUN_ID=r1",
+            "--max-spend-usd",
+            "5.00",
+        ],
+    )
+    assert r2.exit_code == 0, (r2.output, r2.exception)
+    assert calls == ["prep", "refine"]
+    assert read_yaml_file(step_task_state_dir(run_dir, "refine") / "repeat.yaml")["completed"] == 1
+
+
+def test_preserve_outputs_enforces_post_expansion_deferred_symlink_and_producer_invariants(
+    tmp_path: Path,
+) -> None:
+    """Post-expansion collisions, '.', '..', '.state'/'.logs', deferred vars, symlinks,
+    and invalid repeat_producers must all be refused cleanly."""
+    # 1. Duplicate resolved directories fail before Pass 1.
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    dup_spec = dup_dir / "dup.process.md"
+    dup_spec.write_text(
+        """\
+---
+process:
+  name: dup-preserve
+  steps:
+    - id: refine
+      mode: code
+      handler: "handlers.py:refine"
+      repeat:
+        max_iterations: 2
+        preserve_outputs: {a: "drafts/{{DIR_A}}", b: "drafts/{{DIR_B}}"}
+      outputs:
+        a: {path: "{{run.dir}}/a.json", kind: file, format: json}
+        b: {path: "{{run.dir}}/b.json", kind: file, format: json}
+---
+""",
+        encoding="utf-8",
+    )
+    (dup_dir / "handlers.py").write_text("def refine(ctx, step): raise AssertionError('ran')\n")
+    res_dup = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(dup_spec),
+            "--var",
+            f"RUNS_DIR={dup_dir}",
+            "--var",
+            "RUN_ID=r1",
+            "--var",
+            "DIR_A=same",
+            "--var",
+            "DIR_B=same",
+        ],
+    )
+    assert res_dup.exit_code != 0
+    assert "distinct directories" in f"{res_dup.output}\n{res_dup.exception}"
+
+    # 2. ".", "../outside", "../.state", ".state", ".logs" fail at plan time before Pass 1.
+    for idx, bad_sub in enumerate([".", "../../outside", "../.state", ".state", ".logs"]):
+        case_dir = tmp_path / f"bad_{idx}"
+        case_dir.mkdir()
+        job = Workflow(
+            case_dir,
+            '{max_iterations: 2, preserve_outputs: {decision: "drafts/{{SUB}}"}}'
+            if bad_sub.startswith("..")
+            else '{max_iterations: 2, preserve_outputs: {decision: "{{SUB}}"}}',
+        )
+        out = job.launch("--var", f"SUB={bad_sub}", failure=True)
+        assert not (case_dir / "calls").exists(), f"Pass 1 ran for SUB={bad_sub!r}: {out}"
+
+    # 3. Deferred for_each and INTERNAL_DEFERRED placeholders are rejected at plan time.
+    def_dir = tmp_path / "deferred"
+    def_dir.mkdir()
+    (def_dir / "roster.json").write_text('[{"ticker": "AAPL"}]', encoding="utf-8")
+    def_spec = def_dir / "def.process.md"
+    def_spec.write_text(
+        """\
+---
+process:
+  name: deferred-preserve
+  deps:
+    roster: {path: ./roster.json, as: path}
+  steps:
+    - id: items
+      mode: code
+      handler: "handlers.py:item"
+      for_each: {over: deps.roster, bind: ticker, bind_fields: [ticker]}
+      outputs:
+        out: {path: "{{run.dir}}/{{ticker}}.json", kind: file, format: json}
+    - id: refine
+      mode: code
+      handler: "handlers.py:refine"
+      repeat:
+        max_iterations: 2
+        preserve_outputs: {decision: "drafts/{{ticker}}/{{step.prompt_path}}"}
+      outputs:
+        decision: {path: "{{run.dir}}/decision.json", kind: file, format: json}
+---
+""",
+        encoding="utf-8",
+    )
+    (def_dir / "handlers.py").write_text("def item(c, s): pass\ndef refine(c, s): pass\n")
+    res_def = CliRunner().invoke(
+        app,
+        ["run-process", str(def_spec), "--var", f"RUNS_DIR={def_dir}", "--var", "RUN_ID=r1"],
+    )
+    assert res_def.exit_code != 0
+    def_msg = f"{res_def.output}\n{res_def.exception}"
+    assert "ticker" in def_msg and "step.prompt_path" in def_msg
+
+    # 4. Agent-planted directory symlink run_dir/drafts -> run_dir/.state is refused in _preserve.
+    sym_dir = tmp_path / "sym"
+    sym_dir.mkdir()
+    job_sym = Workflow(sym_dir, "{max_iterations: 3, preserve_outputs: {decision: drafts}}")
+    (job_sym.run / ".state").mkdir(parents=True)
+    (job_sym.run / "drafts").symlink_to(job_sym.run / ".state")
+    out_sym = job_sym.launch("--only", "refine", failure=True)
+    assert "symlink" in out_sym.lower() or "Invalid repeat archive path" in out_sym
+    assert not list((job_sym.run / ".state").glob("att-*.json"))
+
+    # 5. ResultRecord.repeat_producers validates typed attempt IDs.
+    with pytest.raises(ValidationError, match="repeat_producers"):
+        ResultRecord(
+            run_id="r1",
+            step_id="refine",
+            state="completed",
+            validated=True,
+            repeat_producers={"draft": ".."},
+        )
+
+
+def test_repeated_agent_step_with_step_variant_preserves_and_reuses_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeated mode:agent step using step-level variant and {{run.variant}} outputs
+    must preserve archives and satisfy repeat_finished / compute_step_state on resume."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    spec = tmp_path / "variant_repeat.process.md"
+    spec.write_text(
+        f"""\
+---
+process:
+  name: variant-repeat
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+  steps:
+    - id: refine
+      mode: agent
+      variant: v1
+      repeat:
+        max_iterations: 3
+        until: decision
+        preserve_outputs: {{draft: drafts}}
+      prompt_prefix: "Pass {{{{step.iteration}}}}."
+      outputs:
+        draft: {{path: "{{{{run.dir}}}}/{{{{run.variant}}}}/draft.json", kind: file, format: json}}
+        decision: {{path: "{{{{run.dir}}}}/{{{{run.variant}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r1"
+    calls = 0
+
+    async def _fake_launch(*_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal calls
+        calls += 1
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('{"type":"result","status":"success"}\n', encoding="utf-8")
+        vdir = run_dir / "v1"
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "draft.json").write_text(json.dumps({"pass": calls}), encoding="utf-8")
+        (vdir / "decision.json").write_text(json.dumps({"done": calls >= 2}), encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _fake_launch)
+
+    r1 = CliRunner().invoke(
+        app,
+        ["run-process", str(spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r1"],
+    )
+    assert r1.exit_code == 0, (r1.output, r1.exception)
+    assert calls == 2
+    assert len(list((run_dir / "drafts").glob("*.json"))) == 1
+
+    bundle = load_plan_bundle(spec, params={"RUNS_DIR": str(tmp_path), "RUN_ID": "r1"})
+    assert compute_step_state(run_dir, bundle.plan, "refine") == StepState.current
+
+    # Resuming must reuse the completed loop without running the agent again.
+    r2 = CliRunner().invoke(
+        app,
+        ["run-process", str(spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r1"],
+    )
+    assert r2.exit_code == 0, (r2.output, r2.exception)
+    assert calls == 2
+
+
+def test_repeat_non_regular_outputs_directory_symlink_and_fifo_refused_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Directories, symlinks, and FIFOs at repeat outputs must never raise
+    AttemptTerminalConflictError, hang, leave status.yaml running, or exfiltrate host files."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    # 1. Directory planted on Attempt 1 retries cleanly and terminates failed without stuck running.
+    spec = tmp_path / "dir_retry.process.md"
+    spec.write_text(
+        f"""\
+---
+process:
+  name: dir-retry
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+    retry:
+      max_retries: 1
+      initial_backoff_s: 0
+  steps:
+    - id: refine
+      mode: agent
+      repeat:
+        max_iterations: 2
+        until: decision
+        preserve_outputs: {{draft: drafts}}
+      prompt_prefix: "Pass {{{{step.iteration}}}}."
+      outputs:
+        draft: {{path: "{{{{run.dir}}}}/draft.json", kind: file, format: json}}
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r_dir"
+    attempts = 0
+
+    async def _dir_launch(*_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal attempts
+        attempts += 1
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('{"type":"result","status":"success"}\n', encoding="utf-8")
+        (run_dir / "draft.json").mkdir(parents=True, exist_ok=True)
+        (run_dir / "decision.json").write_text('{"done": true}', encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _dir_launch)
+    res_dir = CliRunner().invoke(
+        app,
+        ["run-process", str(spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r_dir"],
+    )
+    assert res_dir.exit_code != 0
+    assert attempts == 2
+    assert "AttemptTerminalConflictError" not in res_dir.output
+    status_rec = read_status_at(step_task_state_dir(run_dir, "refine"))
+    assert status_rec is not None and status_rec.state == "failed"
+
+    # 2. Symlink to external file is refused by validation, decision_stamp, and _preserve.
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text('{"done": true, "secret": "do-not-copy"}', encoding="utf-8")
+    sym_out = tmp_path / "sym_draft.json"
+    sym_out.symlink_to(outside)
+    val_failures = validate_item_outputs_detailed(
+        tmp_path,
+        {"draft": IOSpec(path=str(sym_out), kind="file", format="json")},
+        variables={},
+    )
+    assert len(val_failures) == 1 and "symlink" in val_failures[0].message
+    with pytest.raises(CLIError, match="symlink"):
+        repeat.decision_stamp(sym_out, label="preserved output 'draft'")
+
+    # 3. FIFO is refused immediately without blocking in validation and decision_stamp.
+    fifo = tmp_path / "hang.json"
+    os.mkfifo(fifo)
+    fifo_failures = validate_item_outputs_detailed(
+        tmp_path,
+        {"decision": IOSpec(path=str(fifo), kind="file", format="json")},
+        variables={},
+    )
+    assert len(fifo_failures) == 1 and "special file" in fifo_failures[0].message
+    with pytest.raises(CLIError, match="special file"):
+        repeat.decision_stamp(fifo, label="repeat.until output")
+
+
+def test_preserve_verifies_source_digest_before_publishing_dest(tmp_path: Path) -> None:
+    """If source bytes differ from the recorded digest, _preserve must fail without poisoning dest."""
+    job = Workflow(
+        tmp_path, "{max_iterations: 3, until: decision, preserve_outputs: {decision: drafts}}"
+    )
+    bundle = load_plan_bundle(job.path, params={"RUNS_DIR": str(tmp_path), "RUN_ID": "r1"})
+    target = next(s for s in bundle.plan.steps if s.step_id == "refine")
+    job.run.mkdir(parents=True)
+    source = job.run / "decision.json"
+    original = b'{"done": false, "value": 1}'
+    source.write_bytes(original)
+    stamp = repeat.decision_stamp(source)
+    assert stamp is not None
+    expected_digest = stamp[5]
+    attempt_id = "att-01abc1234567890abcdef12345"
+    result = ResultRecord(
+        run_id="r1",
+        step_id="refine",
+        attempt_id=attempt_id,
+        state="completed",
+        validated=True,
+        repeat_digests={"decision": expected_digest},
+    )
+
+    # Externally mutate source before preservation: _preserve fails AND leaves no dest file.
+    source.write_bytes(b'{"done": false, "value": 999}')
+    dest = job.run / "drafts" / f"{attempt_id}.json"
+    with pytest.raises(CLIError, match="Archived output differs"):
+        repeat._preserve(target, {"RUNS_DIR": str(tmp_path), "RUN_ID": "r1"}, job.run, result)  # noqa: SLF001
+    assert not dest.exists()
+
+    # Restoring source lets preservation succeed cleanly without manual cleanup.
+    source.write_bytes(original)
+    repeat._preserve(target, {"RUNS_DIR": str(tmp_path), "RUN_ID": "r1"}, job.run, result)  # noqa: SLF001
+    assert dest.read_bytes() == original
+
+
+def test_read_decision_caps_decompressed_size_and_redacts_validation_input(tmp_path: Path) -> None:
+    """_read_decision bounds compressed stream reads and omits raw input_value from errors."""
+    oversized_payload = (
+        b'{"done": false, "pad": "' + (b"a" * (repeat._MAX_DECISION_BYTES + 1024)) + b'"}'
+    )  # noqa: SLF001
+    gz_path = tmp_path / "bomb.json.gz"
+    gz_path.write_bytes(gzip.compress(oversized_payload))
+    with pytest.raises(CLIError, match="exceeds maximum decoded size"):
+        repeat.repeat_decision(tmp_path / "bomb.json", None)
+
+    zst_path = tmp_path / "zbomb.json.zst"
+    zst_path.write_bytes(zstd.compress(oversized_payload))
+    with pytest.raises(CLIError, match="exceeds maximum decoded size"):
+        repeat.repeat_decision(tmp_path / "zbomb.json", None)
+
+    bad_type = tmp_path / "secret_type.json"
+    bad_type.write_text('{"done": "TOP_SECRET_CREDENTIAL_99999"}', encoding="utf-8")
+    with pytest.raises(CLIError) as exc_type:
+        repeat.repeat_decision(bad_type, None)
+    assert "TOP_SECRET_CREDENTIAL_99999" not in str(exc_type.value)
+
+    bad_json = tmp_path / "secret_raw.json"
+    bad_json.write_text("RAW_SECRET_PAYLOAD_88888", encoding="utf-8")
+    with pytest.raises(CLIError) as exc_raw:
+        repeat.repeat_decision(bad_json, None)
+    assert "RAW_SECRET_PAYLOAD_88888" not in str(exc_raw.value)
+
+
+def test_agent_repeat_retry_anchoring_dedup_failure_kinds_and_crash_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify A3 (symmetric anchoring + non-suppression + crash reset), B4 (dedup), and A5 (kinds)."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    # 1. Symmetric A3 trap: Attempt 1 writes valid draft + valid decision, misses notes.md;
+    #    Attempt 2 writes ONLY notes.md -> succeeds in 2 attempts.
+    spec = tmp_path / "sym_retry.process.md"
+    spec.write_text(
+        f"""\
+---
+process:
+  name: sym-retry
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+    retry:
+      max_retries: 2
+      initial_backoff_s: 0
+  steps:
+    - id: refine
+      mode: agent
+      repeat:
+        max_iterations: 2
+        until: decision
+        preserve_outputs: {{draft: drafts}}
+      prompt_prefix: "Pass {{{{step.iteration}}}}."
+      outputs:
+        draft: {{path: "{{{{run.dir}}}}/draft.json", kind: file, format: json}}
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+        notes: {{path: "{{{{run.dir}}}}/notes.md", kind: file}}
+---
+""",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "r_sym"
+    calls = 0
+
+    async def _sym_launch(*_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal calls
+        calls += 1
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('{"type":"result","status":"success"}\n', encoding="utf-8")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if calls == 1:
+            (run_dir / "draft.json").write_text('{"v": 1}', encoding="utf-8")
+            (run_dir / "decision.json").write_text('{"done": true}', encoding="utf-8")
+        else:
+            # Obeys retry prompt and fixes only the reported missing notes.md.
+            (run_dir / "notes.md").write_text("fixed\n", encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _sym_launch)
+    res_sym = CliRunner().invoke(
+        app,
+        ["run-process", str(spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r_sym"],
+    )
+    assert res_sym.exit_code == 0, (res_sym.output, res_sym.exception)
+    assert calls == 2
+
+    # 2. Non-suppression + crash-retry baseline reset:
+    #    Attempt 1 exits non-zero after writing draft + decision (crash retry must reset baselines);
+    #    Attempt 2 writes nothing and exits 0 -> fails freshness on draft + decision + missing notes.
+    run_crash = tmp_path / "r_crash"
+    crash_calls = 0
+    crash_prompts: list[str] = []
+
+    async def _crash_launch(cmd: list[str], *_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal crash_calls
+        crash_calls += 1
+        crash_prompts.append(Path(cmd[1]).read_text(encoding="utf-8"))
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text('{"type":"error"}\n', encoding="utf-8")
+        run_crash.mkdir(parents=True, exist_ok=True)
+        if crash_calls == 1:
+            (run_crash / "draft.json").write_text('{"partial": true}', encoding="utf-8")
+            (run_crash / "decision.json").write_text('{"done": true}', encoding="utf-8")
+            return _ScalarLaunchResult(exit_code=1, kill_reason=None, admitted_at=None)
+        if crash_calls == 2:
+            # Does not rewrite draft/decision and misses notes: all three must surface together!
+            return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+        (run_crash / "draft.json").write_text('{"clean": true}', encoding="utf-8")
+        (run_crash / "decision.json").write_text('{"done": true}', encoding="utf-8")
+        (run_crash / "notes.md").write_text("ok\n", encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _crash_launch)
+    res_crash = CliRunner().invoke(
+        app,
+        ["run-process", str(spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r_crash"],
+    )
+    assert res_crash.exit_code == 0, (res_crash.output, res_crash.exception)
+    assert crash_calls == 3
+    # Attempt 3 retry prompt must include BOTH notes.md AND repeat freshness failures from Attempt 2.
+    assert "notes.md" in crash_prompts[2]
+    assert "repeat.fresh_output" in crash_prompts[2]
+    assert "repeat.until" in crash_prompts[2]
+
+    # 3. B4 deduplication + A5 semantic/structural/unreadable OutputFailureKind accuracy.
+    bundle = load_plan_bundle(spec, params={"RUNS_DIR": str(tmp_path), "RUN_ID": "r_sym"})
+    target = next(s for s in bundle.plan.steps if s.step_id == "refine")
+    step_vars = repeat.repeat_step_variables(target, {"RUNS_DIR": str(tmp_path), "RUN_ID": "r_sym"})
+    dec_path = run_dir / "decision.json"
+    draft_path = run_dir / "draft.json"
+    dec_stamp = repeat.decision_stamp(dec_path)
+    draft_stamp = repeat.decision_stamp(draft_path)
+    # Put decision in BOTH before_outputs and before_decision (simulates composite writer / preserved until).
+    failures = repeat.validate_repeat_outputs(
+        target,
+        step_vars,
+        before_decision=dec_stamp,
+        before_outputs={"draft": (draft_path, draft_stamp), "decision": (dec_path, dec_stamp)},
+    )
+    assert [f.output for f in failures] == ["draft", "decision"]
+    assert failures[0].invariant == "repeat.fresh_output"
+    assert failures[0].kind == OutputFailureKind.semantic
+    assert failures[1].invariant == "repeat.until"
+    assert failures[1].kind == OutputFailureKind.semantic
+    # Untouched preserved output (semantic) is NOT disabled by on_invalid: {unreadable: fail}.
+    assert (
+        classify_output_failures(
+            [failures[0]],
+            {"draft": IOSpec(path="draft.json", on_invalid={"unreadable": "fail"})},
+        )
+        == RetryVerdict.RETRY
+    )
+
+    # Missing boolean 'done' is classified as structural (retried by default; respects structural: fail).
+    dec_path.write_text('{"summary": "no done"}', encoding="utf-8")
+    struct_failures = repeat.validate_repeat_outputs(
+        target,
+        step_vars,
+        before_decision=dec_stamp,
+        before_outputs={},
+    )
+    assert len(struct_failures) == 1
+    assert struct_failures[0].kind == OutputFailureKind.structural
+    assert struct_failures[0].invariant == "repeat.until"
+    assert classify_output_failures(struct_failures, target.outputs) == RetryVerdict.RETRY
+    assert (
+        classify_output_failures(
+            struct_failures,
+            {"decision": IOSpec(path="decision.json", on_invalid={"structural": "fail"})},
+        )
+        == RetryVerdict.FAIL
+    )
+
+    # Corrupt JSON is classified as unreadable (respects unreadable: fail).
+    dec_path.write_text("{not-json", encoding="utf-8")
+    unread_failures = repeat.validate_repeat_outputs(
+        target,
+        step_vars,
+        before_decision=dec_stamp,
+        before_outputs={},
+    )
+    assert len(unread_failures) == 1
+    assert unread_failures[0].kind == OutputFailureKind.unreadable
+    assert (
+        classify_output_failures(
+            unread_failures,
+            {"decision": IOSpec(path="decision.json", on_invalid={"unreadable": "fail"})},
+        )
+        == RetryVerdict.FAIL
+    )
+
+
+def test_repeat_spend_cap_status_wording_same_cap_resume_and_nested_composite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify A4 (unit-aware status wording, no fabricated not_dispatched=1, singular iteration)
+    and B5 (same-cap resume phase=pre-dispatch, nested composite DispatchStopped propagation)."""
+    monkeypatch.setitem(ADAPTER_REGISTRY, _REPEAT_AGENT_ADAPTER, _RepeatStubAdapter())
+
+    # 1. Time-bounded scalar repeat (max_iterations=None) + same-cap resume phase.
+    time_spec = tmp_path / "time_spend.process.md"
+    time_spec.write_text(
+        f"""\
+---
+process:
+  name: time-spend
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+  steps:
+    - id: refine
+      mode: agent
+      repeat:
+        max_duration_s: 3600
+      prompt_prefix: "Pass {{{{step.iteration}}}}."
+      outputs:
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+    run_time = tmp_path / "r_time"
+    time_calls = 0
+
+    async def _time_launch(*_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        nonlocal time_calls
+        time_calls += 1
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            '{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}\n'
+            '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.60}\n',
+            encoding="utf-8",
+        )
+        run_time.mkdir(parents=True, exist_ok=True)
+        (run_time / "decision.json").write_text(
+            json.dumps({"done": False, "pass": time_calls}), encoding="utf-8"
+        )
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr("metaproc.commands.run_process._run_scalar_agent_subprocess", _time_launch)
+    r1 = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(time_spec),
+            "--var",
+            f"RUNS_DIR={tmp_path}",
+            "--var",
+            "RUN_ID=r_time",
+            "--max-spend-usd",
+            "0.50",
+        ],
+    )
+    assert r1.exit_code != 0
+    assert time_calls == 1
+    st1 = CliRunner().invoke(app, ["status", str(run_time)])
+    assert st1.exit_code == 0, st1.output
+    assert "Status: BUDGET-STOPPED" in st1.output
+    assert "Stopped: step 'refine' is budget-stopped (in-run)" in st1.output
+    assert "items not dispatched" not in st1.output
+    assert "1 iteration" in st1.output and "1 iterations" not in st1.output
+
+    # Same-cap resume admits 0 passes -> must report phase="pre-dispatch".
+    r1_same = CliRunner().invoke(
+        app,
+        ["run-process", str(time_spec), "--var", f"RUNS_DIR={tmp_path}", "--var", "RUN_ID=r_time"],
+    )
+    assert r1_same.exit_code != 0
+    assert time_calls == 1
+    status_same = scan_run_status(run_time, include_system=False, plan=None)
+    assert status_same.dispatch_stops
+    assert status_same.dispatch_stops[0].phase == "pre-dispatch"
+    assert status_same.dispatch_stops[0].not_dispatched is None
+
+    # 2. Nested composite child hitting spend cap propagates BUDGET-STOPPED to root status.
+    child_spec = tmp_path / "nested_child.process.md"
+    child_spec.write_text(
+        f"""\
+---
+process:
+  name: nested-child
+  defaults:
+    default_adapter: {_REPEAT_AGENT_ADAPTER}
+    adapters:
+      {_REPEAT_AGENT_ADAPTER}:
+        type: {_REPEAT_AGENT_ADAPTER}
+  steps:
+    - id: refine
+      mode: agent
+      repeat:
+        max_iterations: 3
+      prompt_prefix: "Child pass {{{{step.iteration}}}}."
+      outputs:
+        decision: {{path: "{{{{run.dir}}}}/decision.json", kind: file, format: json}}
+---
+""",
+        encoding="utf-8",
+    )
+    parent_spec = tmp_path / "nested_parent.process.md"
+    parent_spec.write_text(
+        """\
+---
+process:
+  name: nested-parent
+  deps:
+    child: {path: ./nested_child.process.md, as: path}
+  steps:
+    - id: stage
+      mode: composite
+      uses: deps.child
+      outputs:
+        decision: {path: "{{run.dir}}/stage/decision.json", kind: file, format: json}
+---
+""",
+        encoding="utf-8",
+    )
+    run_nested = tmp_path / "r_nested"
+
+    async def _nested_launch(*_args: Any, **kwargs: Any) -> _ScalarLaunchResult:
+        log_path = Path(kwargs["log_path"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            '{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}\n'
+            '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.60}\n',
+            encoding="utf-8",
+        )
+        out_dir = run_nested / "stage"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "decision.json").write_text('{"done": false}', encoding="utf-8")
+        return _ScalarLaunchResult(exit_code=0, kill_reason=None, admitted_at=None)
+
+    monkeypatch.setattr(
+        "metaproc.commands.run_process._run_scalar_agent_subprocess", _nested_launch
+    )
+    rn = CliRunner().invoke(
+        app,
+        [
+            "run-process",
+            str(parent_spec),
+            "--var",
+            f"RUNS_DIR={tmp_path}",
+            "--var",
+            "RUN_ID=r_nested",
+            "--max-spend-usd",
+            "0.50",
+        ],
+    )
+    assert rn.exit_code != 0
+    root_status = scan_run_status(run_nested, include_system=False, plan=None)
+    assert root_status.dispatch_stops
+    assert root_status.dispatch_stops[0].step_id == "stage/refine"
+    assert root_status.dispatch_stops[0].unit == "iterations"
+    assert root_status.dispatch_stops[0].not_dispatched == 2
+    root_text = CliRunner().invoke(app, ["status", str(run_nested)])
+    assert root_text.exit_code == 0, root_text.output
+    assert "Status: BUDGET-STOPPED" in root_text.output
+    assert (
+        "Stopped: step 'stage/refine' is budget-stopped (in-run), 2 iterations not dispatched"
+        in root_text.output
+    )
+
+
+def test_repeat_status_summary_validates_hash_outputs_containment_and_type(tmp_path: Path) -> None:
+    """Verify B3 (policy edits & tampered outputs do not show impossible/contradictory counts)
+    and C4 (contained regular-file bounded repeat.yaml read + closed stop_reason Literal)."""
+    # Closed Literal type on RepeatStatusSummary.stop_reason.
+    with pytest.raises(ValidationError):
+        RepeatStatusSummary.model_validate(
+            {"completed": 1, "max_iterations": 2, "stop_reason": "arbitrary"}
+        )
+
+    job = Workflow(tmp_path, "{max_iterations: 5, until: decision}")
+    job.launch()
+
+    # 1. Tampering with decision.json after stop must not contradict state=missing with (until).
+    original_decision = (job.run / "decision.json").read_bytes()
+    (job.run / "decision.json").write_text('{"done": false, "value": 99}', encoding="utf-8")
+    tampered = CliRunner().invoke(app, ["status", str(job.run), "--steps", "--format", "json"])
+    assert tampered.exit_code == 0, tampered.output
+    row_tampered = next(s for s in json.loads(tampered.output)["steps"] if s["step_id"] == "refine")
+    assert row_tampered["state"] == "missing"
+    assert row_tampered["repeat"] == {
+        "completed": 0,
+        "max_iterations": 5,
+        "stop_reason": None,
+    }
+    (job.run / "decision.json").write_bytes(original_decision)
+
+    # 2. Lowering max_iterations below completed must not report 2/1 iterations (until).
+    job.path.write_text(job.path.read_text().replace("max_iterations: 5", "max_iterations: 1"))
+    edited = CliRunner().invoke(app, ["status", str(job.run), "--steps", "--format", "json"])
+    assert edited.exit_code == 0, edited.output
+    row_edited = next(s for s in json.loads(edited.output)["steps"] if s["step_id"] == "refine")
+    assert row_edited["state"] == "stale"
+    assert row_edited["repeat"] == {
+        "completed": 0,
+        "max_iterations": 1,
+        "stop_reason": None,
+    }
+
+    # 3. Symlinked repeat.yaml outside run_dir and FIFO at repeat.yaml are rejected safely.
+    outside_repeat = tmp_path / "outside_repeat.yaml"
+    repeat_file = job.task / "repeat.yaml"
+    outside_repeat.write_bytes(repeat_file.read_bytes())
+    repeat_file.unlink()
+    repeat_file.symlink_to(outside_repeat)
+    with pytest.raises(ValueError, match="symlink"):
+        read_repeat_at(job.task, root=job.run)
+
+    # Status degrades safely (0/1 iterations) instead of reading out-of-run symlink.
+    sym_status = CliRunner().invoke(app, ["status", str(job.run), "--steps", "--format", "json"])
+    assert sym_status.exit_code == 0, sym_status.output
+    row_sym = next(s for s in json.loads(sym_status.output)["steps"] if s["step_id"] == "refine")
+    assert row_sym["repeat"]["completed"] == 0 and row_sym["repeat"]["stop_reason"] is None
+
+    # FIFO at repeat.yaml does not hang.
+    repeat_file.unlink()
+    os.mkfifo(repeat_file)
+    with pytest.raises(ValueError, match="regular file"):
+        read_repeat_at(job.task, root=job.run)
