@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import errno
-import hashlib
 import json
-import os
-import stat as stat_mod
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError, field_validator
@@ -20,9 +16,8 @@ from metaproc.engine.placeholders import resolve_runtime_config, resolve_templat
 from metaproc.engine.validation import resolve_output_fpath
 from metaproc.errors import CLIError
 from metaproc.ids import require_typed_id
-from metaproc.io import atomic_output_file, logical_path
-from metaproc.io.artifact_io import compressed_sibling
-from metaproc.io.compression import CODECS, codec_for_path
+from metaproc.io import ArtifactPath, copyfile_atomic, logical_path, resolve_existing_artifact
+from metaproc.io.digests import file_sha256
 from metaproc.io.state_io import (
     compute_item_dir,
     read_repeat_at,
@@ -46,10 +41,8 @@ from metaproc.models.runtime import (
 )
 from metaproc.paths import step_task_state_dir
 
-# Cap decoded JSON payloads for repeat.until decisions and repeat.deadline files
-# so a compressed bomb or oversized agent artifact cannot exhaust orchestrator memory.
+# Cap decoded JSON payloads for repeat.until decisions and repeat.deadline files.
 _MAX_DECISION_BYTES = 256 * 1024
-_COPY_CHUNK_BYTES = 1024 * 1024
 
 
 class _RepeatOutputError(CLIError):
@@ -85,13 +78,16 @@ class _Decision(BaseModel):
 def _format_decision_validation_error(exc: ValidationError) -> tuple[OutputFailureKind, str]:
     """Format Pydantic validation errors without leaking raw ``input_value`` slices."""
     errors = exc.errors(include_input=False, include_url=False)
-    is_json_syntax = any(err.get("type") == "json_invalid" for err in errors)
-    kind = OutputFailureKind.unreadable if is_json_syntax else OutputFailureKind.structural
-    parts: list[str] = []
-    for err in errors:
-        loc = ".".join(str(segment) for segment in err.get("loc", ()))
-        msg = str(err.get("msg", "validation error"))
-        parts.append(f"{loc}: {msg}" if loc else msg)
+    kind = (
+        OutputFailureKind.unreadable
+        if any(err.get("type") == "json_invalid" for err in errors)
+        else OutputFailureKind.structural
+    )
+    parts = [
+        f"{loc}: {msg}" if (loc := ".".join(map(str, err.get("loc", ())))) else msg
+        for err in errors
+        for msg in (str(err.get("msg", "validation error")),)
+    ]
     return kind, "; ".join(parts) or "invalid decision payload"
 
 
@@ -101,105 +97,54 @@ def repeat_step_variables(
     *,
     default_models: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return the step-scoped variable mapping for repeat outputs, archives, and reuse.
-
-    Mirrors ``_execute_agent_step`` so ``{{run.variant}}``, ``{{run.artifact_namespace}}``,
-    and ``{{run.execution_profile}}`` resolve identically during execution, preservation,
-    status checks, and resume reuse.
-    """
+    """Return step-scoped variables matching ``_execute_agent_step`` for repeat paths."""
     step_vars = dict(variables or {})
     if target.mode != "agent":
         return step_vars
-    runtime_config_raw = resolve_runtime_config(dict(target.adapter.config), step_vars)
-    runtime_config: dict[str, object] = (
-        runtime_config_raw if isinstance(runtime_config_raw, dict) else {}
+    cfg = resolve_runtime_config(dict(target.adapter.config), step_vars)
+    derived = derive_variant(
+        target.adapter.type, cfg if isinstance(cfg, dict) else {}, default_models=default_models
     )
-    derived_variant = derive_variant(
-        target.adapter.type,
-        runtime_config,
-        default_models=default_models,
-    )
-    effective_execution_profile = (
+    step_vars["EXECUTION_PROFILE"] = (
         target.execution_profile
         or step_vars.get("EXECUTION_PROFILE")
         or step_vars.get("VARIANT")
-        or derived_variant
+        or derived
     )
-    effective_variant = (
+    variant = (
         target.artifact_namespace
         or target.variant
         or step_vars.get("ARTIFACT_NAMESPACE")
         or step_vars.get("VARIANT")
-        or derived_variant
+        or derived
     )
-    step_vars["EXECUTION_PROFILE"] = effective_execution_profile
-    step_vars["ARTIFACT_NAMESPACE"] = effective_variant
-    step_vars["VARIANT"] = effective_variant
+    step_vars["ARTIFACT_NAMESPACE"] = step_vars["VARIANT"] = variant
     return step_vars
 
 
-def _resolve_repeat_artifact(path: Path) -> Path:
-    """Resolve an existing plain or compressed artifact without skipping symlinks/special files."""
-    if path.is_symlink() or path.exists():
-        return path
-    for codec in CODECS:
-        sibling = compressed_sibling(path, codec)
-        if sibling.is_symlink() or sibling.exists():
-            return sibling
-    return path
+def _require_regular_file(path: Path) -> Path:
+    """Resolve a plain or compressed artifact and require a non-symlink regular file."""
+    resolved = path if (path.is_symlink() or path.exists()) else resolve_existing_artifact(path)
+    if resolved.is_symlink():
+        raise OSError(f"expected a regular file, not a symlink: {resolved}")
+    if not resolved.exists():
+        raise FileNotFoundError(resolved)
+    if resolved.is_dir():
+        raise OSError(f"expected a regular file, not a directory: {resolved}")
+    if not resolved.is_file():
+        raise OSError(f"expected a regular file, not a special file: {resolved}")
+    return resolved
 
 
-def _open_regular_file(path: Path) -> tuple[int, os.stat_result]:
-    """Open *path* strictly as a regular file without following symlinks or blocking on FIFOs."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except FileNotFoundError:
-        raise
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.EMLINK}:
-            raise OSError(errno.ELOOP, f"expected a regular file, not a symlink: {path}") from exc
-        raise
-    try:
-        st = os.fstat(fd)
-        if stat_mod.S_ISDIR(st.st_mode):
-            raise OSError(errno.EISDIR, f"expected a regular file, not a directory: {path}")
-        if not stat_mod.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, f"expected a regular file, not a special file: {path}")
-        return fd, st
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _sha256_regular_file(path: Path) -> tuple[os.stat_result, str]:
-    """Stat and hash *path* via a validated non-symlink regular-file descriptor."""
-    fd, st = _open_regular_file(path)
-    try:
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        return st, digest
-    finally:
-        os.close(fd)
-
-
-def _read_bounded_artifact(path: Path, *, max_bytes: int = _MAX_DECISION_BYTES) -> bytes:
-    """Read and optionally decompress a regular artifact with a strict decoded byte cap."""
-    resolved = _resolve_repeat_artifact(path)
-    fd, _st = _open_regular_file(resolved)
-    with os.fdopen(fd, "rb") as raw:
-        codec = codec_for_path(resolved)
-        if codec is None:
-            data = raw.read(max_bytes + 1)
-        else:
-            with codec.open_read_stream(raw, resolved) as decoded:
-                data = decoded.read(max_bytes + 1)
-    if len(data) > max_bytes:
+def _read_capped_bytes(path: Path) -> bytes:
+    with ArtifactPath(_require_regular_file(path)).open_binary() as stream:
+        raw = stream.read(_MAX_DECISION_BYTES + 1)
+    if len(raw) > _MAX_DECISION_BYTES:
         raise _RepeatOutputError(
-            f"Repeat JSON artifact {path} exceeds maximum decoded size of {max_bytes} bytes",
+            f"Repeat JSON artifact {path} exceeds maximum decoded size of {_MAX_DECISION_BYTES} bytes",
             kind=OutputFailureKind.unreadable,
         )
-    return data
+    return raw
 
 
 def _output_path(target: ResolvedStep, variables: dict[str, str], name: str) -> Path:
@@ -225,8 +170,7 @@ def _deadline(source: str | RepeatDeadline | None, variables: dict[str, str]) ->
             value: object = resolve_templates(source, variables)
         else:
             path = Path(resolve_templates(source.path, variables))
-            raw = _read_bounded_artifact(path)
-            payload = json.loads(raw.decode("utf-8"))
+            payload = json.loads(_read_capped_bytes(path).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("deadline file must contain a JSON object")
             value = payload[source.extract]
@@ -253,8 +197,9 @@ def decision_stamp(
     if path is None:
         return None
     try:
-        resolved = _resolve_repeat_artifact(path)
-        st, digest = _sha256_regular_file(resolved)
+        resolved = _require_regular_file(path)
+        st = resolved.stat()
+        digest = file_sha256(resolved)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -268,24 +213,16 @@ def decision_stamp(
 
 
 def preservation_stamps(
-    target: ResolvedStep,
-    variables: dict[str, str],
-    *,
-    allow_unreadable: bool = False,
+    target: ResolvedStep, variables: dict[str, str], *, allow_unreadable: bool = False
 ) -> dict[str, tuple[Path, DecisionStamp | None]]:
     """Check each retry independently, including retries internal to an adapter."""
     names = target.repeat.preserve_outputs if target.repeat else target.fresh_outputs
-    paths = {key: _output_path(target, variables, key) for key in names or ()}
     return {
         key: (
-            path,
-            decision_stamp(
-                path,
-                label=f"preserved output '{key}'",
-                allow_unreadable=allow_unreadable,
-            ),
+            p := _output_path(target, variables, key),
+            decision_stamp(p, label=f"preserved output '{key}'", allow_unreadable=allow_unreadable),
         )
-        for key, path in paths.items()
+        for key in names or ()
     }
 
 
@@ -309,104 +246,60 @@ def validate_repeat_outputs(
     before_outputs: dict[str, tuple[Path, DecisionStamp | None]],
     skip_outputs: set[str] | frozenset[str] | None = None,
 ) -> list[OutputFailure]:
-    """Validate repeat freshness and ``until`` decision shape as retryable output failures.
-
-    Called inside ``_execute_agent_step``'s output-validation loop so an agent that
-    forgets to rewrite a preserved output or writes malformed ``until`` JSON receives
-    structured retry feedback instead of bypassing content retries.
-    """
+    """Validate repeat freshness and ``until`` decision shape as retryable output failures."""
     failures: list[OutputFailure] = []
     skipped = skip_outputs or frozenset()
     decision_name = target.repeat.until if target.repeat else target.decision_output
 
+    def add(out: str, path: Path, kind: OutputFailureKind, inv: str, msg: str) -> None:
+        failures.append(
+            OutputFailure(output=out, path=str(path), kind=kind, invariant=inv, message=msg)
+        )
+
     for name, (path, stamp) in before_outputs.items():
-        # ``repeat_decision`` owns both freshness and shape checks for ``decision_name``
-        # so an untouched decision file is hashed once and emits one accurate failure.
         if name == decision_name or name in skipped:
             continue
         try:
             after = decision_stamp(path, label=f"preserved output '{name}'")
-        except _RepeatOutputError as exc:
-            failures.append(
-                OutputFailure(
-                    output=name,
-                    path=str(path),
-                    kind=exc.kind,
-                    invariant="repeat.fresh_output",
-                    message=str(exc),
-                )
-            )
-            continue
         except CLIError as exc:
-            failures.append(
-                OutputFailure(
-                    output=name,
-                    path=str(path),
-                    kind=OutputFailureKind.unreadable,
-                    invariant="repeat.fresh_output",
-                    message=str(exc),
+            kind = exc.kind if isinstance(exc, _RepeatOutputError) else OutputFailureKind.unreadable
+            add(name, path, kind, "repeat.fresh_output", str(exc))
+        else:
+            if after is None:
+                add(
+                    name,
+                    path,
+                    OutputFailureKind.missing,
+                    "repeat.fresh_output",
+                    f"Missing preserved output {name}: {path}",
                 )
-            )
-            continue
-        if after is None:
-            failures.append(
-                OutputFailure(
-                    output=name,
-                    path=str(path),
-                    kind=OutputFailureKind.missing,
-                    invariant="repeat.fresh_output",
-                    message=f"Missing preserved output {name}: {path}",
+            elif after == stamp:
+                add(
+                    name,
+                    path,
+                    OutputFailureKind.semantic,
+                    "repeat.fresh_output",
+                    f"Attempt did not update preserved output {name}: {path}",
                 )
-            )
-        elif after == stamp:
-            failures.append(
-                OutputFailure(
-                    output=name,
-                    path=str(path),
-                    kind=OutputFailureKind.semantic,
-                    invariant="repeat.fresh_output",
-                    message=f"Attempt did not update preserved output {name}: {path}",
-                )
-            )
 
-    decision_file = _output_path(target, variables, decision_name) if decision_name else None
-    if decision_name is not None and decision_file is not None and decision_name not in skipped:
+    if decision_name and decision_name not in skipped:
+        dpath = _output_path(target, variables, decision_name)
         try:
-            repeat_decision(decision_file, before_decision)
-        except _RepeatOutputError as exc:
-            failures.append(
-                OutputFailure(
-                    output=decision_name,
-                    path=str(decision_file),
-                    kind=exc.kind,
-                    invariant="repeat.until",
-                    message=str(exc),
-                )
-            )
+            repeat_decision(dpath, before_decision)
         except CLIError as exc:
-            failures.append(
-                OutputFailure(
-                    output=decision_name,
-                    path=str(decision_file),
-                    kind=OutputFailureKind.unreadable,
-                    invariant="repeat.until",
-                    message=str(exc),
-                )
-            )
+            kind = exc.kind if isinstance(exc, _RepeatOutputError) else OutputFailureKind.unreadable
+            add(decision_name, dpath, kind, "repeat.until", str(exc))
     return failures
 
 
 def format_repeat_summary(policy: RepeatPolicy) -> str:
     """Compact human summary of a step's repeat bounds for dry-run and status views."""
-    parts: list[str] = []
-    if policy.max_iterations is not None:
-        parts.append(f"max {policy.max_iterations}x")
-    if policy.max_duration_s is not None:
-        parts.append(f"max {policy.max_duration_s}s")
-    if policy.deadline is not None:
-        parts.append("deadline")
-    if policy.until is not None:
-        parts.append(f"until {policy.until}")
+    parts = [
+        *([] if policy.max_iterations is None else [f"max {policy.max_iterations}x"]),
+        *([] if policy.max_duration_s is None else [f"max {policy.max_duration_s}s"]),
+        *([] if policy.deadline is None else ["deadline"]),
+        *([] if policy.until is None else [f"until {policy.until}"]),
+    ]
     return ", ".join(parts) or "bounded"
 
 
@@ -418,9 +311,12 @@ def preserved_match(target: ResolvedStep, variables: dict[str, str], result: Res
     names = set(expected)
     if names != (result.repeat_digests or {}).keys():
         return False
-    paths = {
-        name: _resolve_repeat_artifact(_output_path(target, variables, name)) for name in names
-    }
+    try:
+        paths = {
+            name: _require_regular_file(_output_path(target, variables, name)) for name in names
+        }
+    except OSError:
+        return False
     return digests_match(result, paths)
 
 
@@ -428,7 +324,7 @@ def digests_match(result: ResultRecord, paths: dict[str, Path]) -> bool:
     """Compare validated bytes at the caller's resolved, permitted paths."""
     try:
         return all(
-            name in paths and _sha256_regular_file(paths[name])[1] == digest
+            name in paths and file_sha256(_require_regular_file(paths[name])) == digest
             for name, digest in (result.repeat_digests or {}).items()
         )
     except OSError:
@@ -457,35 +353,18 @@ def _validated_preserve_dirs(policy: RepeatPolicy, variables: Mapping[str, str])
         raise CLIError(f"Invalid repeat.preserve_outputs: {exc}") from exc
 
 
-def _ensure_contained_archive_dir(run_dir: Path, rendered_dir: str) -> tuple[Path, Path]:
-    """Walk and create *rendered_dir* beneath *run_dir*, refusing any symlink component."""
-    run_dir_resolved = run_dir.resolve()
-    current = run_dir
-    for part in PurePath(rendered_dir).parts:
-        current = current / part
-        if current.is_symlink():
-            raise CLIError(f"Invalid repeat archive path (symlink component): {current}")
-        if current.exists():
-            if not current.is_dir():
-                raise CLIError(f"Invalid repeat archive path (not a directory): {current}")
-        else:
-            current.mkdir()
-            if current.is_symlink():
-                raise CLIError(f"Invalid repeat archive path (symlink component): {current}")
-    folder_resolved = current.resolve()
-    if folder_resolved == run_dir_resolved or not folder_resolved.is_relative_to(run_dir_resolved):
-        raise CLIError(f"Invalid repeat archive path: {current}")
-    return current, folder_resolved
-
-
 def _preserve(
     target: ResolvedStep, variables: dict[str, str], run_dir: Path, result: ResultRecord
 ) -> None:
     """Publish one atomic copy per attempt, leaving the live output usable on interruption."""
     assert target.repeat and result.attempt_id
-    archive_dirs = _validated_preserve_dirs(target.repeat, variables)
-    for name, rendered_dir in archive_dirs.items():
-        source = _resolve_repeat_artifact(_output_path(target, variables, name))
+    run_dir_resolved = run_dir.resolve()
+    for name, rendered_dir in _validated_preserve_dirs(target.repeat, variables).items():
+        raw_source = _output_path(target, variables, name)
+        try:
+            source = _require_regular_file(raw_source)
+        except OSError as exc:
+            raise CLIError(f"Cannot archive preserved output {name} ({raw_source}): {exc}") from exc
         try:
             producer = require_typed_id(
                 (result.repeat_producers or {}).get(name, result.attempt_id),
@@ -494,54 +373,36 @@ def _preserve(
         except ValueError as exc:
             raise CLIError(f"Invalid repeat archive producer ID for {name!r}: {exc}") from exc
 
-        folder, folder_resolved = _ensure_contained_archive_dir(run_dir, rendered_dir)
-        dest = folder / f"{producer}{_archive_suffix(source)}"
-        if dest.parent != folder or dest.is_symlink():
-            raise CLIError(f"Invalid repeat archive path: {dest}")
-        dest_resolved = dest.resolve()
-        if dest_resolved.parent != folder_resolved or not dest_resolved.is_relative_to(
-            folder_resolved
+        folder = run_dir / rendered_dir
+        folder_resolved = folder.resolve()
+        if (
+            folder.is_symlink()
+            or (folder.exists() and not folder.is_dir())
+            or folder_resolved == run_dir_resolved
+            or not folder_resolved.is_relative_to(run_dir_resolved)
+            or folder_resolved.relative_to(run_dir_resolved).parts[0].lower() in {".state", ".logs"}
         ):
-            raise CLIError(f"Invalid repeat archive path: {dest}")
+            raise CLIError(f"Invalid repeat archive path: {folder}")
 
+        dest = folder / f"{producer}{_archive_suffix(source)}"
+        if dest.is_symlink():
+            raise CLIError(f"Invalid repeat archive path: {dest}")
         expected = (result.repeat_digests or {})[name]
-        if dest.exists() or dest.is_symlink():
+        if dest.exists():
             try:
-                _st, existing_digest = _sha256_regular_file(dest)
+                existing_digest = file_sha256(_require_regular_file(dest))
             except OSError as exc:
                 raise CLIError(f"Invalid repeat archive path {dest}: {exc}") from exc
             if existing_digest != expected:
                 raise CLIError(f"Archived output differs from validated attempt: {dest}")
             continue
-
-        try:
-            source_fd, _source_st = _open_regular_file(source)
-        except OSError as exc:
-            raise CLIError(f"Cannot archive preserved output {name} ({source}): {exc}") from exc
-        try:
-            with os.fdopen(source_fd, "rb", closefd=False) as src_stream:
-                with atomic_output_file(dest, make_parents=False) as staged:
-                    digest = hashlib.sha256()
-                    try:
-                        with staged.open("wb") as dst_stream:
-                            while chunk := src_stream.read(_COPY_CHUNK_BYTES):
-                                digest.update(chunk)
-                                dst_stream.write(chunk)
-                        if digest.hexdigest() != expected:
-                            raise CLIError(
-                                f"Archived output differs from validated attempt: {dest}"
-                            )
-                        if folder.is_symlink() or dest.is_symlink():
-                            raise CLIError(f"Invalid repeat archive path: {dest}")
-                    except BaseException:
-                        staged.unlink(missing_ok=True)
-                        raise
-        finally:
-            os.close(source_fd)
+        if file_sha256(source) != expected:
+            raise CLIError(f"Archived output differs from validated attempt: {dest}")
+        copyfile_atomic(source, dest, make_parents=True)
 
 
 def _read_decision(path: Path) -> _Decision:
-    return _Decision.model_validate_json(_read_bounded_artifact(path))
+    return _Decision.model_validate_json(_read_capped_bytes(path))
 
 
 def repeat_decision(path: Path | None, before: DecisionStamp | None) -> _Decision | None:

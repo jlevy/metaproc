@@ -82,16 +82,6 @@ class Codec(ABC):
         # nominally related to it; round-trip through ``object`` so the cast is accepted.
         return cast(IO[bytes], cast(object, stream))
 
-    def open_read_stream(self, raw: IO[bytes], path: Path) -> IO[bytes]:
-        """Wrap an already-open binary handle *raw* for decoded reads.
-
-        Used when the caller opened *path* with hardened descriptor flags (such as
-        ``O_NOFOLLOW | O_NONBLOCK`` plus ``S_ISREG``) and must decompress from that
-        validated descriptor without reopening *path*.
-        """
-        stream = _DecodedStream(self._open_backend_stream(raw), self, path)
-        return cast(IO[bytes], cast(object, stream))
-
     def check_level(self, level: int | None) -> int:
         """Return *level*, or the codec default for ``None``; reject one outside the range."""
         if level is None:
@@ -104,10 +94,6 @@ class Codec(ABC):
     @abstractmethod
     def _open_backend(self, path: Path) -> io.BufferedIOBase:
         """Open the backend's own decoding handle; its errors are translated by the caller."""
-
-    @abstractmethod
-    def _open_backend_stream(self, raw: IO[bytes]) -> io.BufferedIOBase:
-        """Open the backend's own decoding handle around an already-open binary stream."""
 
     @abstractmethod
     def open_write(
@@ -228,9 +214,6 @@ class _GzipCodec(Codec):
     def _open_backend(self, path: Path) -> io.BufferedIOBase:
         return gzip.GzipFile(path, "rb")
 
-    def _open_backend_stream(self, raw: IO[bytes]) -> io.BufferedIOBase:
-        return gzip.GzipFile(fileobj=raw, mode="rb")
-
     def open_write(
         self,
         raw: IO[bytes],
@@ -320,9 +303,6 @@ class _ZstdCodec(Codec):
 
     def _open_backend(self, path: Path) -> io.BufferedIOBase:
         return zstd.ZstdFile(path, "rb")
-
-    def _open_backend_stream(self, raw: IO[bytes]) -> io.BufferedIOBase:
-        return zstd.ZstdFile(raw, "rb")
 
     def open_write(
         self,
