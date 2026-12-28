@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: File I/O Utilities (`metaproc.io`)
 
-**Date:** 2026-07-26 (last updated 2026-10-26) **Status:** Approved
+**Date:** 2026-07-26 (last updated 2026-12-28) **Status:** Approved
 
 `metaproc.io` is the curated public import surface for downstream callers and shared
 internal use. Every helper documented here is importable directly from `metaproc.io`:
@@ -87,7 +87,7 @@ module.
 | Write a credential or any owner-only file | `metaproc.io.write_secret_text(path, text)` |
 | Copy a file or tree into a published location | `metaproc.io.copyfile_atomic` / `copytree_atomic` |
 | Private scratch file with no published destination | `metaproc.io.temp_output_file()` |
-| Create-only claim (lock, lease, slot) | `metaproc.io.mkdir_lock.acquire_mkdir_lock` |
+| Create-only claim (lock, lease) | `xflock.xflock` / `xflock.acquire_xflock` |
 | Iterate JSONL records as dicts (plain or compressed) | `metaproc.io.iter_jsonl_objects(path)` |
 | Iterate JSONL with line numbers (plain or compressed) | `metaproc.io.iter_jsonl_records(path)` |
 | Render a strict document template | `metaproc.io.render_template(text, values)` |
@@ -110,7 +110,7 @@ helper expresses each one here.
 | --- | --- | --- |
 | **Publish, replacement allowed** | No file, the old contents, or the complete new contents | `atomic_write_text`, `atomic_write_bytes`, `atomic_output_file`, `write_yaml_file`, `fmf_write`, `write_secret_text` |
 | **Publish, replacement forbidden** | An existing destination is preserved; otherwise the complete new file appears in one step | Stage the file, then use a no-replace commit primitive; no general helper is exported here |
-| **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `mkdir_lock.acquire_mkdir_lock` for directory claims, `path.open("x")` for files |
+| **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `xflock` for directory locks, `path.open("x")` for files |
 | **Append** | Records accumulate; concurrent writers do not race on the file position | `path.open("a")` |
 | **Live stream** | Output as the producer writes it, incomplete by design | `path.open("w")` handed to a subprocess or a tailing reader |
 | **Private staging** | Nothing — the file has no published destination | `temp_output_file`, `temp_output_dir` |
@@ -166,6 +166,28 @@ Do not pass `backup_suffix` for anything a reader polls.
 Strif moves the old destination to the backup before installing the new one, so the
 destination is briefly absent, and `status.yaml`, `process-status.yaml`,
 `runpool-status.yaml`, the orchestrator lease and the kill sentinel are all polled.
+
+## Directory Locks
+
+Shared-filesystem mutual exclusion uses [`xflock`](https://github.com/jlevy/xflock)
+(`xflock.xflock` for scoped critical sections and `xflock.acquire_xflock` for leases
+held across calls). Do not use `flock(2)`, `fcntl`, `filelock`, or `portalocker`:
+kernel-held advisory locks do not fail closed or remain inspectable across NFS,
+Filestore, and SMB.
+
+Each lock is a directory `<path>` containing an `owner-<token>.json` record, paired with
+a sibling `.<name>.locktmp/` staging directory used during atomic acquisition and
+reclamation.
+`xflock` reclaims locks automatically only when the recorded owner is on the
+same host, boot, and PID namespace and its process is proven dead; remote locks or
+directories with unrecognized entries stay held rather than being evicted by age.
+Upgrading from v0.7.0 is non-rolling because v0.7.0 created empty lock directories that
+POSIX `rename(2)` can replace; stop active runs before upgrading.
+When a lock is left behind by a dead remote host, inspect and release it with the
+operator procedure in
+[Clearing Stuck Locks](metaproc-operator-reference.md#clearing-stuck-locks).
+For full protocol details, see the
+[xflock reference](https://github.com/jlevy/xflock/blob/v0.1.1/docs/xflock-reference.md).
 
 ## Compressed Artifacts
 
@@ -273,6 +295,7 @@ concise `# NOTE:` that explains why the behavior matters there.
 - `src/metaproc/io/templating.py`
 - [`frontmatter-format`](https://github.com/jlevy/frontmatter-format)
 - [`strif`](https://github.com/jlevy/strif)
+- [`xflock`](https://github.com/jlevy/xflock)
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

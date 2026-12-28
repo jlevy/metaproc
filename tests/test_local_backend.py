@@ -175,9 +175,44 @@ class TestDelete:
         with pytest.raises(KeyError):
             backend.get_entry("claude-code-cli", "laptop")
 
+    def test_delete_missing_parent_does_not_create_dir(self, tmp_path):
+        missing_parent = tmp_path / "never-created"
+        backend = LocalFilesystemBackend(path=missing_parent / "credentials.json")
+        backend.delete_entry("claude-code-cli", "ghost")
+        assert not missing_parent.exists()
 
-class TestMkdirLockContention:
+
+class TestCredentialPoolLockContention:
     """P2b.7: two concurrent upserts must serialize, both succeed."""
+
+    def test_parent_dir_is_private_0700_and_etag_detects_same_size_edit(self, tmp_path):
+        parent = tmp_path / "private-pool"
+        path = parent / "credentials.json"
+        backend = LocalFilesystemBackend(path=path)
+        etag1 = backend.upsert_entry(
+            "claude-code-cli",
+            "laptop",
+            blob="aaaa",
+            state=EntryState(status="active", fp="fp1"),
+        )
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+        # Same-size overwrite changes content hash even if mtime/size matched.
+        etag2 = backend.upsert_entry(
+            "claude-code-cli",
+            "laptop",
+            blob="bbbb",
+            state=EntryState(status="active", fp="fp2"),
+            expected_etag=etag1,
+        )
+        assert etag2 != etag1
+        with pytest.raises(ConcurrentModificationError):
+            backend.upsert_entry(
+                "claude-code-cli",
+                "laptop",
+                blob="cccc",
+                state=EntryState(status="active", fp="fp3"),
+                expected_etag=etag1,
+            )
 
     def test_two_concurrent_pushes_both_land(self, tmp_path):
         path = tmp_path / "credentials.json"

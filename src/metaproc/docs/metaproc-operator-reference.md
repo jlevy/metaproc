@@ -1469,6 +1469,28 @@ uv run metaproc pool status <run-dir>
 `status` should report `is_active: false`. `pool status` may legitimately say no pool
 status file exists if the run stopped before fan-out started.
 
+### Clearing Stuck Locks
+
+Metaproc’s directory locks use `xflock`, which reclaims crashed local holders
+automatically but never evicts a remote holder by age alone.
+If a remote host died while holding a shared-filesystem lock, inspect `owner-*.json`
+inside the lock directory and verify that the recorded host and PID are no longer
+running before clearing it.
+
+To release a lock bound to a specific owner token without risking a race against a new
+holder:
+
+```bash
+cd / || exit 1
+env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build \
+  --with 'xflock==0.1.1' python -I -c \
+  'import sys; from pathlib import Path; from xflock import release_xflock; print(release_xflock(Path(sys.argv[1]), token=sys.argv[2]))' \
+  /path/to/lock.lock "<owner-token-from-owner-json>"
+```
+
+If a lock directory contains unexpected foreign files instead of `owner-*.json`, confirm
+no process is using it and remove those files before removing the lock directory.
+
 ### Spend Cap and Breaker Stops
 
 A run launched with `--max-spend-usd X` stops itself.

@@ -6,7 +6,7 @@ status: Draft — partial currency notice below
 ---
 # Architecture: Authentication and Credentials
 
-**Date:** 2026-04-21 (last updated 2026-11-21) **Status:** Draft — partial currency
+**Date:** 2026-04-21 (last updated 2026-12-28) **Status:** Draft — partial currency
 notice below
 
 ## Currency notice (2026-04-28)
@@ -874,10 +874,11 @@ hydration). Labels are operator-chosen (`laptop`, `home`, `work`, …) and must 
   on `update_secret` after `add_secret_version` never leaves readers on a
   stale-label/new-blob mismatch.
 - **`--backend local`** (default on laptop): single file at
-  `~/.metaproc/credentials.json` (0600, parent 0700). etag is `<mtime_ns>:<size>`. All
-  writes via `strif.atomic_output_file`; CAS window guarded by `metaproc.io.mkdir_lock`
-  (NFS-safe). Unlike GCP, the local backend keeps the full lease holder string in state
-  for debugging.
+  `~/.metaproc/credentials.json` (0600, parent 0700). etag is
+  `<ino>:<mtime_ns>:<size>:<sha256>` computed from a single open.
+  All writes via `strif.atomic_output_file`; CAS window guarded by `xflock` (NFS-safe).
+  Unlike GCP, the local backend keeps the full lease holder string in state for
+  debugging.
 
 ### §N.3 Per-slot credential isolation
 

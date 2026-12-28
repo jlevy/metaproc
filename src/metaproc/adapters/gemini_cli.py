@@ -15,6 +15,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
+from xflock import xflock
+
 from metaproc.adapters.base import AuthStatus, ConfigRejection, parse_jsonl_event
 from metaproc.adapters.cli_version import (
     CliVersionMismatch,
@@ -24,7 +26,6 @@ from metaproc.adapters.cli_version import (
 from metaproc.config.env_vars import MetaprocEnv
 from metaproc.config.model_catalog import REMOVED_MODELS, removed_model_note, resolve_model
 from metaproc.io import temp_output_dir, write_secret_text
-from metaproc.io.mkdir_lock import mkdir_lock
 from metaproc.settings import (
     GEMINI_DEFAULT_MODEL,
     GEMINI_DEFAULT_NATIVE_SETTINGS,
@@ -401,7 +402,7 @@ def _materialize_workspace_settings(
     if settings_dir.is_symlink():
         raise ValueError("Gemini workspace settings directory must not be a symlink")
     settings_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with mkdir_lock(settings_dir / ".metaproc-settings.lock", stale_after=None):
+    with xflock(settings_dir / ".metaproc-settings.lock"):
         if settings_path.is_symlink():
             raise ValueError("Gemini workspace settings file must not be a symlink")
         if settings_path.exists():

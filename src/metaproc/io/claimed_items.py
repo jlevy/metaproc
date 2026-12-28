@@ -1,4 +1,11 @@
-"""Claimed-item registry helpers for cloud worker scaling."""
+"""Claimed-item registry helpers for cloud worker scaling.
+
+Item claims across concurrent workers are serialized by ``xflock``
+(``.claim.lock``) using fail-closed scoped dead-owner reclamation.
+Crashed local workers on this host are reclaimed automatically; remote
+locks are never evicted by age so slow shared-filesystem I/O cannot
+cause split-brain.
+"""
 
 from __future__ import annotations
 
@@ -10,17 +17,16 @@ from pathlib import Path
 from frontmatter_format import read_yaml_file, to_yaml_string
 from pydantic import BaseModel, Field
 from strif import atomic_write_text
+from xflock import LockTimeoutError, xflock
 
-from metaproc.io.mkdir_lock import MkdirLockTimeoutError, mkdir_lock
 from metaproc.paths import CLAIMED_ITEMS_FILE, step_state_dir
 
 CLAIM_LOCK_DIR = ".claim.lock"
-CLAIM_LOCK_TIMEOUT_S = 30.0
+CLAIM_LOCK_TIMEOUT_S = 90.0
 CLAIM_LOCK_POLL_S = 0.05
-CLAIM_LOCK_STALE_S = 60.0
 
 
-ClaimLockTimeoutError = MkdirLockTimeoutError
+ClaimLockTimeoutError = LockTimeoutError
 
 
 class ClaimedItemsRecord(BaseModel):
@@ -46,9 +52,10 @@ def claimed_items_path(run_dir: Path, step_id: str, worker_id: str) -> Path:
 def read_claimed_items(run_dir: Path, step_id: str, worker_id: str) -> ClaimedItemsRecord | None:
     """Read one worker's claim registry, if present."""
     path = claimed_items_path(run_dir, step_id, worker_id)
-    if not path.exists():
+    try:
+        raw = read_yaml_file(path)
+    except FileNotFoundError:
         return None
-    raw = read_yaml_file(path)
     return ClaimedItemsRecord.model_validate(raw)
 
 
@@ -95,18 +102,14 @@ def collect_claimed_items(
 
 
 @contextmanager
-def _step_claim_lock(run_dir: Path, step_id: str) -> Generator[None]:
-    """Serialize claim_item for a step via an NFS-safe mkdir lock.
-
-    See :mod:`metaproc.io.mkdir_lock` for the shared-filesystem locking
-    primitive and rationale.
-    """
+def _step_claim_lock(run_dir: Path, step_id: str, *, make_parents: bool = True) -> Generator[None]:
+    """Serialize claim_item for a step via ``xflock`` (fail-closed dead-owner reclaim)."""
     lock_path = step_state_dir(run_dir, step_id) / CLAIM_LOCK_DIR
-    with mkdir_lock(
+    with xflock(
         lock_path,
         timeout=CLAIM_LOCK_TIMEOUT_S,
         poll_interval=CLAIM_LOCK_POLL_S,
-        stale_after=CLAIM_LOCK_STALE_S,
+        make_parents=make_parents,
     ):
         yield
 
@@ -128,9 +131,10 @@ def claim_item(run_dir: Path, step_id: str, *, worker_id: str, item: str) -> boo
 
 
 def clear_claimed_items(run_dir: Path, step_id: str, *, worker_id: str) -> None:
-    """Delete one worker's claim registry if it exists."""
+    """Delete one worker's claim registry under the step claim lock."""
     path = claimed_items_path(run_dir, step_id, worker_id)
     try:
-        path.unlink()
+        with _step_claim_lock(run_dir, step_id, make_parents=False):
+            path.unlink(missing_ok=True)
     except FileNotFoundError:
-        pass
+        return

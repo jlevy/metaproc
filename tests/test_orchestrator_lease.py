@@ -3,29 +3,32 @@
 from __future__ import annotations
 
 import os
-import platform
+import subprocess
+import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from strif import atomic_output_file
+from xflock import LockLostError, acquire_xflock, release_xflock
 
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
-from metaproc.io.mkdir_lock import release_mkdir_lock
 from metaproc.io.orchestrator_lease import (
     LeaseHeartbeat,
-    _lease_lock_owner_path,
     _lease_lock_path,
     _LeaseWriteLock,
     _now_iso,
     acquire_lease,
+    clear_orchestrator_lease,
     is_orchestrator_alive,
     release_lease,
     update_heartbeat,
 )
 from metaproc.paths import ORCHESTRATOR_LEASE_FILE, STATE_DIR
+
+_CRASHED_HOLDER = Path(__file__).with_name("crashed_lock_holder.py")
 
 
 class TestAcquireLease:
@@ -100,89 +103,63 @@ class TestAcquireLease:
         new_data = read_yaml_file(path)
         assert new_data["owner_pid"] == os.getpid()
 
-    def test_lease_write_lock_uses_mkdir_lock_directory(self, tmp_path: Path) -> None:
+    def test_lease_write_lock_uses_xflock_directory(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        owner_path = _lease_lock_owner_path(lock_path)
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
-            assert owner_path.is_file()
+            assert list(lock_path.glob("owner-*.json"))
 
         assert not lock_path.exists()
-        assert not owner_path.exists()
 
-    def test_lease_write_lock_does_not_release_foreign_owner(self, tmp_path: Path) -> None:
+    def test_lease_write_lock_raises_lock_lost_when_released_externally(
+        self, tmp_path: Path
+    ) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        owner_path = _lease_lock_owner_path(lock_path)
 
-        with _LeaseWriteLock(tmp_path):
-            owner_path.write_text(
-                to_yaml_string(
-                    {
-                        "owner_host": platform.node(),
-                        "owner_pid": os.getpid(),
-                        "owner_token": "foreign-owner",
-                    }
-                )
-            )
+        with pytest.raises(LockLostError):
+            with _LeaseWriteLock(tmp_path):
+                owner_files = list(lock_path.glob("owner-*.json"))
+                assert len(owner_files) == 1
+                token = owner_files[0].stem.removeprefix("owner-")
+                assert release_xflock(lock_path, token=token) is True
 
-        assert lock_path.is_dir()
-        assert owner_path.is_file()
-        assert release_mkdir_lock(lock_path) is True
-        owner_path.unlink()
+        assert not lock_path.exists()
 
     def test_lease_write_lock_reclaims_dead_same_host_owner(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        owner_path = _lease_lock_owner_path(lock_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        owner_path.write_text(
-            to_yaml_string(
-                {
-                    "owner_host": platform.node(),
-                    "owner_pid": 2147483647,
-                    "owner_token": "dead-owner",
-                }
-            )
+        subprocess.run(
+            [sys.executable, str(_CRASHED_HOLDER), str(lock_path)],
+            check=True,
+            timeout=15.0,
         )
+        assert lock_path.is_dir()
 
         with _LeaseWriteLock(tmp_path):
             assert lock_path.is_dir()
 
         assert not lock_path.exists()
-        assert not owner_path.exists()
 
     def test_lease_write_lock_does_not_reclaim_live_same_host_owner_by_age(
         self, tmp_path: Path
     ) -> None:
         lock_path = _lease_lock_path(tmp_path)
-        owner_path = _lease_lock_owner_path(lock_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-        owner_path.write_text(
-            to_yaml_string(
-                {
-                    "owner_host": platform.node(),
-                    "owner_pid": os.getpid(),
-                    "owner_token": "live-owner",
-                }
-            )
-        )
-        old = time.time() - 3600
-        os.utime(lock_path, (old, old))
+        lease = acquire_xflock(lock_path, timeout=1.0, make_parents=True)
+        try:
+            old = time.time() - 3600
+            os.utime(lock_path, (old, old))
 
-        with (
-            patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
-            patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
-            pytest.raises(CLIError, match="Timed out waiting for lease lock"),
-        ):
-            with _LeaseWriteLock(tmp_path):
-                pass
+            with (
+                patch("metaproc.io.orchestrator_lease.LEASE_LOCK_TIMEOUT_S", 0.0),
+                patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
+                pytest.raises(CLIError, match="Timed out waiting for lease lock"),
+            ):
+                with _LeaseWriteLock(tmp_path):
+                    pass
 
-        assert lock_path.is_dir()
-        assert owner_path.is_file()
-        assert release_mkdir_lock(lock_path) is True
-        owner_path.unlink()
+            assert lock_path.is_dir()
+        finally:
+            assert lease.release() is True
 
 
 class TestUpdateHeartbeat:
@@ -197,8 +174,9 @@ class TestUpdateHeartbeat:
         assert "last_heartbeat_at" in second
 
     def test_noop_without_lease(self, tmp_path: Path) -> None:
-        """No error if lease doesn't exist."""
+        """No error and no .state dir created if lease doesn't exist."""
         update_heartbeat(tmp_path)
+        assert not (tmp_path / STATE_DIR).exists()
 
     def test_does_not_update_foreign_lease(self, tmp_path: Path) -> None:
         """Heartbeat only updates leases owned by the current process."""
@@ -223,8 +201,10 @@ class TestReleaseLease:
         assert not path.exists()
 
     def test_noop_without_lease(self, tmp_path: Path) -> None:
-        """No error if lease doesn't exist."""
+        """No error and no .state dir created if lease doesn't exist."""
         release_lease(tmp_path)
+        assert clear_orchestrator_lease(tmp_path) is False
+        assert not (tmp_path / STATE_DIR).exists()
 
     def test_preserves_foreign_lease(self, tmp_path: Path) -> None:
         """Release must not remove a lease taken over by another owner."""

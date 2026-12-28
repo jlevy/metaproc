@@ -32,8 +32,23 @@ development series.
   An item whose digests differ re-runs, and the rest are reused.
   Items completed by an earlier release keep key-based reuse until they run again.
 
+### Changed
+
+- **Shared-filesystem directory locks now use `xflock`.** All lock sites (orchestrator
+  lease mutations, local credential pool, Vehicle B slot locks, step item claims,
+  operator overrides, resume daemon, and Gemini workspace settings) replaced the
+  internal `metaproc.io.mkdir_lock` helper with `xflock`. Dead local holders are
+  reclaimed automatically via `owner-<token>.json` metadata and `.<name>.locktmp/`
+  staging sidecars; remote holders are never evicted by age alone.
+  Upgrading from v0.7.0 is non-rolling — stop active runs before upgrading so older and
+  newer processes do not share a lock directory.
+
 ### Fixed
 
+- **Concurrent writes to `overrides.yaml`, the local credential pool, and JSONL event
+  loggers are serialized.** Operator overrides now lock `.overrides.lock`, the local
+  credential backend computes a single-open content etag and ensures a `0o700` parent
+  directory, and JSONL event loggers guard stream writes with a thread lock.
 - **A declared `for_each.retry` now retries transient code-handler failures.** A mapped
   code item whose handler raised, or whose command failed, with a rate limit, a
   per-minute quota refusal, a 5xx, a timeout, or a connection reset is re-attempted

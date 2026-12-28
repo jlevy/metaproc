@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import os
-import time
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from xflock import xflock
 
 from metaproc.io.claimed_items import (
     CLAIM_LOCK_DIR,
-    CLAIM_LOCK_STALE_S,
     ClaimLockTimeoutError,
     claim_item,
     clear_claimed_items,
@@ -18,6 +18,8 @@ from metaproc.io.claimed_items import (
     read_claimed_items,
 )
 from metaproc.paths import step_state_dir
+
+_CRASHED_HOLDER = Path(__file__).with_name("crashed_lock_holder.py")
 
 
 class TestClaimedItems:
@@ -51,6 +53,10 @@ class TestClaimedItems:
 
         assert read_claimed_items(tmp_path, "generate-record", worker_id="0") is None
 
+    def test_clear_claimed_items_on_missing_dir_does_not_create_state(self, tmp_path: Path) -> None:
+        clear_claimed_items(tmp_path, "generate-record", worker_id="0")
+        assert not step_state_dir(tmp_path, "generate-record").exists()
+
 
 class TestStepClaimLock:
     def _lock_path(self, run_dir: Path, step_id: str) -> Path:
@@ -63,11 +69,12 @@ class TestStepClaimLock:
 
     def test_stale_lock_is_reclaimed(self, tmp_path: Path) -> None:
         lock_path = self._lock_path(tmp_path, "generate-record")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
-
-        stale_time = time.time() - (CLAIM_LOCK_STALE_S + 5)
-        os.utime(lock_path, (stale_time, stale_time))
+        subprocess.run(
+            [sys.executable, str(_CRASHED_HOLDER), str(lock_path)],
+            check=True,
+            timeout=15.0,
+        )
+        assert lock_path.is_dir()
 
         assert claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL") is True
 
@@ -77,8 +84,9 @@ class TestStepClaimLock:
         monkeypatch.setattr("metaproc.io.claimed_items.CLAIM_LOCK_TIMEOUT_S", 0.1)
         monkeypatch.setattr("metaproc.io.claimed_items.CLAIM_LOCK_POLL_S", 0.01)
         lock_path = self._lock_path(tmp_path, "generate-record")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path.mkdir()
 
-        with pytest.raises(ClaimLockTimeoutError):
+        with (
+            xflock(lock_path, timeout=1.0, make_parents=True),
+            pytest.raises(ClaimLockTimeoutError),
+        ):
             claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL")

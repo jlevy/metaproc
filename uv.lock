@@ -12,6 +12,7 @@ frontmatter-format = "2026-10-26T06:27:00Z"
 kpress = "2026-08-31T00:55:00Z"
 metabrowser = "2026-09-01T21:49:00Z"
 softschema = "2026-10-26T06:55:00Z"
+xflock = "2026-12-27T21:32:00Z"
 
 [[package]]
 name = "annotated-doc"
@@ -953,6 +954,7 @@ dependencies = [
     { name = "softschema" },
     { name = "strif" },
     { name = "typer" },
+    { name = "xflock" },
 ]
 
 [package.optional-dependencies]
@@ -1027,6 +1029,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.24.1" },
     { name = "uvicorn", marker = "extra == 'browser'", specifier = ">=0.44.0" },
     { name = "watchfiles", marker = "extra == 'browser'", specifier = ">=1.1.1" },
+    { name = "xflock", specifier = ">=0.1.1" },
 ]
 provides-extras = ["browser", "gcp", "gcp-batch"]
 
@@ -1751,4 +1754,13 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/56/fe/cb8ef3d6f929d14158fdaaad9925985b7310abc9384dcd4d82dd0016fb59/watchfiles-1.2.0-cp315-cp315-manylinux_2_31_riscv64.whl", hash = "sha256:cee9d5efd929efdac5f7e58f72b3376f676b64050a91c5b99a7094c5b2317488", size = 465096, upload-time = "2026-05-18T04:31:30.384Z" },
     { url = "https://files.pythonhosted.org/packages/25/91/80908e835e100527a9267147b08c0eee1fa6ab0ffec15edc04d1d44885f7/watchfiles-1.2.0-cp315-cp315-musllinux_1_1_aarch64.whl", hash = "sha256:b718bf356bbc15e559bd8ef41782b573b8ae0e3f177ab244b440568d7ea02cfb", size = 630638, upload-time = "2026-05-18T04:30:49.89Z" },
     { url = "https://files.pythonhosted.org/packages/46/4b/95ab2f256bb4af3cb2eb23b9317bda984ee6e0f11733a5c004a6c95b06e3/watchfiles-1.2.0-cp315-cp315-musllinux_1_1_x86_64.whl", hash = "sha256:922c0e019fe68b3ae392965a766b02a71ba1168c932cebc3733cd52c5fe5b377", size = 657684, upload-time = "2026-05-18T04:31:32.027Z" },
+]
+
+[[package]]
+name = "xflock"
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/3b/dd/c5fc520530c5c2246ff60b435b6940a924aa746d9c973f917865d6f3f631/xflock-0.1.1.tar.gz", hash = "sha256:13203a7e9b531270170588f8cdb393c08f724b40c1b22759041f6a81ace44dd9", size = 149101, upload-time = "2026-12-27T21:31:31.636Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/8a/ea3c8baa6126f216adcf1b86557a856d27fb6a3dd54a4343f2067dbf3f0f/xflock-0.1.1-py3-none-any.whl", hash = "sha256:c2cb7bf2ed97d8cf3f4687ca49bdeeb560df9850ce164fe95df4e531616d836e", size = 53319, upload-time = "2026-12-27T21:31:30.462Z" },
 ]

@@ -66,6 +66,11 @@ makes the destination briefly absent and several of these are polled continuousl
 | `runpool-status.yaml` (worker-scoped) | `<run>/.state/workers/worker-<id>/` | `RunPoolStatus` | atomic, rewritten each tick | `runpool/status.py:write_status` | human, `metaproc pool`, metabrowser |
 | `pool-kill-requested.yaml` | `<run>/.state/` or `<run>/.state/steps/<step>/` | ad-hoc dict | atomic, once | `runpool/kill.py:_write_sentinel` | engine pool loop |
 
+Transient `xflock` directory locks (`*.lock/`) and their sibling staging directories
+(`.<name>.locktmp/`) also appear beside locked state files (for example
+`orchestrator-lease.lock/`, `.overrides.lock/`, `.claim.lock/`, and
+`.metaproc-settings.lock/`) while mutations are in flight.
+
 ## Stream artifacts (JSONL)
 
 Append-only operational streams under `<run>/.logs/`. Line-recoverable, parseable in
