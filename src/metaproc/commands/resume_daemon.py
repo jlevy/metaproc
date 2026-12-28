@@ -23,6 +23,7 @@ from __future__ import annotations
 import json as _json
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -318,11 +319,11 @@ def resume_daemon_cmd(
                     log.warning(
                         "resume-daemon: failed to release lock %s (token %s); "
                         "if it remains stuck after confirming no re-dispatch is active, run "
-                        "xflock release --token %r -- %r",
+                        "xflock release --token %s -- %s",
                         lock_path,
                         lock_lease.token,
-                        lock_lease.token,
-                        str(lock_path),
+                        shlex.quote(lock_lease.token),
+                        shlex.quote(str(lock_path)),
                         exc_info=True,
                     )
                 except OSError:
@@ -330,10 +331,10 @@ def resume_daemon_cmd(
                     log.warning(
                         "resume-daemon: failed to release lock %s (will retry on next scan); "
                         "if it remains stuck after confirming no re-dispatch is active, run "
-                        "xflock release --token %r -- %r",
+                        "xflock release --token %s -- %s",
                         lock_path,
-                        lock_lease.token,
-                        str(lock_path),
+                        shlex.quote(lock_lease.token),
+                        shlex.quote(str(lock_path)),
                         exc_info=True,
                     )
                 else:

@@ -1483,8 +1483,8 @@ If a remote host died while holding a shared-filesystem lock, inspect the lock
 owner token, then release that exact token:
 
 ```bash
-uv run --locked xflock inspect -- '/path/to/lock.lock'
-uv run --locked xflock release --token '<owner-token>' -- '/path/to/lock.lock'
+uv --config-file uv.toml run --frozen xflock inspect -- '/path/to/lock.lock'
+uv --config-file uv.toml run --frozen xflock release --token '<owner-token>' -- '/path/to/lock.lock'
 ```
 
 Pass `--json` to either command for machine-readable output.
