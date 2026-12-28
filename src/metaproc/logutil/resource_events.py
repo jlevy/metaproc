@@ -9,6 +9,7 @@ way out, so only well-formed JSON reaches disk.
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Self
@@ -35,19 +36,25 @@ class ResourceEventLogger:
     def __init__(self, path: Path) -> None:
         self._path = path
         self._file: IO[str] | None = None
+        self._lock = threading.Lock()
 
     @property
     def path(self) -> Path:
         return self._path
 
     def open(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
+        with self._lock:
+            if self._file is not None:
+                return
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
 
     def close(self) -> None:
-        if self._file is not None:
-            self._file.close()
+        with self._lock:
+            fh = self._file
             self._file = None
+            if fh is not None:
+                fh.close()
 
     def __enter__(self) -> Self:
         self.open()
@@ -58,13 +65,14 @@ class ResourceEventLogger:
 
     def write(self, event: ResourceEvent) -> None:
         """Validate ``event`` through the discriminated union and append it."""
-        if self._file is None:
-            log.warning("ResourceEventLogger.write() called before open(); dropping event")
-            return
-        validated = _RESOURCE_EVENT_ADAPTER.validate_python(event)
-        line = _RESOURCE_EVENT_ADAPTER.dump_json(validated).decode()
-        self._file.write(line + "\n")
-        self._file.flush()
+        with self._lock:
+            if self._file is None:
+                log.warning("ResourceEventLogger.write() called before open(); dropping event")
+                return
+            validated = _RESOURCE_EVENT_ADAPTER.validate_python(event)
+            line = _RESOURCE_EVENT_ADAPTER.dump_json(validated).decode() + "\n"
+            self._file.write(line)
+            self._file.flush()
 
 
 def read_events(path: Path) -> list[ResourceEvent]:

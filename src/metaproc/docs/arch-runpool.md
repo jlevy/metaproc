@@ -9,7 +9,7 @@ status: Approved
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-10-21) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-28) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -480,9 +480,9 @@ filesystems such as NFS, Filestore, and SMB:
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable helper is `metaproc.io.mkdir_lock`. `host_admission.py` owns the RunPool
-slot lease format because it needs lease-content-aware stale checks using PID and
-process create-time evidence.
+The reusable helper is `xflock`. `host_admission.py` owns the RunPool slot lease format
+because it needs lease-content-aware stale checks using PID and process create-time
+evidence.
 
 ## Visibility Contract
 

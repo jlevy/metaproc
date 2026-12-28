@@ -6,7 +6,7 @@ status: Draft — partial currency notice below
 ---
 # Architecture: Authentication and Credentials
 
-**Date:** 2026-04-21 (last updated 2026-11-21) **Status:** Draft — partial currency
+**Date:** 2026-04-21 (last updated 2026-12-28) **Status:** Draft — partial currency
 notice below
 
 ## Currency notice (2026-04-28)
@@ -874,10 +874,11 @@ hydration). Labels are operator-chosen (`laptop`, `home`, `work`, …) and must 
   on `update_secret` after `add_secret_version` never leaves readers on a
   stale-label/new-blob mismatch.
 - **`--backend local`** (default on laptop): single file at
-  `~/.metaproc/credentials.json` (0600, parent 0700). etag is `<mtime_ns>:<size>`. All
-  writes via `strif.atomic_output_file`; CAS window guarded by `metaproc.io.mkdir_lock`
-  (NFS-safe). Unlike GCP, the local backend keeps the full lease holder string in state
-  for debugging.
+  `~/.metaproc/credentials.json` (0600, parent 0700). etag is
+  `<ino>:<mtime_ns>:<size>:<sha256>` computed from a single open.
+  All writes via `strif.atomic_output_file`; CAS window guarded by `xflock` (NFS-safe).
+  Unlike GCP, the local backend keeps the full lease holder string in state for
+  debugging.
 
 ### §N.3 Per-slot credential isolation
 
@@ -1445,8 +1446,8 @@ is eliminated.
   via `METAPROC_AUTH_POOL_LOCK_DIR` for cross-host coordination on a shared filestore
   mount.
 - `METAPROC_AUTH_POOL_LOCK_TIMEOUT_S` overrides the wait timeout (default 300s).
-- Stale-after auto-reclaim (10 min) keeps a crashed dispatch from permanently blocking
-  the label.
+- Dead local lock holders are reclaimed automatically by `xflock`; remote or unprovable
+  holders stay fail-closed rather than being evicted by age.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock
   is released so the label isn’t stuck on a half-bootstrapped lease.
 - V-A leases bypass the lock entirely (no refresh writeback to protect).

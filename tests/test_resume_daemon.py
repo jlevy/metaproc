@@ -7,12 +7,16 @@ Covers P2c.3 (checkpoint writer/reader) + P2c.4 (circuit breaker)
 from __future__ import annotations
 
 import json
+import logging
 import stat
 import time as _time
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
+from xflock import XfLock, acquire_xflock, xflock
 
 from metaproc.cli import app
 from metaproc.commands.resume_daemon import _find_pending_checkpoints
@@ -253,25 +257,25 @@ class TestResumeDaemon:
         self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
         pending = _find_pending_checkpoints(tmp_path)
         assert len(pending) == 1
-        # Simulate a peer holding the lock.
+        # Simulate a live peer holding the lock.
         lock = pending[0].with_suffix(".yaml.lock")
-        lock.mkdir()
-        # The second scan should see the lock and not crash.
-        runner_ = CliRunner()
-        result = runner_.invoke(
-            app,
-            [
-                "resume-daemon",
-                "--runs-dir",
-                str(tmp_path),
-                "--once",
-                "--dry-run",
-            ],
-        )
-        assert result.exit_code == 0
-        # Checkpoint + lock still there.
-        assert pending[0].exists()
-        assert lock.exists()
+        with xflock(lock, timeout=1.0):
+            # The second scan should see the lock and not crash.
+            runner_ = CliRunner()
+            result = runner_.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--once",
+                    "--dry-run",
+                ],
+            )
+            assert result.exit_code == 0
+            # Checkpoint + lock still there.
+            assert pending[0].exists()
+            assert lock.exists()
 
     def test_max_iters_limit_honored(self, tmp_path, runner):
         # Fresh runs dir with NO checkpoints → daemon just polls and
@@ -289,3 +293,70 @@ class TestResumeDaemon:
             ],
         )
         assert result.exit_code == 0
+
+    def test_stuck_lock_warning_deduped_across_scans(
+        self, tmp_path: Path, runner: CliRunner, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cp_path = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+        lock = cp_path.with_suffix(".yaml.lock")
+        lock.mkdir()
+        (lock / "foreign.txt").write_text("stuck", encoding="utf-8")  # holder_state="invalid"
+
+        with caplog.at_level(logging.WARNING, logger="metaproc.commands.resume_daemon"):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "3",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0
+        stuck_warnings = [r for r in caplog.records if "until its lock is free" in r.getMessage()]
+        assert len(stuck_warnings) == 1
+
+    def test_pending_release_retries_on_next_scan(self, tmp_path: Path, runner: CliRunner) -> None:
+        cp_path = self._write_checkpoint(
+            tmp_path, "r1", "predict", cooling_until_ts=int(_time.time()) + 3600
+        )
+        lock = cp_path.with_suffix(".yaml.lock")
+        real_acquire = acquire_xflock
+        attempts = {"release": 0}
+
+        class _FlakyLease:
+            def __init__(self, inner: XfLock) -> None:
+                self._inner = inner
+                self.token = inner.token
+
+            def release(self) -> bool:
+                attempts["release"] += 1
+                if attempts["release"] == 1:
+                    raise OSError("transient NFS EIO")
+                return self._inner.release()
+
+        def flaky_acquire(path: Path, **kwargs: Any) -> _FlakyLease:
+            return _FlakyLease(real_acquire(path, **kwargs))
+
+        with patch("metaproc.commands.resume_daemon.acquire_xflock", side_effect=flaky_acquire):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "2",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0
+        # Iter 1: failed release (#1); iter 2: retry succeeds (#2) + fresh scan acquires/releases (#3).
+        assert attempts["release"] == 3
+        assert not lock.exists()

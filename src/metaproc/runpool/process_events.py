@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Self
@@ -72,19 +73,25 @@ class ProcessEventLogger:
         self._subgraph_key = subgraph_key
         self._process_node_id = process_node_id
         self._file: IO[str] | None = None
+        self._lock = threading.Lock()
 
     @property
     def path(self) -> Path:
         return self._path
 
     def open(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
+        with self._lock:
+            if self._file is not None:
+                return
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._file = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
 
     def close(self) -> None:
-        if self._file is not None:
-            self._file.close()
+        with self._lock:
+            fh = self._file
             self._file = None
+            if fh is not None:
+                fh.close()
 
     def __enter__(self) -> Self:
         self.open()
@@ -103,13 +110,14 @@ class ProcessEventLogger:
         matching the long-standing `EventLogger._write` behaviour so
         callers can wrap construction in optional code paths.
         """
-        if self._file is None:
-            log.warning("ProcessEventLogger.write() called before open(); dropping event")
-            return
-        validated = _PROCESS_EVENT_ADAPTER.validate_python(event)
-        line = _PROCESS_EVENT_ADAPTER.dump_json(validated).decode()
-        self._file.write(line + "\n")
-        self._file.flush()
+        with self._lock:
+            if self._file is None:
+                log.warning("ProcessEventLogger.write() called before open(); dropping event")
+                return
+            validated = _PROCESS_EVENT_ADAPTER.validate_python(event)
+            line = _PROCESS_EVENT_ADAPTER.dump_json(validated).decode() + "\n"
+            self._file.write(line)
+            self._file.flush()
 
     # ── Process lifecycle ──────────────────────────────────────────
 

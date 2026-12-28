@@ -155,7 +155,7 @@ def _isolate_vehicle_b_lock_dir(
     Pointing the dir at a fresh tmp path per test keeps tests isolated.
 
     Also lower the timeout to a few seconds so any test that does
-    deadlock fails fast with MkdirLockTimeoutError instead of pytest's
+    deadlock fails fast with LockTimeoutError instead of pytest's
     default 5-min timeout.
     """
     lock_dir = tmp_path_factory.mktemp("auth-pool-locks")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,27 @@ class TestClearOverride:
     def test_returns_false_when_no_file(self, tmp_path: Path) -> None:
         run_dir = _run_dir(tmp_path)
         assert clear_override(run_dir, step="a") is False
+        assert not (run_dir / STATE_DIR).exists()
+
+    def test_concurrent_upserts_preserve_all_entries(self, tmp_path: Path) -> None:
+        run_dir = _run_dir(tmp_path)
+        errors: list[Exception] = []
+
+        def writer(idx: int) -> None:
+            try:
+                upsert_override(run_dir, step=f"step-{idx}", by="tester", note=f"n-{idx}")
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert not errors
+        doc = read_overrides(run_dir)
+        assert doc is not None
+        assert {e.step for e in doc.entries} == {f"step-{i}" for i in range(6)}
 
 
 class TestIsStepOverridden:

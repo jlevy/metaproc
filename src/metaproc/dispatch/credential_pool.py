@@ -31,6 +31,7 @@ import hashlib
 import json
 import json as _json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -39,9 +40,9 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
-from strif import atomic_output_file
+from xflock import xflock
 
-from metaproc.io.mkdir_lock import mkdir_lock
+from metaproc.io.secret_io import write_secret_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -698,9 +699,9 @@ class LocalFilesystemBackend:
     - All writes go through :func:`strif.atomic_output_file` so readers
       never see a half-written file.
     - The read-modify-write window for a CAS is guarded by
-      :func:`metaproc.io.mkdir_lock` (NFS-safe, unlike ``fcntl.flock``).
-    - ``etag`` is ``"<mtime_ns>:<size>"`` of the underlying file — a
-      cheap optimistic concurrency token that changes on every write.
+      :func:`xflock.xflock` (NFS-safe, unlike ``fcntl.flock``).
+    - ``etag`` is ``"<ino>:<mtime_ns>:<size>:<sha256[:16]>"`` of the underlying file —
+      an optimistic concurrency token computed from a single file open.
 
     File schema (plan §Components 6, schema_version 2 from 2026-04-28):
         {
@@ -730,8 +731,8 @@ class LocalFilesystemBackend:
           }
         }
 
-    Single JSON file at ``~/.metaproc/credentials.json``; an
-    ``mkdir_lock`` serializes concurrent ``upsert`` callers without
+    Single JSON file at ``~/.metaproc/credentials.json``;
+    ``xflock`` serializes concurrent ``upsert`` callers without
     requiring NFS-unsafe ``flock``.
 
     Schema migration: pre-v2 documents (``schema_version: 1``) are
@@ -753,23 +754,31 @@ class LocalFilesystemBackend:
 
     def _compute_etag(self) -> str:
         """Return the current on-disk etag or "" when the file is absent."""
-        if not self._path.exists():
-            return ""
-        st = self._path.stat()
-        return f"{st.st_mtime_ns}:{st.st_size}"
-
-    def _load_document(self) -> dict[str, Any]:
-        """Read + validate the JSON document, returning a defaulted shape on miss."""
-
-        if not self._path.exists():
-            return {"schema_version": self.SCHEMA_VERSION, "adapters": {}}
         try:
-            raw = self._path.read_text()
+            with self._path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                digest = hashlib.sha256(fh.read()).hexdigest()[:16]
+        except FileNotFoundError:
+            return ""
+        return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{digest}"
+
+    def _load_document_with_etag(self) -> tuple[dict[str, Any], str]:
+        """Read + validate the JSON document and compute its etag from one file open."""
+        default_doc: dict[str, Any] = {"schema_version": self.SCHEMA_VERSION, "adapters": {}}
+        try:
+            with self._path.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                raw_bytes = fh.read()
+        except FileNotFoundError:
+            return default_doc, ""
         except OSError as exc:
             msg = f"failed to read {self._path}: {exc}"
             raise RuntimeError(msg) from exc
+
+        etag = f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{hashlib.sha256(raw_bytes).hexdigest()[:16]}"
+        raw = raw_bytes.decode("utf-8")
         if not raw.strip():
-            return {"schema_version": self.SCHEMA_VERSION, "adapters": {}}
+            return default_doc, etag
         doc = json.loads(raw)
         if not isinstance(doc, dict):
             msg = f"{self._path}: expected JSON object at top level"
@@ -777,12 +786,7 @@ class LocalFilesystemBackend:
         doc_dict = cast("dict[str, Any]", doc)
         sv = doc_dict.get("schema_version", 0)
         if sv == 1:
-            # v1 → v2 read shim (Vehicle A pool redesign, 2026-04-28).
-            # v1 documents have no vehicle / account_id / organization_uuid
-            # / quota_group fields; ``_entry_from_record`` applies safe
-            # defaults at read time. The next write rewrites the doc with
-            # schema_version 2 in place — migration is transparent.
-            return doc_dict
+            return doc_dict, etag
         if sv != self.SCHEMA_VERSION:
             msg = (
                 f"{self._path}: unsupported schema_version {sv!r}; "
@@ -790,9 +794,21 @@ class LocalFilesystemBackend:
                 "file up and re-create with `metaproc auth push`."
             )
             raise RuntimeError(msg)
-        return doc_dict
+        return doc_dict, etag
 
-    def _entry_from_record(self, adapter: str, label: str, record: dict[str, Any]) -> PoolEntry:
+    def _load_document(self) -> dict[str, Any]:
+        """Read + validate the JSON document, returning a defaulted shape on miss."""
+        doc, _etag = self._load_document_with_etag()
+        return doc
+
+    def _entry_from_record(
+        self,
+        adapter: str,
+        label: str,
+        record: dict[str, Any],
+        *,
+        etag: str | None = None,
+    ) -> PoolEntry:
         state_dict: Any = record.get("state") or {}
         if not isinstance(state_dict, dict):
             state_dict = {}
@@ -853,11 +869,11 @@ class LocalFilesystemBackend:
             label=label,
             blob=record.get("blob", ""),
             state=state,
-            etag=self._compute_etag(),
+            etag=etag if etag is not None else self._compute_etag(),
         )
 
     def get_entry(self, adapter: str, label: str) -> PoolEntry:
-        doc = self._load_document()
+        doc, etag = self._load_document_with_etag()
         adapters_raw = doc.get("adapters")
         if not isinstance(adapters_raw, dict):
             msg = f"no pool entry for {adapter}/{label}"
@@ -868,10 +884,12 @@ class LocalFilesystemBackend:
         if not isinstance(entries, dict) or label not in cast("dict[str, Any]", entries):
             msg = f"no pool entry for {adapter}/{label}"
             raise KeyError(msg)
-        return self._entry_from_record(adapter, label, cast("dict[str, Any]", entries)[label])
+        return self._entry_from_record(
+            adapter, label, cast("dict[str, Any]", entries)[label], etag=etag
+        )
 
     def list_entries(self, adapter: str | None = None) -> list[PoolEntry]:
-        doc = self._load_document()
+        doc, etag = self._load_document_with_etag()
         entries: list[PoolEntry] = []
         adapters_raw = doc.get("adapters", {})
         adapters = cast("dict[str, Any]", adapters_raw) if isinstance(adapters_raw, dict) else {}
@@ -887,14 +905,21 @@ class LocalFilesystemBackend:
                 if not isinstance(record, dict):
                     continue
                 entries.append(
-                    self._entry_from_record(a_name, label, cast("dict[str, Any]", record))
+                    self._entry_from_record(
+                        a_name, label, cast("dict[str, Any]", record), etag=etag
+                    )
                 )
         return entries
 
     # ── Write ─────────────────────────────────────────────────
 
+    def _ensure_private_parent_dir(self) -> None:
+        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            self._path.parent.chmod(0o700)
+
     def _write_document(self, doc: dict[str, Any]) -> None:
-        """Atomic write via strif.atomic_output_file + 0600 perms.
+        """Atomic owner-only (0600) write via write_secret_text.
 
         Every write stamps ``schema_version`` to the current value, so a
         v1 document loaded via the read shim is automatically upgraded
@@ -902,13 +927,8 @@ class LocalFilesystemBackend:
         """
 
         doc["schema_version"] = self.SCHEMA_VERSION
-        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Ensure parent dir is 0700 even when it pre-existed.
-        with contextlib.suppress(OSError):
-            self._path.parent.chmod(0o700)
-        with atomic_output_file(self._path) as tmp:
-            Path(tmp).write_text(_json.dumps(doc, indent=2), encoding="utf-8")
-            Path(tmp).chmod(0o600)
+        self._ensure_private_parent_dir()
+        write_secret_text(self._path, _json.dumps(doc, indent=2))
 
     def upsert_entry(
         self,
@@ -921,9 +941,10 @@ class LocalFilesystemBackend:
     ) -> str:
 
         validate_operator_label(label)
-        with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s):
+        self._ensure_private_parent_dir()
+        with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=False):
             current_etag = self._compute_etag()
-            if expected_etag is not None and current_etag != expected_etag and self._path.exists():
+            if expected_etag is not None and current_etag != expected_etag:
                 msg = (
                     f"local backend etag mismatch for {adapter}/{label}: "
                     f"expected {expected_etag!r}, found {current_etag!r}"
@@ -999,22 +1020,24 @@ class LocalFilesystemBackend:
             return self._compute_etag()
 
     def delete_entry(self, adapter: str, label: str) -> None:
-
-        with mkdir_lock(self._lock_path, timeout=self._lock_timeout_s):
-            doc = self._load_document()
-            adapters = doc.get("adapters")
-            if not isinstance(adapters, dict):
-                return
-            block = cast("dict[str, Any]", adapters).get(adapter)
-            if not isinstance(block, dict):
-                return
-            entries_map = cast("dict[str, Any]", block).get("entries")
-            if not isinstance(entries_map, dict):
-                return
-            entries_typed = cast("dict[str, Any]", entries_map)
-            if label in entries_typed:
-                del entries_typed[label]
-                self._write_document(doc)
+        try:
+            with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=False):
+                doc = self._load_document()
+                adapters = doc.get("adapters")
+                if not isinstance(adapters, dict):
+                    return
+                block = cast("dict[str, Any]", adapters).get(adapter)
+                if not isinstance(block, dict):
+                    return
+                entries_map = cast("dict[str, Any]", block).get("entries")
+                if not isinstance(entries_map, dict):
+                    return
+                entries_typed = cast("dict[str, Any]", entries_map)
+                if label in entries_typed:
+                    del entries_typed[label]
+                    self._write_document(doc)
+        except FileNotFoundError:
+            return
 
 
 def local_backend(
