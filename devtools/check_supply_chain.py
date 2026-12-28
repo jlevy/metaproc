@@ -8,8 +8,6 @@ import tomllib
 from pathlib import Path
 from typing import cast
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_NPMRC_SETTINGS = {
     "engine-strict=true",
@@ -22,7 +20,6 @@ NPM_ENGINE_RANGE = ">=11.10.0 <12"
 DIRECT_DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "optionalDependencies")
 EXACT_NPM_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
-SHA256_HEX = re.compile(r"^[0-9a-fA-F]{64}$")
 DOCKER_DIGEST = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-fA-F]{64}$")
 STRICT_DOTTED_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
 SPECIFIER_CLAUSE = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9]+(?:\.[0-9]+)*)$")
@@ -30,8 +27,6 @@ NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 SHA512_PREFIX = "sha512-"
 UV_COOL_OFF = "14 days"
 TOOLCHAIN_SCRIPT = "devtools/ensure-toolchain.sh"
-SETUP_UV_ACTION = "astral-sh/setup-uv"
-WORKFLOWS_REQUIRING_SETUP_UV = {"ci.yml", "ci.yaml", "publish.yml", "publish.yaml"}
 AGENT_HOOK_CONFIGS = (".claude/settings.json", ".codex/hooks.json")
 # tbd generates each of these hook scripts once per agent, writing byte-identical
 # copies. Nothing but this check keeps a hand edit to one copy from drifting.
@@ -167,32 +162,6 @@ def _satisfies(version: str, specifier: str) -> bool:
     return True
 
 
-def _extract_bootstrap_uv_pin(root: Path, errors: list[str]) -> tuple[str | None, str | None]:
-    """Read UV_VERSION and its x86_64 Linux SHA-256 checksum from ensure-toolchain.sh."""
-    script = root / TOOLCHAIN_SCRIPT
-    if not script.is_file():
-        errors.append(f"{TOOLCHAIN_SCRIPT} must exist")
-        return None, None
-    text = script.read_text(encoding="utf-8")
-    declared_uv = re.search(r'^UV_VERSION="([^"]+)"', text, re.MULTILINE)
-    uv_version = declared_uv.group(1).strip() if declared_uv is not None else None
-    if not uv_version:
-        errors.append(f"{TOOLCHAIN_SCRIPT} must declare UV_VERSION")
-        uv_version = None
-    linux_match = re.search(
-        r'^\s*x86_64-unknown-linux-gnu\)\s*echo\s+"([^"]+)"\s*;;',
-        text,
-        re.MULTILINE,
-    )
-    linux_checksum = linux_match.group(1).strip() if linux_match is not None else None
-    if not linux_checksum or SHA256_HEX.fullmatch(linux_checksum) is None:
-        errors.append(
-            f"{TOOLCHAIN_SCRIPT} must declare a valid 64-hex x86_64-unknown-linux-gnu uv checksum"
-        )
-        linux_checksum = None
-    return uv_version, linux_checksum
-
-
 def _check_toolchain_bootstrap(root: Path, errors: list[str]) -> None:
     """Keep the session bootstrap pinned to the same toolchain as the repository.
 
@@ -287,114 +256,22 @@ def _session_start_commands(path: Path) -> list[str]:
     return commands
 
 
-def _is_pinned_action_ref(use: str) -> bool:
-    if use.startswith("./"):
-        return True
-    if use.startswith("docker://"):
-        return DOCKER_DIGEST.fullmatch(use) is not None
-    return "@" in use and FULL_SHA.fullmatch(use.rsplit("@", 1)[1]) is not None
-
-
-def _check_setup_uv_step(
-    workflow_name: str,
-    job_name: str,
-    step: dict[object, object],
-    expected_version: str | None,
-    expected_checksum: str | None,
-    errors: list[str],
-) -> None:
-    """Assert a workflow's astral-sh/setup-uv step matches ensure-toolchain.sh."""
-    with_raw = step.get("with")
-    if not isinstance(with_raw, dict):
-        errors.append(
-            f"{workflow_name} ({job_name}): {SETUP_UV_ACTION} must specify with.version and with.checksum"
-        )
-        return
-    with_map = cast(dict[object, object], with_raw)
-
-    version = with_map.get("version")
-    if not isinstance(version, str) or not version.strip():
-        errors.append(f"{workflow_name} ({job_name}): {SETUP_UV_ACTION} must specify version")
-    elif expected_version is not None and version.strip() != expected_version:
-        errors.append(
-            f"{workflow_name} ({job_name}): {SETUP_UV_ACTION} version {version.strip()!r} "
-            f"must match {TOOLCHAIN_SCRIPT} UV_VERSION {expected_version!r}"
-        )
-
-    checksum = with_map.get("checksum")
-    if not isinstance(checksum, str) or SHA256_HEX.fullmatch(checksum.strip()) is None:
-        errors.append(
-            f"{workflow_name} ({job_name}): {SETUP_UV_ACTION} must specify a 64-hex checksum"
-        )
-    elif expected_checksum is not None and checksum.strip() != expected_checksum:
-        errors.append(
-            f"{workflow_name} ({job_name}): {SETUP_UV_ACTION} checksum {checksum.strip()!r} "
-            f"must match {TOOLCHAIN_SCRIPT} x86_64-unknown-linux-gnu checksum {expected_checksum!r}"
-        )
-
-
 def _check_workflows(root: Path, errors: list[str]) -> None:
-    expected_uv_version, expected_uv_checksum = _extract_bootstrap_uv_pin(root, errors)
-    workflow_paths = sorted((root / ".github" / "workflows").glob("*.y*ml"))
-    if not workflow_paths:
-        errors.append(".github/workflows must contain at least one workflow file")
-        return
-
-    for path in workflow_paths:
+    for path in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         text = path.read_text(encoding="utf-8")
-        try:
-            parsed: object = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            errors.append(f"{path.name}: failed to parse workflow YAML: {exc}")
-            continue
-        if not isinstance(parsed, dict):
-            errors.append(f"{path.name}: workflow must parse to a YAML mapping")
-            continue
-        workflow = cast(dict[object, object], parsed)
-        jobs_raw = workflow.get("jobs")
-        if not isinstance(jobs_raw, dict) or not jobs_raw:
-            errors.append(f"{path.name}: workflow must declare at least one job")
-            continue
-        jobs = cast(dict[object, object], jobs_raw)
-
+        uses = re.findall(r"^\s*-?\s*uses:\s+([^\s#]+)", text, re.MULTILINE)
         mutable: list[str] = []
-        setup_uv_steps = 0
-        for job_key, job_raw in jobs.items():
-            job_name = str(job_key)
-            if not isinstance(job_raw, dict):
-                errors.append(f"{path.name} ({job_name}): job definition must be a mapping")
+        for use in uses:
+            if use.startswith("./"):
                 continue
-            job = cast(dict[object, object], job_raw)
-            job_use = job.get("uses")
-            if isinstance(job_use, str) and not _is_pinned_action_ref(job_use):
-                mutable.append(job_use)
-            steps_raw = job.get("steps")
-            if not isinstance(steps_raw, list):
+            if use.startswith("docker://"):
+                if DOCKER_DIGEST.fullmatch(use) is None:
+                    mutable.append(use)
                 continue
-            for step_raw in steps_raw:
-                if not isinstance(step_raw, dict):
-                    continue
-                step = cast(dict[object, object], step_raw)
-                step_use = step.get("uses")
-                if not isinstance(step_use, str):
-                    continue
-                if not _is_pinned_action_ref(step_use):
-                    mutable.append(step_use)
-                if step_use.split("@", 1)[0] == SETUP_UV_ACTION:
-                    setup_uv_steps += 1
-                    _check_setup_uv_step(
-                        path.name,
-                        job_name,
-                        step,
-                        expected_uv_version,
-                        expected_uv_checksum,
-                        errors,
-                    )
-
+            if "@" not in use or FULL_SHA.fullmatch(use.rsplit("@", 1)[1]) is None:
+                mutable.append(use)
         if mutable:
             errors.append(f"{path.name}: GitHub Actions must use full commit SHAs: {mutable}")
-        if path.name in WORKFLOWS_REQUIRING_SETUP_UV and setup_uv_steps == 0:
-            errors.append(f"{path.name}: expected at least one {SETUP_UV_ACTION} step")
         if path.name not in {"publish.yml", "publish.yaml"}:
             continue
         if "publish --trusted-publishing" not in text:

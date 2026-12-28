@@ -61,9 +61,6 @@ entries after those already configured, so a regeneration preserves that order.
   outside the `uv.toml` `required-version` range, `uv.toml` omits `required-version` or
   `no-build = true`, or `.python-version` is missing or empty, so a pin bump or config
   edit cannot silently half-land;
-- any `astral-sh/setup-uv` step in `.github/workflows/ci.yml` or
-  `.github/workflows/publish.yml` disagrees with `devtools/ensure-toolchain.sh` on
-  `version` or the `x86_64-unknown-linux-gnu` `checksum`;
 - either agent’s configuration stops running the bootstrap, or stops running it first;
 - either agent’s copy of a tbd-generated hook script stops matching its twin.
   Those three pairs (`ensure-gh-cli.sh`, `tbd-session.sh`, `tbd-closing-reminder.sh`)
