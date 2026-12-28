@@ -388,7 +388,8 @@ npm safety settings, exact direct npm specifications, npm registry and integrity
 the uv cool-off, matching nvm and fnm versions, agreement between the toolchain
 bootstrap’s pins and their canonical files, both agents running that bootstrap first,
 each agent’s copy of a generated hook script matching its twin, full-SHA action
-references, and trusted publishing controls.
+references, and trusted publishing isolation (read-only verification and build separated
+from a checkout-free OIDC publish job).
 
 The configuration files own dependency versions, build behavior, lint and type ratchets,
 workflows, and documentation.
