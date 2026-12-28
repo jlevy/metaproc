@@ -2,6 +2,40 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+function isInsideRoot(root, target) {
+  const rel = path.relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/**
+ * Resolve a plugin asset path against a canonical plugin root and reject any lexical
+ * traversal or symlink that escapes outside that root.
+ */
+function resolveContainedPath(realPluginRoot, candidatePath, label) {
+  const lexical = path.resolve(realPluginRoot, candidatePath);
+  if (!isInsideRoot(realPluginRoot, lexical)) {
+    throw new Error(`${label}: path escapes plugin root ${realPluginRoot}`);
+  }
+  const realCandidate = fs.realpathSync(lexical);
+  if (!isInsideRoot(realPluginRoot, realCandidate)) {
+    throw new Error(`${label}: path escapes plugin root ${realPluginRoot}`);
+  }
+  return realCandidate;
+}
+
+/**
+ * Look up a plugin's manifest contract by its canonical real path, matching
+ * tests/plugin_manifest_contract.py (which keys contracts by Path.resolve()).
+ */
+function lookupManifestContract(manifestContracts, pluginRoot) {
+  const resolved = fs.realpathSync(pluginRoot);
+  const contract = manifestContracts[resolved];
+  if (!contract) {
+    throw new Error(`manifest contract missing for ${resolved}`);
+  }
+  return contract;
+}
+
 // Metabrowser ships some built-in plugins as ES modules and others as classic scripts.
 // The served page loads both with <script type="module"> / <script>; a shim that can only
 // run classic scripts silently drops the module ones, and the plugins that borrow from
@@ -20,9 +54,14 @@ function isEsm(source) {
  * `vm.SourceTextModule is not a constructor` if the flag is missing, because that error
  * names nothing a reader can act on.
  */
-async function evaluateModule(filepath, label, context) {
+async function evaluateModule(filepath, label, context, pluginRoot = path.dirname(filepath)) {
   if (typeof vm.SourceTextModule !== "function") {
     throw new Error(`cannot load ES module ${label}: run node with --experimental-vm-modules`);
+  }
+  const realPluginRoot = fs.realpathSync(pluginRoot);
+  const realEntry = fs.realpathSync(filepath);
+  if (!isInsideRoot(realPluginRoot, realEntry)) {
+    throw new Error(`${label}: path escapes plugin root ${realPluginRoot}`);
   }
   const cache = new Map();
 
@@ -43,12 +82,13 @@ async function evaluateModule(filepath, label, context) {
     return module;
   }
 
-  const entry = moduleFor(filepath);
+  const entry = moduleFor(realEntry);
   await entry.link((specifier, referencing) => {
     if (!specifier.startsWith(".")) {
       throw new Error(`${label}: unexpected bare import ${specifier}`);
     }
-    return moduleFor(path.resolve(path.dirname(referencing.identifier), specifier));
+    const target = path.resolve(path.dirname(referencing.identifier), specifier);
+    return moduleFor(resolveContainedPath(realPluginRoot, target, `${label} (${specifier})`));
   });
   await entry.evaluate();
 }
@@ -61,13 +101,15 @@ async function evaluateModule(filepath, label, context) {
  * `window.metabrowser`.
  */
 async function loadPluginScripts(pluginRoot, extraScripts, load, label, context) {
+  const realPluginRoot = fs.realpathSync(pluginRoot);
   for (const script of extraScripts) {
-    load(path.join(pluginRoot, script), `${label}/${script}`);
+    const scriptPath = resolveContainedPath(realPluginRoot, script, `${label}/${script}`);
+    load(scriptPath, `${label}/${script}`);
   }
-  const indexPath = path.join(pluginRoot, "index.js");
   const indexLabel = `${label}/index.js`;
+  const indexPath = resolveContainedPath(realPluginRoot, "index.js", indexLabel);
   if (context && isEsm(fs.readFileSync(indexPath, "utf-8"))) {
-    await evaluateModule(indexPath, indexLabel, context);
+    await evaluateModule(indexPath, indexLabel, context, realPluginRoot);
     return;
   }
   load(indexPath, indexLabel);
@@ -184,5 +226,7 @@ module.exports = {
   isEsm,
   loadPluginScripts,
   loadShell,
+  lookupManifestContract,
+  resolveContainedPath,
   shellScriptPath,
 };
