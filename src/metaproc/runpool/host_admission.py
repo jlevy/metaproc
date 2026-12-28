@@ -168,7 +168,8 @@ class HostAdmissionGate:
                 if remaining_s is None
                 else min(_LOCK_OP_TIMEOUT_S, max(0.0, remaining_s))
             )
-            lease = self._try_acquire_any_slot(
+            lease = await asyncio.to_thread(
+                self._try_acquire_any_slot,
                 label=label,
                 pool_id=pool_id,
                 metadata=metadata or {},
@@ -213,6 +214,10 @@ class HostAdmissionGate:
         except LockTimeoutError, LockLostError, OSError:
             log.warning("Failed to release host admission slot %s", lease.slot_dir, exc_info=True)
 
+    async def arelease(self, lease: HostAdmissionLease) -> None:
+        """Async wrapper around :meth:`release` that avoids blocking the event loop."""
+        await asyncio.to_thread(self.release, lease)
+
     def record_child(
         self,
         lease: HostAdmissionLease,
@@ -246,6 +251,23 @@ class HostAdmissionGate:
                 exc_info=True,
             )
 
+    async def arecord_child(
+        self,
+        lease: HostAdmissionLease,
+        *,
+        child_pid: int | None,
+        external_id: str | None,
+        backend: str,
+    ) -> None:
+        """Async wrapper around :meth:`record_child` that avoids blocking the event loop."""
+        await asyncio.to_thread(
+            self.record_child,
+            lease,
+            child_pid=child_pid,
+            external_id=external_id,
+            backend=backend,
+        )
+
     def _try_acquire_any_slot(
         self,
         *,
@@ -254,6 +276,7 @@ class HostAdmissionGate:
         metadata: dict[str, object],
         lock_timeout_s: float,
     ) -> HostAdmissionLease | None:
+        lease: HostAdmissionLease | None = None
         try:
             with xflock(self._lock_path, timeout=lock_timeout_s, make_parents=True):
                 slots = _read_slots_map(self._state_path)
@@ -291,7 +314,7 @@ class HostAdmissionGate:
                         "metadata": metadata,
                     }
                     _write_slots_map(self._state_path, self.namespace, slots)
-                    return HostAdmissionLease(
+                    lease = HostAdmissionLease(
                         namespace=self.namespace,
                         slot_id=slot_id,
                         slot_dir=self.namespace_dir / f"slot-{slot_id}",
@@ -300,12 +323,18 @@ class HostAdmissionGate:
                         limit=self.limit,
                         acquired_at=now_epoch,
                     )
-                return None
+                    break
+            return lease
         except LockTimeoutError:
             return None
-        except LockLostError as exc:
-            msg = f"Host admission lock lost while acquiring slot in {self.namespace!r}: {exc}"
-            raise OSError(msg) from exc
+        except (LockLostError, OSError) as exc:
+            if lease is not None:
+                # Best-effort token-bound rollback so fail-open callers do not leak a committed slot.
+                self.release(lease)
+            if isinstance(exc, LockLostError):
+                msg = f"Host admission lock lost while acquiring slot in {self.namespace!r}: {exc}"
+                raise OSError(msg) from exc
+            raise
 
 
 def list_host_admission_slots(
@@ -327,7 +356,8 @@ def list_host_admission_slots(
 
     try:
         slots = _read_slots_map(state_path)
-    except OSError:
+    except OSError as exc:
+        log.warning("Failed to read host admission state %s: %s", state_path, exc)
         return []
 
     now_epoch = time.time()
@@ -366,12 +396,14 @@ def list_host_admission_slots(
 
 
 def _probe_slot_states(payload: Mapping[str, object]) -> tuple[LivenessState, LivenessState]:
-    host = _str_or_none(payload.get("owner_host")) or current_owner_scope().host
+    host = _str_or_none(payload.get("owner_host"))
+    if host is None:
+        return "unknown", "unknown"
     boot_id = _str_or_none(payload.get("owner_boot_id"))
     pidns = _str_or_none(payload.get("owner_pidns"))
     owner_pid = _int_or_none(payload.get("owner_pid"))
-    owner_state = (
-        "dead"
+    owner_state: LivenessState = (
+        "unknown"
         if owner_pid is None
         else probe_owner_liveness(
             host=host,
@@ -383,10 +415,10 @@ def _probe_slot_states(payload: Mapping[str, object]) -> tuple[LivenessState, Li
         )
     )
     child_pid = _int_or_none(payload.get("child_pid"))
-    child_state: LivenessState = (
-        "dead"
-        if child_pid is None
-        else probe_owner_liveness(
+    if child_pid is None:
+        child_state: LivenessState = "unknown" if owner_state == "unknown" else "dead"
+    else:
+        child_state = probe_owner_liveness(
             host=host,
             pid=child_pid,
             boot_id=boot_id,
@@ -394,7 +426,6 @@ def _probe_slot_states(payload: Mapping[str, object]) -> tuple[LivenessState, Li
             create_time=_float_or_none(payload.get("child_create_time")),
             treat_prior_boot_as_dead=True,
         )
-    )
     return owner_state, child_state
 
 
@@ -406,7 +437,7 @@ def _is_slot_reclaimable(payload: Mapping[str, object], *, now_epoch: float) -> 
     # so a child spawned right before the crash is not double-booked.
     if _int_or_none(payload.get("child_pid")) is None:
         acquired_epoch = _float_or_none(payload.get("acquired_epoch"))
-        if acquired_epoch is not None and (now_epoch - acquired_epoch) < UNRECORDED_LEASE_GRACE_S:
+        if acquired_epoch is None or (now_epoch - acquired_epoch) < UNRECORDED_LEASE_GRACE_S:
             return False
     return True
 

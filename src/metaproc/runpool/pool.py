@@ -562,6 +562,7 @@ class RunPool:
         self._active: dict[int | str, _ActiveProcess] = {}  # keyed by pid or external_id
         self._pending_count = 0
         self._stopped_at: str | None = None
+        self._skip_status_write: bool = False
         self._code_tasks: set[asyncio.Task[object]] = set()
         self._active_code_count = 0
         self._pending_code_count = 0
@@ -1355,6 +1356,10 @@ class RunPool:
             exc.add_note(f"RunPool shutdown also failed: {cleanup_exc!r}")
             log.exception("RunPool shutdown failed while handling the caller's exception")
 
+    def suppress_status_writes(self) -> None:
+        """Stop updating runpool status files (used when the orchestrator lease is lost)."""
+        self._skip_status_write = True
+
     async def shutdown(self, timeout_s: float | None = None) -> None:
         """Graceful shutdown, or immediate shutdown during task cancellation."""
         if timeout_s is None:
@@ -1415,9 +1420,10 @@ class RunPool:
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._monitor_task
 
-            if not self._code_tasks and not self._submission_tasks:
-                self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
-            self._write_status()
+            if not self._skip_status_write:
+                if not self._code_tasks and not self._submission_tasks:
+                    self._stopped_at = datetime.now(UTC).isoformat(timespec="seconds")
+                self._write_status()
             try:
                 if self._event_logger is not None:
                     try:
@@ -1454,6 +1460,9 @@ class RunPool:
         pool_sem_acquired = False
         host_lease: HostAdmissionLease | None = None
         pending_removed = False
+        cancelled = False
+        failed_exc: BaseException | None = None
+        result: ProcessResult | None = None
         try:
             if ext_sem is not None:
                 await ext_sem.acquire()
@@ -1476,28 +1485,30 @@ class RunPool:
                 admitted_at=admitted_at,
             )
         except asyncio.CancelledError:
-            if not future.done():
-                future.cancel()
+            cancelled = True
             raise
         except Exception as exc:
-            if not future.done():
-                future.set_exception(exc)
+            failed_exc = exc
             return
         except BaseException as exc:
-            if not future.done():
-                future.set_exception(exc)
+            failed_exc = exc
             raise
         finally:
             if not pending_removed:
                 self._pending_count = max(0, self._pending_count - 1)
-            self._release_host_slot(host_lease)
+            await self._release_host_slot(host_lease)
             if pool_sem_acquired:
                 self._semaphore.release()
             if ext_sem is not None and ext_sem_acquired:
                 ext_sem.release()
             self._write_status()
-        if not future.done():
-            future.set_result(result)
+            if not future.done():
+                if cancelled:
+                    future.cancel()
+                elif failed_exc is not None:
+                    future.set_exception(failed_exc)
+                elif result is not None:
+                    future.set_result(result)
 
     async def _launch_and_monitor(
         self,
@@ -1547,7 +1558,7 @@ class RunPool:
         # as poll failures. Admission must remain held until the child is reaped.
         try:
             if self._host_admission is not None and host_lease is not None:
-                self._host_admission.record_child(
+                await self._host_admission.arecord_child(
                     host_lease,
                     child_pid=handle.pid,
                     external_id=handle.external_id,
@@ -1675,15 +1686,28 @@ class RunPool:
                 )
         except BaseException:
             # The caller cannot release a lease that has not been returned yet.
-            self._host_admission.release(lease)
+            await self._release_host_slot_unlogged(lease)
             raise
         return lease
 
-    def _release_host_slot(self, lease: HostAdmissionLease | None) -> None:
+    async def _release_host_slot_unlogged(self, lease: HostAdmissionLease) -> None:
+        """Release a host slot off the event loop, draining through cancellation."""
+        if self._host_admission is None:
+            return
+        task = asyncio.ensure_future(self._host_admission.arelease(lease))
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        with contextlib.suppress(BaseException):
+            task.result()
+
+    async def _release_host_slot(self, lease: HostAdmissionLease | None) -> None:
         """Release host-wide launch admission when configured."""
         if self._host_admission is None or lease is None:
             return
-        self._host_admission.release(lease)
+        await self._release_host_slot_unlogged(lease)
         if self._event_logger is not None:
             try:
                 self._event_logger.host_slot_released(
@@ -2574,7 +2598,7 @@ class RunPool:
 
     def _write_status(self) -> None:
         """Write current status to the YAML file (if configured)."""
-        if self._status_path is None:
+        if self._status_path is None or self._skip_status_write:
             return
         try:
             status = self._build_status()

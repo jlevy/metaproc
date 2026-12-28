@@ -53,10 +53,7 @@ def _read_boot_id() -> str | None:
                 return value
         except OSError, subprocess.SubprocessError:
             pass
-    try:
-        return f"boottime-{int(psutil.boot_time())}"
-    except Exception:  # noqa: BLE001
-        return None
+    return None
 
 
 def _read_pidns() -> str | None:

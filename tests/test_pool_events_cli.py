@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from metaproc import paths as paths_mod
 from metaproc.cli import app
+from metaproc.io.process_liveness import current_owner_scope
 from metaproc.runpool.status import (
     ControllerStatus,
     ScaleOverride,
@@ -222,6 +223,7 @@ def test_pool_host_slots_lists_disk_backed_leases(tmp_path: Path) -> None:
                         "token": "tok-0",
                         "label": "ticker=TEST",
                         "pool_id": "pool-test",
+                        "owner_host": current_owner_scope().host,
                         "owner_pid": current_pid,
                         "owner_create_time": psutil.Process(current_pid).create_time(),
                         "child_pid": None,

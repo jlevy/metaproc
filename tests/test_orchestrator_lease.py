@@ -374,3 +374,80 @@ class TestLeaseHeartbeat:
         ):
             assert hb.lost_event.wait(timeout=2.0) is True
         assert reasons and "NFS EIO" in reasons[0]
+
+    def test_acquire_lease_fails_closed_on_unreadable_lease_file(self, tmp_path: Path) -> None:
+        path = acquire_lease(tmp_path)
+        with (
+            patch(
+                "metaproc.io.orchestrator_lease.read_yaml_file",
+                side_effect=OSError("transient NFS EIO"),
+            ),
+            pytest.raises(CLIError, match="Cannot read existing orchestrator lease"),
+        ):
+            acquire_lease(tmp_path)
+        assert path.exists()
+
+    def test_heartbeat_retries_transient_read_error_before_aborting(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        calls = {"n": 0}
+        real_read = read_yaml_file
+
+        def flaky_read(p: Path) -> object:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("single transient NFS blip")
+            return real_read(p)
+
+        reasons: list[str] = []
+        with (
+            patch("metaproc.io.orchestrator_lease.read_yaml_file", side_effect=flaky_read),
+            LeaseHeartbeat(
+                tmp_path,
+                interval=0.05,
+                stale_threshold_s=1.0,
+                on_lease_lost=reasons.append,
+            ) as hb,
+        ):
+            time.sleep(0.25)
+            assert hb.lost is False
+        assert not reasons
+        assert calls["n"] >= 2
+
+    def test_release_lease_skips_lock_when_token_already_forgotten(self, tmp_path: Path) -> None:
+        acquire_lease(tmp_path)
+        _reset_owned_lease_tokens_in_child()
+        with patch.object(
+            _LeaseWriteLock, "__enter__", side_effect=AssertionError("should not acquire lock")
+        ):
+            release_lease(tmp_path)
+
+    def test_remote_schema2_stat_error_fails_closed(self, tmp_path: Path) -> None:
+        state_dir = tmp_path / STATE_DIR
+        state_dir.mkdir(parents=True)
+        lease_path = state_dir / ORCHESTRATOR_LEASE_FILE
+        remote = {
+            "lease_schema": LEASE_SCHEMA_VERSION,
+            "owner_type": "local",
+            "owner_host": "other-host.invalid",
+            "owner_boot_id": "remote-boot",
+            "owner_pid": 12345,
+            "owner_token": "remote-tok",
+            "started_at": "2020-01-01T00:00:00",
+            "last_heartbeat_at": "2020-01-01T00:00:00",
+            "heartbeat_seq": 1,
+        }
+        with atomic_output_file(lease_path) as tmp:
+            Path(tmp).write_text(to_yaml_string(remote), encoding="utf-8")
+
+        real_stat = Path.stat
+
+        def failing_stat(self: Path, *args: object, **kwargs: object) -> object:
+            if self == lease_path:
+                raise OSError("ESTALE")
+            return real_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch.object(Path, "stat", failing_stat),
+            pytest.raises(CLIError, match="Another orchestrator holds the lease"),
+        ):
+            acquire_lease(tmp_path)

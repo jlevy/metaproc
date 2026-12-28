@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import psutil
 import pytest
@@ -299,3 +300,92 @@ def test_the_suite_never_uses_the_host_wide_slot_root() -> None:
     gate = HostAdmissionGate(root_dir=None, limit=1)
     assert gate.root_dir != Path.home() / ".metaproc" / "runpool" / "host-slots"
     assert list_host_admission_slots() == []
+
+
+def test_missing_owner_host_pid_or_epoch_fails_closed(tmp_path: Path) -> None:
+    root = tmp_path / "slots"
+    scope = current_owner_scope()
+    _write_slots(
+        root,
+        {
+            "0": {"schema": SLOTS_SCHEMA, "slot_id": 0, "token": "t0", "owner_pid": 999999999},
+            "1": {"schema": SLOTS_SCHEMA, "slot_id": 1, "token": "t1", "owner_host": scope.host},
+            "2": {
+                "schema": SLOTS_SCHEMA,
+                "slot_id": 2,
+                "token": "t2",
+                "owner_host": scope.host,
+                "owner_pid": 999999999,
+                "child_pid": None,
+            },
+        },
+    )
+    snapshots = list_host_admission_slots(root_dir=root)
+    assert [s.status for s in snapshots[:2]] == ["unknown", "unknown"]
+    gate = HostAdmissionGate(root_dir=root, limit=3, poll_interval_s=0.01, acquire_timeout_s=0.05)
+    with pytest.raises(TimeoutError):
+        asyncio.run(gate.acquire(label="new", pool_id="p"))
+
+
+def test_acquire_keeps_event_loop_responsive_while_lock_contended(tmp_path: Path) -> None:
+    from xflock import xflock  # noqa: PLC0415 -- test-only lock contention setup
+
+    root = tmp_path / "slots"
+    lock_path = root / "local-agents" / "slots.lock"
+    gate = HostAdmissionGate(root_dir=root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.2)
+
+    async def _run() -> int:
+        ticks = 0
+
+        async def ticker() -> None:
+            nonlocal ticks
+            for _ in range(5):
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        with xflock(lock_path, timeout=1.0, make_parents=True):
+            tick_task = asyncio.create_task(ticker())
+            with pytest.raises(TimeoutError):
+                await gate.acquire(label="blocked", pool_id="p")
+            await tick_task
+        return ticks
+
+    assert asyncio.run(_run()) == 5
+
+
+def test_lock_lost_during_acquire_rolls_back_committed_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager  # noqa: PLC0415 -- test-only monkeypatch
+
+    from xflock import LockLostError  # noqa: PLC0415 -- test-only monkeypatch
+    from xflock import xflock as real_xflock  # noqa: PLC0415 -- test-only monkeypatch
+
+    root = tmp_path / "slots"
+    calls = {"n": 0}
+
+    @contextmanager
+    def losing_xflock(path: Path, **kwargs: Any):
+        calls["n"] += 1
+        with real_xflock(path, **kwargs):
+            yield
+        if calls["n"] == 1:
+            raise LockLostError("lost on exit", lock_path=path, token="tok")
+
+    monkeypatch.setattr("metaproc.runpool.host_admission.xflock", losing_xflock)
+    gate = HostAdmissionGate(root_dir=root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5)
+    with pytest.raises(OSError, match="lock lost"):
+        asyncio.run(gate.acquire(label="first", pool_id="p"))
+    # Slot must have been rolled back via token-bound release, not leaked.
+    assert list_host_admission_slots(root_dir=root) == []
+
+
+def test_list_slots_warns_on_corrupt_state_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ns_dir = tmp_path / "slots" / "local-agents"
+    ns_dir.mkdir(parents=True)
+    (ns_dir / SLOTS_STATE_FILE).write_text("{corrupt", encoding="utf-8")
+    with caplog.at_level("WARNING", logger="metaproc.runpool.host_admission"):
+        assert list_host_admission_slots(root_dir=tmp_path / "slots") == []
+    assert any("Failed to read host admission state" in r.getMessage() for r in caplog.records)

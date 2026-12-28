@@ -21,7 +21,7 @@ from metaproc.runpool.backend import HealthMetrics, LaunchHandle, PreparedLaunch
 from metaproc.runpool.event_models import HostAdmissionDeniedEvent
 from metaproc.runpool.event_reader import read_runpool_events
 from metaproc.runpool.events import EventLogger
-from metaproc.runpool.host_admission import HostAdmissionGate
+from metaproc.runpool.host_admission import HostAdmissionGate, list_host_admission_slots
 from metaproc.runpool.mock_backend import MockBackend
 from metaproc.runpool.pool import (
     ProcessConfig,
@@ -1311,7 +1311,7 @@ class TestRunPool:
 
         asyncio.run(_run())
 
-        assert not list((tmp_path / "host-slots" / "local-agents").glob("slot-*"))
+        assert list_host_admission_slots(root_dir=tmp_path / "host-slots") == []
 
     def test_host_admission_events_are_logged(self, tmp_path: Path):
         async def _run():

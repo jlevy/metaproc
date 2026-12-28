@@ -19,6 +19,7 @@ import re
 import shlex
 import subprocess
 import textwrap
+import threading
 import time
 import traceback
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
@@ -498,10 +499,12 @@ class RunPoolOwner:
         self.lane_profiles = set() if code_only else {execution_profile}
         return self.pool
 
-    async def close(self) -> None:
+    async def close(self, *, immediate: bool = False, skip_status_write: bool = False) -> None:
         """Drain every submission before the parent run releases its lease."""
         if self.pool is not None:
-            await self.pool.shutdown()
+            if skip_status_write:
+                self.pool.suppress_status_writes()
+            await self.pool.shutdown(timeout_s=0.0 if immediate else None)
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -547,6 +550,7 @@ class RunExecutionContext(_PlanningProfiles):
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
     finish_pass_only: bool = False
+    lease_lost_event: threading.Event = dataclasses.field(default_factory=threading.Event)
 
     @classmethod
     def create(
@@ -640,9 +644,13 @@ class RunExecutionContext(_PlanningProfiles):
 
     async def aclose(self) -> None:
         """Drain the adaptive pool, then the run-owned synchronous executor."""
+        lease_lost = self.lease_lost_event.is_set()
         try:
             if self.run_pool_owner is not None:
-                await self.run_pool_owner.close()
+                await self.run_pool_owner.close(
+                    immediate=lease_lost,
+                    skip_status_write=lease_lost,
+                )
         finally:
             self.close()
 
@@ -6870,23 +6878,24 @@ async def _orchestrate(
                 ]
             )
         except asyncio.CancelledError:
-            for step_id in runnable:
-                if step_states[step_id].get("state") == "running":
-                    step_states[step_id] = {
-                        "state": "cancelled",
-                        "started_at": step_states[step_id].get("started_at"),
-                        "completed_at": _now_iso(),
-                    }
-            _write_process_status(
-                run_dir,
-                spec.name,
-                step_states,
-                started_at,
-                active_step_ids=active_ids,
-                selected_scope_step=status_selection,
-                selected_scope_steps=batch_paths,
-                selected_scope_mode=status_mode,
-            )
+            if not execution_context.lease_lost_event.is_set():
+                for step_id in runnable:
+                    if step_states[step_id].get("state") == "running":
+                        step_states[step_id] = {
+                            "state": "cancelled",
+                            "started_at": step_states[step_id].get("started_at"),
+                            "completed_at": _now_iso(),
+                        }
+                _write_process_status(
+                    run_dir,
+                    spec.name,
+                    step_states,
+                    started_at,
+                    active_step_ids=active_ids,
+                    selected_scope_step=status_selection,
+                    selected_scope_steps=batch_paths,
+                    selected_scope_mode=status_mode,
+                )
             raise
         events.level_complete(_level_idx, time.monotonic() - level_start_t)
 
@@ -7994,6 +8003,7 @@ def run_process_command(
 
     finalization_state = FinalizationState.COMPLETED
     terminal_error: BaseException | None = None
+    lease_lost_flag = False
     try:
         _publish_run_plan(
             run_dir,
@@ -8006,6 +8016,7 @@ def run_process_command(
         with ProcessEventLogger(paths_mod.process_events_log(run_dir)) as events:
 
             async def _run_local_process() -> None:
+                nonlocal lease_lost_flag
                 execution_context = RunExecutionContext.create(
                     backend_name=backend,
                     max_concurrency=max_concurrency,
@@ -8032,7 +8043,6 @@ def run_process_command(
                     profile_model_overrides=profile_model_overrides,
                 )
                 loop = asyncio.get_running_loop()
-                lease_lost_reasons: list[str] = []
                 orchestrate_task: asyncio.Task[None] | None = None
 
                 def _cancel_for_lease_loss() -> None:
@@ -8040,14 +8050,16 @@ def run_process_command(
                     if orchestrate_task is not None and not orchestrate_task.done():
                         orchestrate_task.cancel()
 
-                def _on_lease_lost(reason: str) -> None:
-                    lease_lost_reasons.append(reason)
+                def _on_lease_lost(_reason: str) -> None:
+                    execution_context.lease_lost_event.set()
                     with suppress(RuntimeError):
                         loop.call_soon_threadsafe(_cancel_for_lease_loss)
 
+                heartbeat = LeaseHeartbeat(run_dir, on_lease_lost=_on_lease_lost)
                 primary_error: BaseException | None = None
+                heartbeat.start()
                 try:
-                    with LeaseHeartbeat(run_dir, on_lease_lost=_on_lease_lost):
+                    try:
                         orchestrate_task = asyncio.create_task(
                             _orchestrate(
                                 spec=spec,
@@ -8064,38 +8076,44 @@ def run_process_command(
                                 events=events,
                             )
                         )
-                        try:
-                            await orchestrate_task
-                        except asyncio.CancelledError as exc:
+                        await orchestrate_task
+                    except BaseException as exc:
+                        primary_error = exc
+                        if isinstance(exc, asyncio.CancelledError):
                             execution_context.cancellation_event.set()
-                            if lease_lost_reasons:
-                                raise LeaseLostError(
-                                    f"Lost orchestrator lease for {run_dir}: "
-                                    f"{lease_lost_reasons[0]}"
-                                ) from exc
-                            raise
-                        if lease_lost_reasons:
-                            raise LeaseLostError(
-                                f"Lost orchestrator lease for {run_dir}: {lease_lost_reasons[0]}"
+                        raise
+                    finally:
+                        try:
+                            await execution_context.aclose()
+                        except BaseException as cleanup_exc:
+                            if primary_error is None:
+                                primary_error = cleanup_exc
+                                raise
+                            primary_error.add_note(
+                                f"run-owned execution cleanup also failed: {cleanup_exc!r}"
                             )
-                except BaseException as exc:
-                    primary_error = exc
-                    if isinstance(exc, asyncio.CancelledError):
-                        execution_context.cancellation_event.set()
+                            log.exception(
+                                "run-owned execution cleanup failed after process failure for %s",
+                                run_dir,
+                            )
+                except BaseException:
+                    heartbeat.stop()
+                    if heartbeat.lost:
+                        lease_lost_flag = True
+                        reason = heartbeat.lost_reason or "lease was displaced"
+                        if isinstance(primary_error, asyncio.CancelledError):
+                            raise LeaseLostError(
+                                f"Lost orchestrator lease for {run_dir}: {reason}"
+                            ) from primary_error
+                        if primary_error is not None:
+                            primary_error.add_note(f"orchestrator lease was also lost: {reason}")
                     raise
-                finally:
-                    try:
-                        await execution_context.aclose()
-                    except BaseException as cleanup_exc:
-                        if primary_error is None:
-                            raise
-                        primary_error.add_note(
-                            f"run-owned execution cleanup also failed: {cleanup_exc!r}"
-                        )
-                        log.exception(
-                            "run-owned execution cleanup failed after process failure for %s",
-                            run_dir,
-                        )
+                else:
+                    heartbeat.stop()
+                    if heartbeat.lost:
+                        lease_lost_flag = True
+                        reason = heartbeat.lost_reason or "lease was displaced"
+                        raise LeaseLostError(f"Lost orchestrator lease for {run_dir}: {reason}")
 
             asyncio.run(_run_local_process())
 
@@ -8128,7 +8146,7 @@ def run_process_command(
     finally:
         try:
             # A displaced orchestrator must not overwrite the new owner's live summaries.
-            if not isinstance(terminal_error, LeaseLostError):
+            if not lease_lost_flag and not isinstance(terminal_error, LeaseLostError):
                 try:
                     finalize_run_resources(
                         run_dir,
@@ -8154,7 +8172,8 @@ def run_process_command(
                         raise
                     log.exception("operations summary interrupted for %s", run_dir)
         finally:
-            release_lease(run_dir)
+            if not lease_lost_flag and not isinstance(terminal_error, LeaseLostError):
+                release_lease(run_dir)
 
     overall_elapsed = fmt_timedelta(time.monotonic() - overall_start)
     out.progress(f"\n=== Process '{spec.name}' completed ({overall_elapsed}) ===")

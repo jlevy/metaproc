@@ -166,6 +166,7 @@ def _is_remote_lease_stale(
     For schema-2 leases held inside ``_LeaseWriteLock``, compares ``lease_path``
     mtime against ``lock_path`` mtime so both timestamps come from the same
     filesystem clock (avoiding cross-host wall-clock skew in either direction).
+    Fails closed (not stale) if ``stat()`` fails on a schema-2 lease.
     Legacy schema-1 leases fall back to ISO ``last_heartbeat_at``.
     """
     schema_version = _parse_pid(lease.get("lease_schema")) or 1
@@ -181,7 +182,7 @@ def _is_remote_lease_stale(
                 return False
             return (time.time() - lease_mtime) > STALE_THRESHOLD_S
         except OSError:
-            pass
+            return False
     return _is_lease_stale(lease)
 
 
@@ -261,15 +262,28 @@ def _can_take_over(
     return False, "lease is live"
 
 
-def _read_yaml_mapping(path: Path) -> dict[str, object] | None:
+def _read_lease_mapping(path: Path) -> dict[str, object] | None:
+    """Read a lease YAML mapping, returning None only when absent.
+
+    Non-``FileNotFoundError`` I/O and parse failures propagate so callers fail
+    closed or retry instead of treating an unreadable lease as absent.
+    """
     try:
         raw = read_yaml_file(path)
     except FileNotFoundError:
         return None
+    if not isinstance(raw, dict):
+        msg = f"Invalid orchestrator lease mapping at {path}"
+        raise ValueError(msg)
+    return raw
+
+
+def _read_yaml_mapping(path: Path) -> dict[str, object] | None:
+    try:
+        return _read_lease_mapping(path)
     except Exception:
         log.debug("Could not read YAML mapping at %s", path, exc_info=True)
         return None
-    return raw if isinstance(raw, dict) else None
 
 
 class _LeaseWriteLock:
@@ -341,7 +355,16 @@ def acquire_lease(
     owner_token = secrets.token_hex(16)
 
     with _LeaseWriteLock(run_dir) as write_lock:
-        raw = _read_yaml_mapping(path)
+        try:
+            raw = _read_lease_mapping(path)
+        except Exception as exc:
+            if not force:
+                raise CLIError(
+                    f"Cannot read existing orchestrator lease {path}: {exc}. "
+                    f"Use --force to take over."
+                ) from exc
+            log.warning("Taking over unreadable lease %s (--force): %s", path, exc)
+            raw = None
         if raw is not None and not force:
             can_take, reason = _can_take_over(raw, lease_path=path, lock_path=write_lock.path)
             if not can_take:
@@ -384,12 +407,13 @@ def update_heartbeat(run_dir: Path, *, expected_token: str | None = None) -> boo
     """Update the heartbeat timestamp and sequence in the lease file.
 
     Returns ``True`` when the owned lease was updated, or ``False`` when the
-    lease file is missing or owned by another token.
+    lease file is missing or owned by another token. Transient I/O or parse
+    errors propagate so :class:`LeaseHeartbeat` can retry within its threshold.
     """
     path = _lease_path(run_dir)
     try:
         with _LeaseWriteLock(run_dir, make_parents=False):
-            raw = _read_yaml_mapping(path)
+            raw = _read_lease_mapping(path)
             if raw is None or not _owns_current_lease(path, raw, expected_token=expected_token):
                 return False
 
@@ -405,6 +429,8 @@ def update_heartbeat(run_dir: Path, *, expected_token: str | None = None) -> boo
 def release_lease(run_dir: Path) -> None:
     """Remove the lease file when the orchestrator finishes."""
     path = _lease_path(run_dir)
+    if not _owned_lease_token(path):
+        return
     try:
         with _LeaseWriteLock(run_dir, make_parents=False):
             raw = _read_yaml_mapping(path)
@@ -490,7 +516,9 @@ class LeaseHeartbeat:
 
     def _heartbeat_loop(self) -> None:
         last_ok = time.monotonic()
-        while not self._stop.wait(self._interval):
+        wait_s = self._interval
+        while not self._stop.wait(wait_s):
+            attempt_started = time.monotonic()
             try:
                 updated = update_heartbeat(self._run_dir, expected_token=self._owner_token)
             except LockLostError as exc:
@@ -498,9 +526,10 @@ class LeaseHeartbeat:
                 return
             except Exception as exc:  # noqa: BLE001
                 elapsed = time.monotonic() - last_ok
-                if elapsed >= self._stale_threshold_s:
+                remaining = self._stale_threshold_s - elapsed
+                if remaining <= 0:
                     self._signal_lease_lost(
-                        f"heartbeat failed for {elapsed:.0f}s (last error: {exc})"
+                        f"heartbeat failed for {elapsed:.1f}s (last error: {exc})"
                     )
                     return
                 log.warning(
@@ -508,6 +537,7 @@ class LeaseHeartbeat:
                     self._run_dir,
                     exc,
                 )
+                wait_s = min(self._interval, 5.0, remaining)
                 continue
 
             if not updated:
@@ -515,7 +545,8 @@ class LeaseHeartbeat:
                     "lease file was removed or taken over by another orchestrator"
                 )
                 return
-            last_ok = time.monotonic()
+            last_ok = attempt_started
+            wait_s = self._interval
 
     def __enter__(self) -> Self:
         self.start()
