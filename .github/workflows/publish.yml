@@ -9,7 +9,7 @@ env:
   # make uv.lock appear stale or alter dependency selection.
   UV_CONFIG_FILE: uv.toml
   # Supply-chain cool-off: only consider releases older than this, so the publish
-  # build never resolves packages too new to have been vetted. The uv 0.12 line
+  # build never resolves packages too new to have been vetted. The uv 0.13 line
   # required by uv.toml and pinned below accepts a relative duration directly. See
   # SUPPLY-CHAIN-SECURITY.md.
   UV_EXCLUDE_NEWER: "14 days"
@@ -35,9 +35,9 @@ jobs:
         # Pinned to a full commit SHA (see note in ci.yml).
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
-          version: "0.12.3"
+          version: "0.13.10"
           # uv-x86_64-unknown-linux-gnu.
-          checksum: "600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101"
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           # Release workflows do not restore or save shared caches, reducing
           # cache-poisoning exposure in this privileged OIDC job.
           enable-cache: false

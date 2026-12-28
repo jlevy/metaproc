@@ -21,6 +21,8 @@ DIRECT_DEPENDENCY_FIELDS = ("dependencies", "devDependencies", "optionalDependen
 EXACT_NPM_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 DOCKER_DIGEST = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-fA-F]{64}$")
+STRICT_DOTTED_VERSION = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
+SPECIFIER_CLAUSE = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9]+(?:\.[0-9]+)*)$")
 NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 SHA512_PREFIX = "sha512-"
 UV_COOL_OFF = "14 days"
@@ -101,6 +103,14 @@ def _check_uv(root: Path, errors: list[str]) -> None:
     config = tomllib.loads((root / "uv.toml").read_text(encoding="utf-8"))
     if config.get("exclude-newer") != UV_COOL_OFF:
         errors.append(f"uv.toml must set exclude-newer to {UV_COOL_OFF}")
+    required_version = config.get("required-version")
+    if not isinstance(required_version, str) or not required_version.strip():
+        errors.append("uv.toml must declare a nonempty required-version")
+    if config.get("no-build") is not True:
+        errors.append("uv.toml must set no-build to true")
+    python_version = root / ".python-version"
+    if not python_version.is_file() or not python_version.read_text(encoding="utf-8").strip():
+        errors.append(".python-version must exist and be nonempty")
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -115,17 +125,26 @@ def _satisfies(version: str, specifier: str) -> bool:
     The pin is deliberately allowed to sit anywhere inside the declared range rather
     than being forced to equal its floor: the range says which uv line the lockfile is
     valid for, while the pin selects the newest release in that line that has cleared
-    the cool-off. Supports the operators uv.toml actually uses.
+    the cool-off. Supports the operators uv.toml actually uses and fails closed on
+    malformed versions or specifiers.
     """
-    got = _version_key(version)
-    for clause in (part.strip() for part in specifier.split(",")):
-        if not clause:
-            continue
-        op_match = re.match(r"(>=|<=|==|!=|>|<)\s*(.+)", clause)
+    stripped_version = version.strip()
+    if STRICT_DOTTED_VERSION.fullmatch(stripped_version) is None:
+        return False
+    got = _version_key(stripped_version)
+    if not got:
+        return False
+    clauses = [part.strip() for part in specifier.split(",")]
+    if not clauses:
+        return False
+    for clause in clauses:
+        op_match = SPECIFIER_CLAUSE.fullmatch(clause)
         if op_match is None:
             return False
         op, want_text = op_match.group(1), op_match.group(2)
         want = _version_key(want_text)
+        if not want:
+            return False
         # Compare on equal length so "0.12.3" < "0.13" rather than the reverse.
         width = max(len(got), len(want))
         left = got + (0,) * (width - len(got))
@@ -168,11 +187,14 @@ def _check_toolchain_bootstrap(root: Path, errors: list[str]) -> None:
         )
 
     uv_config = tomllib.loads((root / "uv.toml").read_text(encoding="utf-8"))
-    uv_required = str(uv_config.get("required-version", "")).strip()
+    raw_uv_required = uv_config.get("required-version")
+    uv_required = raw_uv_required.strip() if isinstance(raw_uv_required, str) else ""
     declared_uv = re.search(r'^UV_VERSION="([^"]+)"', text, re.MULTILINE)
     if declared_uv is None:
         errors.append(f"{TOOLCHAIN_SCRIPT} must declare UV_VERSION")
-    elif uv_required and not _satisfies(declared_uv.group(1), uv_required):
+    elif not uv_required:
+        errors.append("uv.toml must declare a nonempty required-version")
+    elif not _satisfies(declared_uv.group(1), uv_required):
         errors.append(
             f"{TOOLCHAIN_SCRIPT} UV_VERSION {declared_uv.group(1)} must satisfy the "
             f"uv.toml required-version {uv_required} (update the pinned checksums too)"

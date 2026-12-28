@@ -37,7 +37,7 @@ export PATH="$HOME/.local/bin:$PATH"
 # against .node-version and UV_VERSION against the uv.toml required-version range, so a
 # bump that misses this file fails `make verify` instead of drifting.
 NODE_VERSION="24.19.0"
-UV_VERSION="0.12.3"
+UV_VERSION="0.13.10"
 
 node_checksum_for() {
     case "$1" in
@@ -51,10 +51,10 @@ node_checksum_for() {
 
 uv_checksum_for() {
     case "$1" in
-        x86_64-unknown-linux-gnu) echo "600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101" ;;
-        aarch64-unknown-linux-gnu) echo "bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2" ;;
-        x86_64-apple-darwin) echo "4c9f52262a14da336e4a42ed24992d12d0c956acde87619e4611d321dffa602b" ;;
-        aarch64-apple-darwin) echo "546f7f8a6c70ff13a3a9d2bc958db3427298cebf3e0cb756f9177133b7068843" ;;
+        x86_64-unknown-linux-gnu) echo "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c" ;;
+        aarch64-unknown-linux-gnu) echo "14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2" ;;
+        x86_64-apple-darwin) echo "153e03197588204c04fc4c81cc4bafbfa2480222a385e4ee36a87aeec0ae63b4" ;;
+        aarch64-apple-darwin) echo "e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d" ;;
         *) echo "" ;;
     esac
 }
@@ -81,15 +81,25 @@ sha256_of() {
 
 # Verify against the pinned checksum before anything is unpacked or executed.
 verify_or_die() {
-    local archive="$1" expected="$2" actual
+    local archive="$1" expected="$2" tmpdir="${3:-}" actual
+    if [ -z "$expected" ]; then
+        log "ERROR: missing expected checksum for $(basename "$archive")"
+        rm -rf "${tmpdir:-$archive}"
+        exit 1
+    fi
     actual="$(sha256_of "$archive")"
     if [ "$actual" != "$expected" ]; then
         log "ERROR: checksum mismatch for $(basename "$archive")"
         log "  expected $expected"
-        log "  actual   $actual"
-        rm -f "$archive"
+        log "  actual   ${actual:-<empty>}"
+        rm -rf "${tmpdir:-$archive}"
         exit 1
     fi
+}
+
+# True when $1 is an exact X.Y.Z release version (no prerelease or text tokens).
+is_exact_version() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 }
 
 # True when $1 is at least $2, comparing dotted versions numerically.
@@ -103,12 +113,17 @@ read_pin() {
     echo "$pin"
 }
 
-# uv.toml carries a specifier set (">=0.12.0,<0.13"); take the >= clause as the floor
-# to accept. The pinned UV_VERSION above sits inside that range rather than on its
-# floor, so read the floor here instead of assuming the two are the same.
-uv_required_floor() {
-    sed -n 's/^required-version[[:space:]]*=[[:space:]]*"[^0-9]*\([0-9][0-9.]*\).*/\1/p' \
-        "$ROOT/uv.toml" | head -n1
+# True when exact X.Y.Z version $1 satisfies uv.toml's required-version range
+# (e.g. ">=0.13.10,<0.14"). Fails closed on non-numeric or prerelease versions.
+uv_satisfies_range() {
+    local have="$1" spec floor ceil
+    is_exact_version "$have" || return 1
+    spec=""
+    [ -f "$ROOT/uv.toml" ] && spec="$(sed -n 's/^[[:space:]]*required-version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/uv.toml" | head -n1)"
+    floor="$(printf '%s' "$spec" | sed -n 's/.*>=[[:space:]]*\([0-9][0-9.]*\).*/\1/p')"
+    ceil="$(printf '%s' "$spec" | sed -n 's/.*<[[:space:]]*\([0-9][0-9.]*\).*/\1/p')"
+    version_at_least "$have" "${floor:-$UV_VERSION}" || return 1
+    [ -z "$ceil" ] || ! version_at_least "$have" "$ceil"
 }
 
 detect_platform() {
@@ -134,11 +149,11 @@ ensure_node() {
         have_major="${have%%.*}"
         # package.json pairs the pin with an `engines` ceiling of the next major
         # (`>=24.18.0 <25`), and engine-strict makes `npm ci` enforce it.
-        if [ "$have_major" = "$want_major" ] && version_at_least "$have" "$want"; then
+        if is_exact_version "$have" && [ "$have_major" = "$want_major" ] && version_at_least "$have" "$want"; then
             log "Node ${have} satisfies the ${want} pin."
             return 0
         fi
-        log "Node ${have} does not satisfy the ${want} pin; installing pinned Node."
+        log "Node ${have:-unknown} does not satisfy the ${want} pin; installing pinned Node."
     else
         log "Node not found; installing pinned v${want}."
     fi
@@ -156,12 +171,12 @@ ensure_node() {
     url="https://nodejs.org/dist/v${want}/${asset}"
     tmp="$(mktemp -d)"
     log "Downloading ${url}"
-    if ! curl -fsSL --connect-timeout 20 -o "${tmp}/${asset}" "$url"; then
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 120 -o "${tmp}/${asset}" "$url"; then
         rm -rf "$tmp"
         warn_skip "could not download Node v${want}"
         return 0
     fi
-    verify_or_die "${tmp}/${asset}" "$expected"
+    verify_or_die "${tmp}/${asset}" "$expected" "$tmp"
     log "Checksum verified for ${asset}"
 
     dest="$HOME/.local/lib/nodejs"
@@ -191,18 +206,14 @@ ensure_node() {
 }
 
 ensure_uv() {
-    local floor
-    floor="$(uv_required_floor)"
-    floor="${floor:-$UV_VERSION}"
-
     if command -v uv &> /dev/null; then
         local have
         have="$(uv --version 2>/dev/null | awk '{print $2}')"
-        if [ -n "$have" ] && version_at_least "$have" "$floor"; then
-            log "uv ${have} satisfies the >=${floor} requirement."
+        if [ -n "$have" ] && uv_satisfies_range "$have"; then
+            log "uv ${have} satisfies the uv.toml requirement."
             return 0
         fi
-        log "uv ${have:-unknown} is below the >=${floor} requirement; installing pinned uv."
+        log "uv ${have:-unknown} does not satisfy the uv.toml requirement; installing pinned uv."
     else
         log "uv not found; installing pinned v${UV_VERSION}."
     fi
@@ -229,12 +240,12 @@ ensure_uv() {
     url="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${asset}"
     tmp="$(mktemp -d)"
     log "Downloading ${url}"
-    if ! curl -fsSL --connect-timeout 20 -o "${tmp}/${asset}" "$url"; then
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 20 --max-time 120 -o "${tmp}/${asset}" "$url"; then
         rm -rf "$tmp"
         warn_skip "could not download uv v${UV_VERSION}"
         return 0
     fi
-    verify_or_die "${tmp}/${asset}" "$expected"
+    verify_or_die "${tmp}/${asset}" "$expected" "$tmp"
     log "Checksum verified for ${asset}"
 
     tar -xzf "${tmp}/${asset}" -C "$tmp"

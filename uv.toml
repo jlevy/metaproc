@@ -1,7 +1,10 @@
 # Keep resolution-affecting settings project-owned. The Makefile and CI select this
 # file explicitly so user- or system-level uv settings cannot make uv.lock nonportable.
-required-version = ">=0.12.0,<0.13"
+required-version = ">=0.13.10,<0.14"
 exclude-newer = "14 days"
+# Refuse third-party PyPI source-distribution builds so missing wheels fail closed
+# instead of executing unreviewed build-time code.
+no-build = true
 
 [exclude-newer-package]
 flowmark-rs = "2026-07-16T00:00:00Z"
