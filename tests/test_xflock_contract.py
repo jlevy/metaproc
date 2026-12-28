@@ -11,7 +11,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from xflock import LockLostError, LockTimeoutError, acquire_xflock, release_xflock, xflock
+from xflock import (
+    LockLostError,
+    LockTimeoutError,
+    acquire_xflock,
+    inspect_xflock,
+    release_xflock,
+    xflock,
+)
 
 from metaproc.logutil.resource_events import ResourceEventLogger, read_events
 from metaproc.models.resources import HierarchyRef, SourceRef, UsageEvent
@@ -34,13 +41,15 @@ def spawn_crashed_xflock_holder(lock_path: Path) -> None:
 
 def test_xflock_acquire_release_and_contention(tmp_path: Path) -> None:
     lock_path = tmp_path / "demo.lock"
+    assert inspect_xflock(lock_path).status == "unlocked"
     with xflock(lock_path, timeout=1.0) as lease:
-        assert lock_path.is_dir()
-        assert lease.token
+        info = inspect_xflock(lock_path)
+        assert info.status == "locked"
+        assert info.token == lease.token
         with pytest.raises(LockTimeoutError) as exc_info:
             acquire_xflock(lock_path, timeout=0.0)
         assert exc_info.value.holder_state == "running"
-    assert not lock_path.exists()
+    assert inspect_xflock(lock_path).status == "unlocked"
 
 
 def test_xflock_reclaims_crashed_local_holder(tmp_path: Path) -> None:
@@ -62,14 +71,39 @@ def test_xflock_fails_closed_on_unowned_lock_dir(tmp_path: Path) -> None:
     assert exc_info.value.holder_state == "invalid"
 
 
-def test_xflock_dotfile_lock_uses_double_dot_locktmp(tmp_path: Path) -> None:
+def test_xflock_dotfile_lock_uses_single_dot_locktmp(tmp_path: Path) -> None:
     lock_path = tmp_path / ".settings.lock"
     with xflock(lock_path, timeout=1.0):
         assert lock_path.is_dir()
     assert not lock_path.exists()
-    sidecar = tmp_path / "..settings.lock.locktmp"
+    assert not (tmp_path / "..settings.lock.locktmp").exists()
+    sidecar = tmp_path / ".settings.lock.locktmp"
     if sidecar.exists():
         assert list(sidecar.iterdir()) == []
+
+
+def test_xflock_cli_inspect_and_release(tmp_path: Path) -> None:
+    lock_path = tmp_path / "cli.lock"
+    lease = acquire_xflock(lock_path, timeout=1.0)
+    cli = [sys.executable, "-P", "-m", "xflock"]
+    inspected = subprocess.run(
+        [*cli, "inspect", "--json", "--", str(lock_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    assert json.loads(inspected.stdout)["token"] == lease.token
+
+    released = subprocess.run(
+        [*cli, "release", "--json", "--token", lease.token, "--", str(lock_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    assert json.loads(released.stdout)["released"] is True
+    assert not lock_path.exists()
 
 
 def test_release_xflock_is_token_bound_and_detects_lock_loss(tmp_path: Path) -> None:

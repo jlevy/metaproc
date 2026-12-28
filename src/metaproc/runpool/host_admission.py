@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import cast
 
 from strif import atomic_write_text
-from xflock import LockLostError, LockTimeoutError, xflock
+from xflock import (
+    ForeignEntriesLeftoverError,
+    LockLostError,
+    LockTimeoutError,
+    XfLockError,
+    xflock,
+)
 
 from metaproc.io.process_liveness import (
     LivenessState,
@@ -239,7 +245,7 @@ class HostAdmissionGate:
                 _write_slots_map(self._state_path, self.namespace, slots)
         except FileNotFoundError:
             return
-        except LockTimeoutError, LockLostError, OSError:
+        except XfLockError, OSError:
             log.warning("Failed to release host admission slot %s", lease.slot_dir, exc_info=True)
 
     async def arelease(self, lease: HostAdmissionLease) -> None:
@@ -271,7 +277,7 @@ class HostAdmissionGate:
                 _write_slots_map(self._state_path, self.namespace, slots)
         except FileNotFoundError:
             return
-        except LockTimeoutError, LockLostError, OSError:
+        except XfLockError, OSError:
             log.warning(
                 "Failed to record child PID %s on host admission slot %s",
                 child_pid,
@@ -360,12 +366,23 @@ class HostAdmissionGate:
             return lease
         except LockTimeoutError:
             return None
-        except (LockLostError, OSError) as exc:
+        except ForeignEntriesLeftoverError as exc:
+            log.warning(
+                "Host admission lock %s released with foreign entries remaining (%s); "
+                "remove them before the next slot operation",
+                self._lock_path,
+                ", ".join(exc.entries),
+            )
+            return lease
+        except (XfLockError, OSError) as exc:
             if lease is not None:
                 # Best-effort token-bound rollback so fail-open callers do not leak a committed slot.
                 self.release(lease)
-            if isinstance(exc, LockLostError):
-                msg = f"Host admission lock lost while acquiring slot in {self.namespace!r}: {exc}"
+            if isinstance(exc, XfLockError):
+                kind = "lost" if isinstance(exc, LockLostError) else "error"
+                msg = (
+                    f"Host admission lock {kind} while acquiring slot in {self.namespace!r}: {exc}"
+                )
                 raise OSError(msg) from exc
             raise
 

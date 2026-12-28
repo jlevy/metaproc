@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.14, <4.0"
 
 [options]
@@ -12,7 +12,7 @@ frontmatter-format = "2026-10-26T06:27:00Z"
 kpress = "2026-08-31T00:55:00Z"
 metabrowser = "2026-09-01T21:49:00Z"
 softschema = "2026-10-26T06:55:00Z"
-xflock = "2026-12-27T21:32:00Z"
+xflock = "2026-12-28T15:08:00Z"
 
 [[package]]
 name = "annotated-doc"
@@ -1029,7 +1029,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.24.1" },
     { name = "uvicorn", marker = "extra == 'browser'", specifier = ">=0.44.0" },
     { name = "watchfiles", marker = "extra == 'browser'", specifier = ">=1.1.1" },
-    { name = "xflock", specifier = ">=0.1.1" },
+    { name = "xflock", specifier = ">=0.2.0" },
 ]
 provides-extras = ["browser", "gcp", "gcp-batch"]
 
@@ -1758,9 +1758,9 @@ wheels = [
 
 [[package]]
 name = "xflock"
-version = "0.1.1"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/3b/dd/c5fc520530c5c2246ff60b435b6940a924aa746d9c973f917865d6f3f631/xflock-0.1.1.tar.gz", hash = "sha256:13203a7e9b531270170588f8cdb393c08f724b40c1b22759041f6a81ace44dd9", size = 149101, upload-time = "2026-12-27T21:31:31.636Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ad/3c/b30e7101741fe34ce0a2cbdf698fc4b1170b8efab78dbe9e3e3cae3e000a/xflock-0.2.0.tar.gz", hash = "sha256:d9128b25c2b80e3095ec6f4f7c9f349b75650ac7ae7d1baf7f5623579ed2029e", size = 171622, upload-time = "2026-12-28T15:06:27.109Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/8a/ea3c8baa6126f216adcf1b86557a856d27fb6a3dd54a4343f2067dbf3f0f/xflock-0.1.1-py3-none-any.whl", hash = "sha256:c2cb7bf2ed97d8cf3f4687ca49bdeeb560df9850ce164fe95df4e531616d836e", size = 53319, upload-time = "2026-12-27T21:31:30.462Z" },
+    { url = "https://files.pythonhosted.org/packages/70/f1/018f253ba09f290262fcb57f16f3bd670a68fc896887c522592165776b8e/xflock-0.2.0-py3-none-any.whl", hash = "sha256:9ebf4bfe893dc882ced56ef896692893636a5806986bea04a45e714b3b831d85", size = 67087, upload-time = "2026-12-28T15:06:26.311Z" },
 ]

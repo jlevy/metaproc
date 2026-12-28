@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
-import errno
+import contextlib
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import psutil
 import pytest
 from strif import atomic_output_file
-from xflock import ForeignEntriesLeftoverError, LockLostError, acquire_xflock, release_xflock
+from xflock import (
+    ForeignEntriesLeftoverError,
+    LockLostError,
+    acquire_xflock,
+    inspect_xflock,
+    release_xflock,
+    xflock,
+)
 
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
@@ -21,7 +29,7 @@ from metaproc.io.orchestrator_lease import (
     LEASE_SCHEMA_VERSION,
     LeaseHeartbeat,
     _lease_lock_path,
-    _LeaseWriteLock,
+    _lease_write_lock,
     _now_iso,
     _reset_owned_lease_tokens_in_child,
     acquire_lease,
@@ -110,9 +118,10 @@ class TestAcquireLease:
     def test_lease_write_lock_uses_xflock_directory(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
 
-        with _LeaseWriteLock(tmp_path):
-            assert lock_path.is_dir()
-            assert list(lock_path.glob("owner-*.json"))
+        with _lease_write_lock(tmp_path):
+            info = inspect_xflock(lock_path)
+            assert info.status == "locked"
+            assert info.token is not None
 
         assert not lock_path.exists()
 
@@ -122,11 +131,10 @@ class TestAcquireLease:
         lock_path = _lease_lock_path(tmp_path)
 
         with pytest.raises(LockLostError):
-            with _LeaseWriteLock(tmp_path):
-                owner_files = list(lock_path.glob("owner-*.json"))
-                assert len(owner_files) == 1
-                token = owner_files[0].stem.removeprefix("owner-")
-                assert release_xflock(lock_path, token=token) is True
+            with _lease_write_lock(tmp_path):
+                info = inspect_xflock(lock_path)
+                assert info.token is not None
+                assert release_xflock(lock_path, token=info.token) is True
 
         assert not lock_path.exists()
 
@@ -139,7 +147,7 @@ class TestAcquireLease:
         )
         assert lock_path.is_dir()
 
-        with _LeaseWriteLock(tmp_path):
+        with _lease_write_lock(tmp_path):
             assert lock_path.is_dir()
 
         assert not lock_path.exists()
@@ -158,7 +166,7 @@ class TestAcquireLease:
                 patch("metaproc.io.orchestrator_lease.LEASE_LOCK_RETRY_S", 0.0),
                 pytest.raises(CLIError, match="Timed out waiting for lease lock") as exc_info,
             ):
-                with _LeaseWriteLock(tmp_path):
+                with _lease_write_lock(tmp_path):
                     pass
             assert lease.token in str(exc_info.value)
 
@@ -223,16 +231,23 @@ class TestReleaseLease:
         assert path.exists()
 
     def test_release_and_clear_tolerate_foreign_entries_leftover(self, tmp_path: Path) -> None:
-        path = acquire_lease(tmp_path)
         err = ForeignEntriesLeftoverError(
-            errno.ENOTEMPTY, "leftover", lock_path=_lease_lock_path(tmp_path), entries=("x",)
+            "leftover", lock_path=_lease_lock_path(tmp_path), token="tok", entries=("x",)
         )
-        with patch.object(_LeaseWriteLock, "__exit__", side_effect=err):
+
+        @contextlib.contextmanager
+        def dirty_xflock(p: Path, **kwargs: Any):
+            with xflock(p, **kwargs):
+                yield
+            raise err
+
+        path = acquire_lease(tmp_path)
+        with patch("metaproc.io.orchestrator_lease.xflock", side_effect=dirty_xflock):
             release_lease(tmp_path)
         assert not path.exists()
 
         path = acquire_lease(tmp_path)
-        with patch.object(_LeaseWriteLock, "__exit__", side_effect=err):
+        with patch("metaproc.io.orchestrator_lease.xflock", side_effect=dirty_xflock):
             assert clear_orchestrator_lease(tmp_path) is True
         assert not path.exists()
 
@@ -416,8 +431,9 @@ class TestLeaseHeartbeat:
     def test_release_lease_skips_lock_when_token_already_forgotten(self, tmp_path: Path) -> None:
         acquire_lease(tmp_path)
         _reset_owned_lease_tokens_in_child()
-        with patch.object(
-            _LeaseWriteLock, "__enter__", side_effect=AssertionError("should not acquire lock")
+        with patch(
+            "metaproc.io.orchestrator_lease.xflock",
+            side_effect=AssertionError("should not acquire lock"),
         ):
             release_lease(tmp_path)
 

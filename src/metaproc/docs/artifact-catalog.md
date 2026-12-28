@@ -68,8 +68,8 @@ makes the destination briefly absent and several of these are polled continuousl
 
 Directory locks (`*.lock/`) managed by `xflock` are transient while mutations are in
 flight (for example `orchestrator-lease.lock/`, `.overrides.lock/`, `.claim.lock/`, and
-`.metaproc-settings.lock/`); their sibling staging directories (`.<name>.locktmp/`)
-remain empty beside the lock path after release.
+`.metaproc-settings.lock/`); their sibling staging directories (`.<name>.locktmp/`, or
+`<name>.locktmp/` for dotfile locks) remain empty beside the lock path after release.
 
 ## Stream artifacts (JSONL)
 

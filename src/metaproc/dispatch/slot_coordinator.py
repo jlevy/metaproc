@@ -39,7 +39,6 @@ import hashlib
 import logging
 import os
 import random
-import re
 import shutil
 import stat
 import tempfile
@@ -50,7 +49,14 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from strif import atomic_output_file
-from xflock import ForeignEntriesLeftoverError, LockTimeoutError, XfLock, acquire_xflock
+from xflock import (
+    ForeignEntriesLeftoverError,
+    LockTimeoutError,
+    XfLock,
+    XfLockError,
+    acquire_xflock,
+    is_valid_lock_name,
+)
 
 from metaproc.adapters.base import (
     AuthCapableCliAdapter,
@@ -195,39 +201,23 @@ def vehicle_b_lock_dir() -> Path:
     return Path.home() / ".metaproc" / "auth-pool" / "locks"
 
 
-_WINDOWS_RESERVED_NAME_RE = re.compile(
-    r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE
-)
-
-
-def _is_valid_xflock_stem(stem: str) -> bool:
-    """True when ``f"{stem}.lock"`` satisfies xflock's cross-platform lock-name rules."""
-    if not (0 < len(stem) <= 64) or not stem.isascii():
-        return False
-    if stem.startswith(("-", ".")) or stem.endswith("."):
-        return False
-    if not all(c.isalnum() or c in "-_." for c in stem):
-        return False
-    return _WINDOWS_RESERVED_NAME_RE.match(stem) is None
-
-
 def vehicle_b_label_lock_path(adapter: str, label: str) -> Path:
     """Resolve the per-label lock path for a Vehicle B label.
 
     Stable across attempts so parallel dispatches against the same label
     serialize through the same xflock mutex, sanitized to satisfy xflock's
-    cross-platform filename rules (ASCII, no leading ``-``/``.``, no trailing
-    ``.``, and no Windows reserved device stems).
+    cross-platform filename rules.
     """
     safe_label = _safe_path_segment(label)
-    if not _is_valid_xflock_stem(safe_label):
+    candidate = f"{safe_label}.lock"
+    if not is_valid_lock_name(candidate):
         digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:12]
         prefix = "".join(c for c in label[:16] if c.isascii() and (c.isalnum() or c in "_-"))
         prefix = prefix.lstrip("-") or "x"
-        if _WINDOWS_RESERVED_NAME_RE.match(prefix):
-            prefix = f"lbl-{prefix}"
-        safe_label = f"{prefix}-{digest}"
-    return vehicle_b_lock_dir() / _safe_path_segment(adapter) / f"{safe_label}.lock"
+        candidate = f"{prefix}-{digest}.lock"
+        if not is_valid_lock_name(candidate):
+            candidate = f"lbl-{digest}.lock"
+    return vehicle_b_lock_dir() / _safe_path_segment(adapter) / candidate
 
 
 def _vehicle_b_lock_timeout_s() -> float:
@@ -303,7 +293,7 @@ def _release_vehicle_b_label_lock(lock_lease: XfLock) -> None:
             ", ".join(exc.entries),
         )
         return
-    except OSError, RuntimeError:
+    except XfLockError, OSError:
         log.warning(
             "V-B safe-mode: failed to release per-label lock %s (token %s)",
             lock_lease.lock_path,

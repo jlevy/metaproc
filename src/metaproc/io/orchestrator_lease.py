@@ -22,15 +22,14 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
 from pathlib import Path
-from types import TracebackType
 from typing import Self
 
 from frontmatter_format import read_yaml_file, to_yaml_string
 from strif import atomic_write_text
-from xflock import ForeignEntriesLeftoverError, LockLostError, LockTimeoutError, xflock
+from xflock import LockLostError, LockTimeoutError, XfLockError, xflock
 
 from metaproc.errors import CLIError
 from metaproc.io.process_liveness import (
@@ -163,7 +162,7 @@ def _is_remote_lease_stale(
 ) -> bool:
     """Determine staleness for a lease whose owner cannot be probed locally.
 
-    For schema-2 leases held inside ``_LeaseWriteLock``, compares ``lease_path``
+    For schema-2 leases held inside ``_lease_write_lock``, compares ``lease_path``
     mtime against ``lock_path`` mtime so both timestamps come from the same
     filesystem clock (avoiding cross-host wall-clock skew in either direction).
     Fails closed (not stale) if ``stat()`` fails on a schema-2 lease.
@@ -220,7 +219,7 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
     path = _lease_path(run_dir)
     removed = False
     try:
-        with _LeaseWriteLock(run_dir, make_parents=False):
+        with _lease_write_lock(run_dir, make_parents=False):
             raw = _read_yaml_mapping(path)
             if raw is None:
                 return False
@@ -230,7 +229,7 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
             removed = True
     except FileNotFoundError:
         return False
-    except LockLostError, ForeignEntriesLeftoverError, OSError:
+    except XfLockError, OSError:
         log.warning(
             "Orchestrator lease write lock %s failed during lease clear",
             _lease_lock_path(run_dir),
@@ -286,49 +285,21 @@ def _read_yaml_mapping(path: Path) -> dict[str, object] | None:
         return None
 
 
-class _LeaseWriteLock:
+@contextlib.contextmanager
+def _lease_write_lock(run_dir: Path, *, make_parents: bool = True) -> Generator[Path]:
     """Serialize lease mutations across hosts using an xflock directory lock."""
-
-    def __init__(self, run_dir: Path, *, make_parents: bool = True) -> None:
-        self._path = _lease_lock_path(run_dir)
-        self._make_parents = make_parents
-        self._stack: contextlib.ExitStack | None = None
-
-    @property
-    def path(self) -> Path:
-        return self._path
-
-    def __enter__(self) -> Self:
-        stack = contextlib.ExitStack()
-        try:
-            stack.enter_context(
-                xflock(
-                    self._path,
-                    timeout=LEASE_LOCK_TIMEOUT_S,
-                    poll_interval=LEASE_LOCK_RETRY_S,
-                    make_parents=self._make_parents,
-                )
-            )
-        except LockTimeoutError as exc:
-            stack.close()
-            msg = f"Timed out waiting for lease lock: {self._path}: {exc}"
-            raise CLIError(msg) from exc
-        except BaseException:
-            stack.close()
-            raise
-        self._stack = stack
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        stack = self._stack
-        self._stack = None
-        if stack is not None:
-            stack.__exit__(exc_type, exc_val, exc_tb)
+    lock_path = _lease_lock_path(run_dir)
+    try:
+        with xflock(
+            lock_path,
+            timeout=LEASE_LOCK_TIMEOUT_S,
+            poll_interval=LEASE_LOCK_RETRY_S,
+            make_parents=make_parents,
+        ):
+            yield lock_path
+    except LockTimeoutError as exc:
+        msg = f"Timed out waiting for lease lock: {lock_path}: {exc}"
+        raise CLIError(msg) from exc
 
 
 def _owns_current_lease(
@@ -354,7 +325,7 @@ def acquire_lease(
     scope = current_owner_scope()
     owner_token = secrets.token_hex(16)
 
-    with _LeaseWriteLock(run_dir) as write_lock:
+    with _lease_write_lock(run_dir) as lock_path:
         try:
             raw = _read_lease_mapping(path)
         except Exception as exc:
@@ -366,7 +337,7 @@ def acquire_lease(
             log.warning("Taking over unreadable lease %s (--force): %s", path, exc)
             raw = None
         if raw is not None and not force:
-            can_take, reason = _can_take_over(raw, lease_path=path, lock_path=write_lock.path)
+            can_take, reason = _can_take_over(raw, lease_path=path, lock_path=lock_path)
             if not can_take:
                 owner_desc = (
                     f"{raw.get('owner_type', '?')} on {raw.get('owner_host', '?')} "
@@ -412,7 +383,7 @@ def update_heartbeat(run_dir: Path, *, expected_token: str | None = None) -> boo
     """
     path = _lease_path(run_dir)
     try:
-        with _LeaseWriteLock(run_dir, make_parents=False):
+        with _lease_write_lock(run_dir, make_parents=False):
             raw = _read_lease_mapping(path)
             if raw is None or not _owns_current_lease(path, raw, expected_token=expected_token):
                 return False
@@ -432,7 +403,7 @@ def release_lease(run_dir: Path) -> None:
     if not _owned_lease_token(path):
         return
     try:
-        with _LeaseWriteLock(run_dir, make_parents=False):
+        with _lease_write_lock(run_dir, make_parents=False):
             raw = _read_yaml_mapping(path)
             if raw is None or not _owns_current_lease(path, raw):
                 return
@@ -440,7 +411,7 @@ def release_lease(run_dir: Path) -> None:
             log.info("Released orchestrator lease: %s", path)
     except FileNotFoundError:
         return
-    except LockLostError, ForeignEntriesLeftoverError, OSError:
+    except XfLockError, OSError:
         log.warning(
             "Orchestrator lease write lock %s failed during lease release",
             _lease_lock_path(run_dir),

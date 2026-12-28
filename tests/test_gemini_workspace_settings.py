@@ -106,9 +106,9 @@ def test_workspace_settings_refuse_file_created_during_publication(
         )
     assert settings_path.read_text(encoding="utf-8") == original
     names = sorted(path.name for path in settings_path.parent.iterdir())
-    assert set(names) <= {"settings.json", "..metaproc-settings.lock.locktmp"}
+    assert set(names) <= {"settings.json", ".metaproc-settings.lock.locktmp"}
     assert "settings.json" in names
-    sidecar = settings_path.parent / "..metaproc-settings.lock.locktmp"
+    sidecar = settings_path.parent / ".metaproc-settings.lock.locktmp"
     if sidecar.exists():
         assert list(sidecar.iterdir()) == []
 
