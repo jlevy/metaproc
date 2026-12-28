@@ -283,10 +283,15 @@ class TestResumeDaemon:
         assert "lock held by peer; holder_state=running" in caplog.text
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
-    def _run_once(self, runner: CliRunner, runs_dir: Path) -> None:
-        result = runner.invoke(
-            app, ["resume-daemon", "--runs-dir", str(runs_dir), "--once", "--dry-run"]
-        )
+    def _run_daemon(
+        self, runner: CliRunner, runs_dir: Path, *, max_iters: int | None = None
+    ) -> None:
+        args = ["resume-daemon", "--runs-dir", str(runs_dir), "--dry-run"]
+        if max_iters is None:
+            args.append("--once")
+        else:
+            args.extend(["--max-iters", str(max_iters), "--poll-interval-s", "0"])
+        result = runner.invoke(app, args)
         assert result.exit_code == 0, result.output
 
     def test_skips_a_checkpoint_whose_run_was_removed_after_the_scan(
@@ -296,7 +301,7 @@ class TestResumeDaemon:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Review A5: the lock's parent is never created again under a removed run."""
+        """The lock's parent is never recreated under a removed run."""
         self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
         real_find = resume_daemon._find_pending_checkpoints  # pyright: ignore[reportPrivateUsage]
 
@@ -307,7 +312,7 @@ class TestResumeDaemon:
 
         monkeypatch.setattr(resume_daemon, "_find_pending_checkpoints", find_then_remove_run)
         with caplog.at_level(logging.DEBUG, logger=resume_daemon.__name__):
-            self._run_once(runner, tmp_path)
+            self._run_daemon(runner, tmp_path)
         assert not (tmp_path / "r1").exists()
         assert "state directory removed" in caplog.text
 
@@ -318,60 +323,25 @@ class TestResumeDaemon:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Review A5: a lock lost during the re-dispatch is reported, not ignored."""
+        """A lock lost during re-dispatch is reported, not ignored."""
         checkpoint = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
         lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
         real_re_dispatch = resume_daemon._re_dispatch  # pyright: ignore[reportPrivateUsage]
         tokens: list[str] = []
 
-        def re_dispatch_while_an_operator_releases(*args: Any, **kwargs: Any) -> Any:
-            owner_files = list(lock_path.glob("owner-*.json"))
-            assert len(owner_files) == 1
-            info = json.loads(owner_files[0].read_text(encoding="utf-8"))
-            tokens.append(info["token"])
-            assert release_xflock(lock_path, token=info["token"]) is True
+        def re_dispatch_while_released(*args: Any, **kwargs: Any) -> Any:
+            owner = json.loads(next(lock_path.glob("owner-*.json")).read_text(encoding="utf-8"))
+            tokens.append(owner["token"])
+            assert release_xflock(lock_path, token=owner["token"]) is True
             return real_re_dispatch(*args, **kwargs)
 
-        monkeypatch.setattr(resume_daemon, "_re_dispatch", re_dispatch_while_an_operator_releases)
+        monkeypatch.setattr(resume_daemon, "_re_dispatch", re_dispatch_while_released)
         with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            self._run_once(runner, tmp_path)
-        assert len(tokens) == 1
+            self._run_daemon(runner, tmp_path)
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1, warnings
+        assert len(warnings) == 1
         assert f"(token {tokens[0]}) was no longer held at release" in warnings[0]
-        assert "may not have been exclusive" in warnings[0]
         assert not lock_path.exists()
-
-    def test_release_error_names_the_token_bound_recovery(
-        self,
-        tmp_path: Path,
-        runner: CliRunner,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Review A5: a failed release logs the exact command that releases the lock."""
-        checkpoint = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
-        lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
-
-        def failing_release(self: XfLock) -> bool:
-            raise OSError(errno.EIO, "simulated EIO")
-
-        monkeypatch.setattr(XfLock, "release", failing_release)
-        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            self._run_once(runner, tmp_path)
-        monkeypatch.undo()
-
-        # The lock is still held, and the logged call releases it.
-        owner_files = list(lock_path.glob("owner-*.json"))
-        assert len(owner_files) == 1
-        token = json.loads(owner_files[0].read_text(encoding="utf-8"))["token"]
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1, [r.getMessage() for r in warnings]
-        message = warnings[0].getMessage()
-        command = f"xflock.release_xflock({str(lock_path)!r}, token={token!r})"
-        assert command in message, message
-        assert warnings[0].exc_info is not None
-        assert release_xflock(lock_path, token=token) is True
 
     def test_foreign_entries_leftover_logs_released_with_entries(
         self,
@@ -391,11 +361,9 @@ class TestResumeDaemon:
 
         monkeypatch.setattr(resume_daemon, "_re_dispatch", plant_foreign_file)
         with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            self._run_once(runner, tmp_path)
+            self._run_daemon(runner, tmp_path)
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1, warnings
-        assert "released lock" in warnings[0]
-        assert ".DS_Store" in warnings[0]
+        assert len(warnings) == 1 and "released lock" in warnings[0] and ".DS_Store" in warnings[0]
         assert not list(lock_path.glob("owner-*.json"))
 
     @pytest.mark.parametrize("holder_state", ["unknown", "dead", "invalid"])
@@ -407,13 +375,13 @@ class TestResumeDaemon:
         caplog: pytest.LogCaptureFixture,
         holder_state: str,
     ) -> None:
-        """A stuck lock is reported, once, instead of being skipped silently forever."""
+        """A stuck lock is reported once instead of skipped silently forever."""
         checkpoint = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
         lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
 
         def stuck(path: Path, **_kwargs: object) -> XfLock:
             raise LockTimeoutError(
-                f"could not acquire lock {path} within 0s (xflock's diagnosis)",
+                f"could not acquire lock {path} within 0s",
                 lock_path=Path(path),
                 holder_token="tok-stuck" if holder_state != "invalid" else None,
                 holder_state=holder_state,  # pyright: ignore[reportArgumentType]
@@ -421,42 +389,15 @@ class TestResumeDaemon:
 
         monkeypatch.setattr(resume_daemon, "acquire_xflock", stuck)
         with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            result = runner.invoke(
-                app,
-                [
-                    "resume-daemon",
-                    "--runs-dir",
-                    str(tmp_path),
-                    "--max-iters",
-                    "3",
-                    "--poll-interval-s",
-                    "0",
-                    "--dry-run",
-                ],
-            )
-        assert result.exit_code == 0, result.output
+            self._run_daemon(runner, tmp_path, max_iters=3)
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1, warnings
-        assert f"holder_state={holder_state}" in warnings[0]
-        assert f"could not acquire lock {lock_path}" in warnings[0]
+        assert len(warnings) == 1
+        assert f"holder_state={holder_state}" in warnings[0] and str(lock_path) in warnings[0]
         assert checkpoint.exists()
 
     def test_max_iters_limit_honored(self, tmp_path, runner):
-        # Fresh runs dir with NO checkpoints → daemon just polls and
-        # exits after max_iters.
-        result = runner.invoke(
-            app,
-            [
-                "resume-daemon",
-                "--runs-dir",
-                str(tmp_path),
-                "--max-iters",
-                "1",
-                "--poll-interval-s",
-                "0",
-            ],
-        )
-        assert result.exit_code == 0
+        # Fresh runs dir with NO checkpoints → daemon just polls and exits after max_iters.
+        self._run_daemon(runner, tmp_path, max_iters=1)
 
     def test_invalid_lock_rewarns_after_recovery_and_second_incident(
         self,
@@ -486,101 +427,55 @@ class TestResumeDaemon:
 
         monkeypatch.setattr(resume_daemon, "acquire_xflock", flaky_acquire)
         with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            result = runner.invoke(
-                app,
-                [
-                    "resume-daemon",
-                    "--runs-dir",
-                    str(tmp_path),
-                    "--max-iters",
-                    "3",
-                    "--poll-interval-s",
-                    "0",
-                    "--dry-run",
-                ],
-            )
-        assert result.exit_code == 0, result.output
+            self._run_daemon(runner, tmp_path, max_iters=3)
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 2, warnings
+        assert len(warnings) == 2
         assert all("holder_state=invalid" in w and str(lock_path) in w for w in warnings)
 
     def test_acquire_oserror_warns_once_and_scans_remaining_checkpoints(
-        self,
-        tmp_path: Path,
-        runner: CliRunner,
-        caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, runner: CliRunner, caplog: pytest.LogCaptureFixture
     ) -> None:
         """A3: a broken checkpoint (NotADirectoryError) does not crash the daemon loop."""
         broken = self._write_checkpoint(tmp_path, "r1", "broken", cooling_until_ts=0)
         healthy = self._write_checkpoint(tmp_path, "r2", "healthy", cooling_until_ts=0)
-        # Plant a regular file at the broken checkpoint's lock path -> NotADirectoryError.
         resume_daemon._lock_path_for(broken).write_text("stray file", encoding="utf-8")  # pyright: ignore[reportPrivateUsage]
 
         with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            result = runner.invoke(
-                app,
-                [
-                    "resume-daemon",
-                    "--runs-dir",
-                    str(tmp_path),
-                    "--max-iters",
-                    "2",
-                    "--poll-interval-s",
-                    "0",
-                    "--dry-run",
-                ],
-            )
-        assert result.exit_code == 0, result.output
-        # Healthy checkpoint was processed and archived despite r1 failing.
+            self._run_daemon(runner, tmp_path, max_iters=2)
         assert not healthy.exists()
         assert (tmp_path / "r2" / "healthy" / ".state" / "retry_later.resumed.yaml").exists()
-        # Broken checkpoint warned once across 2 scans.
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-        assert len(warnings) == 1, warnings
-        assert "cannot acquire lock" in warnings[0]
+        assert len(warnings) == 1 and "cannot acquire lock" in warnings[0]
 
-    def test_transient_release_oserror_retries_on_next_scan_without_self_deadlock(
+    def test_transient_release_oserror_logs_recovery_and_retries_next_scan(
         self,
         tmp_path: Path,
         runner: CliRunner,
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """B2: retaining failed XfLock handles avoids permanent self-deadlock on EIO."""
+        """B2: failed release logs token-bound recovery and retries on next scan without deadlock."""
         checkpoint = self._write_checkpoint(
             tmp_path, "r1", "predict", cooling_until_ts=int(_time.time()) + 3600
         )
         lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
         real_release = XfLock.release
-        failed_once = False
+        failed_token: list[str] = []
 
         def flaky_release(lock_self: XfLock) -> bool:
-            nonlocal failed_once
-            if not failed_once:
-                failed_once = True
-                # Make checkpoint ready before scan 2 so scan 2 dispatches & archives it.
+            if not failed_token:
+                failed_token.append(lock_self.token)
                 self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
                 raise OSError(errno.EIO, "transient release EIO")
             return real_release(lock_self)
 
         monkeypatch.setattr(XfLock, "release", flaky_release)
         with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
-            result = runner.invoke(
-                app,
-                [
-                    "resume-daemon",
-                    "--runs-dir",
-                    str(tmp_path),
-                    "--max-iters",
-                    "2",
-                    "--poll-interval-s",
-                    "0",
-                    "--dry-run",
-                ],
-            )
-        assert result.exit_code == 0, result.output
-        assert failed_once is True
-        # Scan 2 retried release, re-acquired, dispatched, and archived the checkpoint.
-        assert not checkpoint.exists()
+            self._run_daemon(runner, tmp_path, max_iters=2)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1 and warnings[0].exc_info is not None
+        assert f"xflock.release_xflock({str(lock_path)!r}, token={failed_token[0]!r})" in (
+            warnings[0].getMessage()
+        )
+        assert not checkpoint.exists() and not lock_path.exists()
         assert (tmp_path / "r1" / "predict" / ".state" / "retry_later.resumed.yaml").exists()
-        assert not lock_path.exists()

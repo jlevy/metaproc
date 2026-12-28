@@ -80,47 +80,32 @@ def test_metaproc_uses_xflock_directly_without_private_imports() -> None:
     assert not violations, "Private xflock imports found:\n" + "\n".join(violations)
 
 
-def test_held_lock_names_holder_and_leaves_empty_locktmp_sidecar(tmp_path: Path) -> None:
-    lock_path = tmp_path / "resource.lock"
-    sidecar = tmp_path / ".resource.lock.locktmp"
-
-    with xflock(lock_path) as lease:
-        assert isinstance(lease, XfLock)
-        assert lock_path.is_dir()
-        assert sidecar.is_dir()
-        record = _owner_record(lock_path, lease.token)
-        assert record["xflock"] == "f01"
-        assert record["token"] == lease.token
-        assert record["pid"] == os.getpid()
-
-    assert not lock_path.exists()
-    assert sidecar.is_dir()
-    assert list(sidecar.iterdir()) == []
-    assert [p.name for p in tmp_path.iterdir()] == [".resource.lock.locktmp"]
-
-
 @pytest.mark.parametrize(
     "lock_name",
     [
+        "resource.lock",
         ".overrides.lock",
         ".claim.lock",
         ".credentials.lock",
         ".metaproc-settings.lock",
     ],
 )
-def test_dotfile_lock_names_and_sidecars_work(tmp_path: Path, lock_name: str) -> None:
-    """XF-NAM-02: every dotfile lock name Metaproc uses works and uses `.<name>.locktmp`."""
+def test_lock_names_and_sidecars_work(tmp_path: Path, lock_name: str) -> None:
+    """XF-NAM-02: regular and dotfile lock names leave an empty `.<name>.locktmp/` sidecar."""
     lock_path = tmp_path / lock_name
     sidecar = tmp_path / f".{lock_name}.locktmp"
 
     with xflock(lock_path) as lease:
-        assert lock_path.is_dir()
+        assert isinstance(lease, XfLock)
+        assert lock_path.is_dir() and sidecar.is_dir()
         record = _owner_record(lock_path, lease.token)
+        assert record["xflock"] == "f01"
         assert record["token"] == lease.token
+        assert record["pid"] == os.getpid()
 
     assert not lock_path.exists()
-    assert sidecar.is_dir()
-    assert list(sidecar.iterdir()) == []
+    assert sidecar.is_dir() and list(sidecar.iterdir()) == []
+    assert [p.name for p in tmp_path.iterdir()] == [sidecar.name]
 
 
 def test_make_parents_defaults_false_and_creates_when_true(tmp_path: Path) -> None:

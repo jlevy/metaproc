@@ -565,71 +565,48 @@ Three kinds stay:
 ### Clearing Stuck Locks
 
 Metaproc’s directory locks (listed under Directory Locks in
-`metaproc help arch-file-io`) come from
+`metaproc help arch-file-io`) use
 [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.1). A lock whose holder is proven
 dead on this machine and PID namespace (or in an earlier boot on a verified local-only
 filesystem in macOS or Linux’s initial PID namespace, when the token predates this boot
-by at least 60 seconds) is reclaimed by the next process that waits for it.
-One whose holder cannot be proven dead (on another host, on a preempted VM, in a
-container or WSL2 distribution after a reboot or restart, on a network mount across a
-reboot, or on a Linux SMB mount) is never reclaimed automatically: a waiter times out
-with a message that names the holder’s PID, host, and token, which
-`<lock>/owner-<token>.json` also records.
-A timeout bounds one wait and never expires a lock.
-The error’s `holder_state` says which case it is: `running` or `contended` means the
-lock is busy, so retry later (on Linux SMB, `xflock` does not inspect the lock and
-always reports `contended`); `unknown` means the holder could not be proven dead—it may
-still be working elsewhere, such as a dispatch on another host that shares the lock
-directory, so wait for it, or release the lock as below once you have confirmed that it
-is gone; `dead` means it was proven dead but not reclaimed, which a retry usually fixes;
-`invalid` is the last case below.
+by at least 60 s) is reclaimed automatically.
+One whose holder cannot be proven dead—on another host, a preempted VM, a restarted
+container or WSL2 distribution, a network mount across a reboot, or a Linux SMB mount—is
+never reclaimed automatically; a timeout bounds one wait and never expires a lock.
+`LockTimeoutError.holder_state` reports what `xflock` found: `running` or `contended`
+(busy, retry later; Linux SMB always reports `contended`), `unknown` (could not be
+proven dead—wait if it is still running elsewhere, or release once confirmed gone),
+`dead` (proven dead but not yet reclaimed; retry), or `invalid` (see below).
 
-To release a stuck lock, take the holder’s token from the timeout message, or, without
-one, read it once from `<lock>/owner-<token>.json` (on a Linux SMB mount, inspect the
-lock on the server or after stopping waiting processes, never from a contending Linux
-SMB client). Then make sure that the holder process that token names is gone on the host
-the message names, and release the lock with that token—never with one read again at
-release time. Run the release after leaving the lock’s directory (`cd / || exit 1`), and
-pass the lock path and the token as shell arguments, never inside the Python code,
-because whoever can write the lock’s directory chooses what `owner-<token>.json` holds
-and can plant files beside it.
-`env -u VIRTUAL_ENV -u CONDA_PREFIX` clears active-environment variables that `uv run`
-would otherwise prefer over `--no-project`, `--no-config` keeps `uv` from reading a
-`uv.toml` or `.python-version` from the working directory or its parents, `--no-build`
-forbids building an sdist, `--python "$(command -v python3)"` pins the interpreter from
-`PATH` rather than discovering a planted `.venv`, and `python -I` keeps Python from
-importing modules from the working directory:
+`LockTimeoutError` names the holder and its token, or you can inspect
+`<lock>/owner-<token>.json` (on Linux SMB, from the server or after stopping waiters) to
+verify the holder process is gone before passing that token to `release_xflock` (never
+re-read the token at release time, and never `rm -r` a lock directory).
+Leave any shared lock directory before running `uv` or `python`, and pass the lock path
+and token as arguments:
 
 ```bash
-cd / || exit 1    # leave any shared lock directory before invoking uv or python
+cd / || exit 1
 LOCK='<absolute lock path>'
-TOKEN='<holder_token from the timeout message>'
-# Without a timeout message, inspect host/pid and read the token once from "$LOCK"/owner-*.json before checking the holder:
-# TOKEN=$(python3 -I -c 'import json, os, stat, sys; dfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); names = [n for n in os.listdir(dfd) if n.startswith("owner-") and n.endswith(".json")]; assert len(names) == 1, names; fd = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd); os.close(dfd); st = os.fstat(fd); assert stat.S_ISREG(st.st_mode) and st.st_size <= 4096; f = os.fdopen(fd, "rb"); raw = f.read(4097); f.close(); assert len(raw) <= 4096; d = json.loads(raw.decode("utf-8")); assert isinstance(d, dict); tok = d.get("token"); assert isinstance(tok, str) and f"owner-{tok}.json" == names[0]; print("host=%r pid=%r token=%r" % (d.get("host"), d.get("pid"), tok), file=sys.stderr); print(tok)' "$LOCK")
-# Confirm that the holder this token names is gone, then:
-env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build --python "$(command -v python3)" --with 'xflock==0.1.1' python -I -c \
+TOKEN='<holder_token>'
+env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build --with 'xflock==0.1.1' python -I -c \
   'import sys, xflock; print(xflock.release_xflock(sys.argv[1], token=sys.argv[2]))' \
   "$LOCK" "$TOKEN"
 ```
 
-If `UV_EXCLUDE_NEWER` is exported in your shell while `xflock==0.1.1` is within its
-14-day cool-off window, pass `--exclude-newer-package 'xflock=2026-12-27T21:32:00Z'` to
-`uv run`. `True` means the lock is released.
-`False` means the lock no longer holds that token, because it was released already or
-changed hands since you took the token; nothing is changed, so look again.
-If `ForeignEntriesLeftoverError` is raised, the lock has been released and the error
-lists the foreign entries inside `<lock>` (such as `.DS_Store`) that must be removed
-before the next acquisition.
-Never `rm -r` a lock directory: a lock that changed hands after you looked belongs to a
-live holder.
+If `UV_EXCLUDE_NEWER` is exported while `xflock==0.1.1` is within its 14-day cool-off
+window, add `--exclude-newer-package 'xflock=2026-12-27T21:32:00Z'` to `uv run`. `True`
+means the lock was released; `False` means it was already released or changed hands
+(nothing changed, so check again).
+`ForeignEntriesLeftoverError` means the lock retired, but foreign files inside `<lock>`
+(such as `.DS_Store`) must be removed before the next acquisition.
 
-A lock that `xflock` reports as `invalid`—such as one holding foreign files without an
-owner record, or `owner.json` / `lock_info.json` from an unreleased development build,
-or a record written by a newer `xflock` format (in which case upgrade `xflock` instead
-of deleting it)—has no releasable token and is never reclaimed.
-For a confirmed leftover, stop every Metaproc process that uses the lock, then remove
-`<lock>/` together with any `.<name>.locktmp/` beside it and any other development
-leftovers listed under Directory Locks in `metaproc help arch-file-io`. See
+An `invalid` lock (foreign files without an owner record, development leftovers such as
+`owner.json` or `lock_info.json`, or a newer `xflock` format—upgrade `xflock` instead of
+deleting that case) has no releasable token.
+For a confirmed leftover, stop every Metaproc process using the lock, then remove
+`<lock>/` and its `.<name>.locktmp/` sidecar.
+See
 [`xflock` Operator Recovery](https://github.com/jlevy/xflock/blob/v0.1.1/docs/xflock-reference.md#operator-recovery).
 
 ## Iterating on a Single Step

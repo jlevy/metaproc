@@ -241,45 +241,12 @@ the leftovers; other release failures raise `OSError`. The Vehicle B label lock 
 `metaproc resume-daemon` release outside a `with` block and log those cases instead, so
 teardown and the daemon’s next scan still run.
 
-**Recovering a lock whose holder cannot be proven dead** (a holder on another host, a
-preempted VM, a restarted container, or a Linux SMB mount): take the holder’s token from
-the timeout message (`holder_token`), or, without one, read it once from
-`<lock>/owner-<token>.json` (on a Linux SMB mount, inspect the lock on the server or
-after stopping waiting processes, never from a contending Linux SMB client).
-Confirm that the holder process that token names is gone, then call
-`xflock.release_xflock(lock_path, token=token)` with that token—never with one read
-again at release time.
-From a shell, run the release after leaving the lock’s directory (`cd / || exit 1`), and
-pass the lock path and the token as arguments, never inside the Python code: whoever can
-write the lock’s directory chooses what `owner-<token>.json` holds and can plant files
-beside it. `env -u VIRTUAL_ENV -u CONDA_PREFIX` clears active-environment variables that
-`uv run` would otherwise prefer over `--no-project`, `--no-config` keeps `uv` from
-reading a `uv.toml` or `.python-version` from the working directory or its parents,
-`--no-build` forbids building an sdist, `--python "$(command -v python3)"` pins the
-interpreter from `PATH` rather than discovering a planted `.venv`, and `python -I` keeps
-Python from importing modules from the working directory.
-
-```bash
-cd / || exit 1    # leave any shared lock directory before invoking uv or python
-LOCK='<absolute lock path>'
-TOKEN='<holder_token from the timeout message>'
-# Without a timeout message, inspect host/pid and read the token once from "$LOCK"/owner-*.json before checking the holder:
-# TOKEN=$(python3 -I -c 'import json, os, stat, sys; dfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); names = [n for n in os.listdir(dfd) if n.startswith("owner-") and n.endswith(".json")]; assert len(names) == 1, names; fd = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd); os.close(dfd); st = os.fstat(fd); assert stat.S_ISREG(st.st_mode) and st.st_size <= 4096; f = os.fdopen(fd, "rb"); raw = f.read(4097); f.close(); assert len(raw) <= 4096; d = json.loads(raw.decode("utf-8")); assert isinstance(d, dict); tok = d.get("token"); assert isinstance(tok, str) and f"owner-{tok}.json" == names[0]; print("host=%r pid=%r token=%r" % (d.get("host"), d.get("pid"), tok), file=sys.stderr); print(tok)' "$LOCK")
-# Confirm that the holder this token names is gone, then:
-env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build --python "$(command -v python3)" --with 'xflock==0.1.1' python -I -c \
-  'import sys, xflock; print(xflock.release_xflock(sys.argv[1], token=sys.argv[2]))' \
-  "$LOCK" "$TOKEN"
-```
-
-If `UV_EXCLUDE_NEWER` is exported in your shell while `xflock==0.1.1` is within its
-14-day cool-off window, pass `--exclude-newer-package 'xflock=2026-12-27T21:32:00Z'` to
-`uv run`. The command prints `True` once the lock is released.
-If the lock changed hands since you took the token, it prints `False` and changes
-nothing, so look again; a malformed token raises `ValueError`; foreign entries left
-inside `<lock>` after retirement raise `ForeignEntriesLeftoverError` naming the entries
-to remove. Never `rm -r` a lock directory: an empty directory at a lock path is replaced
-by the next acquirer, and a directory that changed hands after you looked is a
-successor’s lock.
+**Recovering a stuck lock:** when a holder cannot be proven dead (another host, a
+preempted VM, a restarted container, or a Linux SMB mount), confirm the holder is gone
+and release the lock by its token with `xflock.release_xflock(lock_path, token=...)`,
+never with `rm -r`. See
+[Clearing Stuck Locks](metaproc-operator-reference.md#clearing-stuck-locks) for the
+shell recovery command and `invalid`-lock cleanup.
 
 **Upgrading from v0.7.0 is not rolling.** Metaproc v0.7.0 and earlier hold a lock as a
 bare empty directory, and the two formats do not exclude each other: on POSIX an

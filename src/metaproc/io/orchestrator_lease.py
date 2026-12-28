@@ -479,7 +479,7 @@ class _LeaseWriteLock:
             # The CLIError drops xflock's attributes, so the message keeps its holder state.
             msg = (
                 f"Timed out waiting for lease lock {self._shown} "
-                f"(holder_state={exc.holder_state}): {self._describe(exc)}"
+                f"(holder_state={exc.holder_state}): {self._scrub(str(exc))}"
             )
             raise LeaseLockTimeoutError(msg) from exc
         except (LockLostError, ForeignEntriesLeftoverError, OSError) as exc:
@@ -488,14 +488,9 @@ class _LeaseWriteLock:
             raise
         return self
 
-    def _describe(self, exc: Exception) -> str:
-        """Return *exc*'s text, naming the run's own lock path where it names the alias."""
-        return self._scrub_text(str(exc))
-
-    def _scrub_text(self, text: str) -> str:
+    def _scrub(self, text: str) -> str:
         result = text.replace(str(self._path), str(self._shown))
-        path_parent = str(self._path.parent)
-        shown_parent = str(self._shown.parent)
+        path_parent, shown_parent = str(self._path.parent), str(self._shown.parent)
         if path_parent != shown_parent and path_parent not in ("", "/", "."):
             result = result.replace(path_parent, shown_parent)
         return result
@@ -503,42 +498,21 @@ class _LeaseWriteLock:
     def _rewrite_alias_error(
         self, exc: LockLostError | ForeignEntriesLeftoverError | OSError
     ) -> LockLostError | ForeignEntriesLeftoverError | OSError:
-        """Rewrite an xflock/OS error so ephemeral alias paths never leak to callers."""
-        rewritten: LockLostError | ForeignEntriesLeftoverError | OSError
+        """Rewrite ephemeral alias paths (e.g. ``/proc/self/fd/<fd>/...``) in *exc*."""
         if isinstance(exc, LockLostError):
-            rewritten = LockLostError(
-                self._scrub_text(str(exc)),
-                lock_path=self._shown,
-                token=exc.token,
-            )
-        elif isinstance(exc, ForeignEntriesLeftoverError):
-            rewritten = ForeignEntriesLeftoverError(
+            return LockLostError(self._scrub(str(exc)), lock_path=self._shown, token=exc.token)
+        if isinstance(exc, ForeignEntriesLeftoverError):
+            return ForeignEntriesLeftoverError(
                 exc.errno,
-                self._scrub_text(exc.strerror or str(exc)),
+                self._scrub(exc.strerror or str(exc)),
                 lock_path=self._shown,
                 entries=exc.entries,
             )
-        elif exc.errno is not None:
-            strerror = self._scrub_text(exc.strerror) if exc.strerror is not None else None
-            filename = (
-                self._scrub_text(exc.filename) if isinstance(exc.filename, str) else exc.filename
-            )
-            filename2 = (
-                self._scrub_text(exc.filename2) if isinstance(exc.filename2, str) else exc.filename2
-            )
-            if filename2 is not None:
-                rewritten = type(exc)(exc.errno, strerror, filename, None, filename2)
-            elif filename is not None:
-                rewritten = type(exc)(exc.errno, strerror, filename)
-            else:
-                rewritten = type(exc)(exc.errno, strerror)
-        else:
-            rewritten = type(exc)(
-                *(self._scrub_text(arg) if isinstance(arg, str) else arg for arg in exc.args)
-            )
-        for note in getattr(exc, "__notes__", ()):
-            rewritten.add_note(self._scrub_text(note))
-        return rewritten
+        if exc.errno is not None:
+            strerror = self._scrub(exc.strerror) if exc.strerror is not None else None
+            filename = self._scrub(exc.filename) if isinstance(exc.filename, str) else exc.filename
+            return type(exc)(exc.errno, strerror, filename)
+        return type(exc)(self._scrub(str(exc)))
 
     def __exit__(
         self,

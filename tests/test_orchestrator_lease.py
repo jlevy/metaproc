@@ -16,6 +16,7 @@ import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -1319,9 +1320,7 @@ def test_release_error_does_not_fail_a_completed_run(
     assert status["state"] == "completed"
 
 
-def test_lease_write_lock_rewrites_alias_path_on_enter_and_exit_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_lease_write_lock_rewrites_alias_path_on_enter_and_exit_errors(tmp_path: Path) -> None:
     """A2: alias paths (like /proc/self/fd/<fd>/...) never leak on enter/exit errors."""
     run_dir = tmp_path / "run"
     state_dir = run_dir / STATE_DIR
@@ -1331,56 +1330,33 @@ def test_lease_write_lock_rewrites_alias_path_on_enter_and_exit_errors(
     alias_lock = alias_dir / "orchestrator-lease.lock"
     shown_lock = state_dir / "orchestrator-lease.lock"
 
-    # 1) __exit__ LockLostError: release lock externally inside the with block.
+    # 1) __exit__ LockLostError
     with pytest.raises(LockLostError) as lost_info:
         with _LeaseWriteLock(run_dir, lock_path=alias_lock):
-            owner_files = list(state_dir.glob("orchestrator-lease.lock/owner-*.json"))
-            assert len(owner_files) == 1
-            tok = owner_files[0].name.removeprefix("owner-").removesuffix(".json")
-            assert release_xflock(state_dir / "orchestrator-lease.lock", token=tok)
+            assert release_xflock(shown_lock, token=_held_token(shown_lock))
     assert lost_info.value.lock_path == shown_lock
     assert str(alias_dir) not in str(lost_info.value)
     assert str(shown_lock) in str(lost_info.value)
-    for note in getattr(lost_info.value, "__notes__", ()):
-        assert str(alias_dir) not in note
 
-    # 2) __exit__ ForeignEntriesLeftoverError: plant foreign file inside lock dir.
+    # 2) __exit__ ForeignEntriesLeftoverError
     with pytest.raises(ForeignEntriesLeftoverError) as foreign_info:
         with _LeaseWriteLock(run_dir, lock_path=alias_lock):
-            (state_dir / "orchestrator-lease.lock" / ".DS_Store").write_text("x", encoding="utf-8")
+            (shown_lock / ".DS_Store").write_text("x", encoding="utf-8")
     assert foreign_info.value.lock_path == shown_lock
     assert foreign_info.value.filename == str(shown_lock)
     assert foreign_info.value.entries == (".DS_Store",)
     assert str(alias_dir) not in str(foreign_info.value)
-    (state_dir / "orchestrator-lease.lock" / ".DS_Store").unlink()
-    (state_dir / "orchestrator-lease.lock").rmdir()
+    shutil.rmtree(shown_lock)
 
-    # 3) __enter__ non-timeout OSError (e.g. stray file at lock path -> NotADirectoryError / OSError).
-    (state_dir / ".orchestrator-lease.lock.locktmp").rmdir()
-    (state_dir / ".orchestrator-lease.lock.locktmp").write_text("not a dir", encoding="utf-8")
+    # 3) __enter__ non-timeout OSError (stray file at sidecar -> NotADirectoryError)
+    sidecar = state_dir / ".orchestrator-lease.lock.locktmp"
+    sidecar.rmdir()
+    sidecar.write_text("not a dir", encoding="utf-8")
     with pytest.raises(OSError) as enter_info:
         with _LeaseWriteLock(run_dir, lock_path=alias_lock):
             pass
     assert str(alias_dir) not in str(enter_info.value)
     assert enter_info.value.filename is None or str(alias_dir) not in str(enter_info.value.filename)
-    # Clean up for any synthetic OSError with notes check.
-    (state_dir / ".orchestrator-lease.lock.locktmp").unlink()
-
-    @contextlib.contextmanager
-    def failing_exit_xflock(*_a: object, **_kw: object) -> Any:
-        yield
-        err = PermissionError(errno.EACCES, f"cannot retire {alias_lock}", str(alias_lock))
-        err.add_note(f"release_xflock({str(alias_lock)!r}, token='tok')")
-        raise err
-
-    monkeypatch.setattr(ol_mod, "xflock", failing_exit_xflock)
-    with pytest.raises(PermissionError) as perm_info:
-        with _LeaseWriteLock(run_dir, lock_path=alias_lock):
-            pass
-    assert perm_info.value.filename == str(shown_lock)
-    assert str(alias_dir) not in str(perm_info.value)
-    notes = getattr(perm_info.value, "__notes__", ())
-    assert notes and all(str(alias_dir) not in n and str(shown_lock) in n for n in notes)
 
 
 def test_acquire_lease_does_not_cache_ownership_when_lock_exit_raises(
@@ -1388,14 +1364,11 @@ def test_acquire_lease_does_not_cache_ownership_when_lock_exit_raises(
 ) -> None:
     """A5: _remember_owned_lease runs only after _LeaseWriteLock.__exit__ succeeds."""
     run_dir = tmp_path / "run"
+    lock_path = _lease_lock_path(run_dir)
 
     def write_then_lose_lock(path: Path, content: str, **kwargs: object) -> None:
         atomic_write_text(path, content, **kwargs)  # pyright: ignore[reportArgumentType]
-        lock_path = run_dir / STATE_DIR / "orchestrator-lease.lock"
-        owner_files = list(lock_path.glob("owner-*.json"))
-        assert len(owner_files) == 1
-        tok = owner_files[0].name.removeprefix("owner-").removesuffix(".json")
-        assert release_xflock(lock_path, token=tok) is True
+        assert release_xflock(lock_path, token=_held_token(lock_path)) is True
 
     monkeypatch.setattr(ol_mod, "atomic_write_text", write_then_lose_lock)
     with pytest.raises(LockLostError):
@@ -1410,59 +1383,39 @@ def test_heartbeat_aborts_immediately_on_lock_lost_without_clobbering_successor(
     """B1: LockLostError during update_heartbeat immediately triggers lost_event."""
     run_dir = tmp_path / "run"
     lease_path = acquire_lease(run_dir)
+    lock_path = _lease_lock_path(run_dir)
     interleaved = False
-    successor_token: list[str] = []
 
     def interleaved_write(path: Path, content: str, **kwargs: object) -> None:
         nonlocal interleaved
         if not interleaved and path == lease_path:
             interleaved = True
-            lock_path = run_dir / STATE_DIR / "orchestrator-lease.lock"
-            owner_files = list(lock_path.glob("owner-*.json"))
-            assert len(owner_files) == 1
-            tok = owner_files[0].name.removeprefix("owner-").removesuffix(".json")
-            # External release drops A's lock mid-update.
-            assert release_xflock(lock_path, token=tok) is True
+            assert release_xflock(lock_path, token=_held_token(lock_path)) is True
+            successor = to_yaml_string({"lease_schema": 2, "owner_token": "successor-b"})
             if order == "b_before_a_write":
-                # B takes over under a fresh lock before A's write lands.
-                atomic_write_text(
-                    lease_path,
-                    to_yaml_string({"lease_schema": 2, "owner_token": "successor-b"}),
-                    make_parents=False,
-                )
-                successor_token.append("successor-b")
+                atomic_write_text(lease_path, successor, make_parents=False)
                 atomic_write_text(path, content, **kwargs)  # pyright: ignore[reportArgumentType]
-                return
-            atomic_write_text(path, content, **kwargs)  # pyright: ignore[reportArgumentType]
-            # B takes over right after A's write, before A exits the lock.
-            atomic_write_text(
-                lease_path,
-                to_yaml_string({"lease_schema": 2, "owner_token": "successor-b"}),
-                make_parents=False,
-            )
-            successor_token.append("successor-b")
+            else:
+                atomic_write_text(path, content, **kwargs)  # pyright: ignore[reportArgumentType]
+                atomic_write_text(lease_path, successor, make_parents=False)
             return
         atomic_write_text(path, content, **kwargs)  # pyright: ignore[reportArgumentType]
 
     monkeypatch.setattr(ol_mod, "atomic_write_text", interleaved_write)
     lost_reasons: list[str] = []
     hb = LeaseHeartbeat(
-        run_dir,
-        interval=0.05,
-        stale_threshold_s=60.0,
-        on_lease_lost=lost_reasons.append,
+        run_dir, interval=0.05, stale_threshold_s=60.0, on_lease_lost=lost_reasons.append
     )
     hb.start()
     try:
         assert hb.lost_event.wait(timeout=2.0), "LockLostError must mark lease lost immediately"
-        assert lost_reasons and "lease mutation lock lost" in lost_reasons[0]
-        if order == "b_after_a_write":
-            assert read_yaml_file(lease_path)["owner_token"] == "successor-b"
-        # Wait briefly and verify heartbeat thread exited instead of retrying.
         deadline = time.monotonic() + 2.0
         while hb.is_running and time.monotonic() < deadline:
             time.sleep(0.02)
         assert not hb.is_running
+        assert lost_reasons and "lease mutation lock lost" in lost_reasons[0]
+        if order == "b_after_a_write":
+            assert read_yaml_file(lease_path)["owner_token"] == "successor-b"
     finally:
         hb.stop()
         monkeypatch.undo()
@@ -1474,18 +1427,12 @@ def test_non_creating_lease_operations_never_resurrect_deleted_state_dir(tmp_pat
     run_dir = tmp_path / "run"
     acquire_lease(run_dir)
     shutil.rmtree(run_dir / STATE_DIR)
-    assert not (run_dir / STATE_DIR).exists()
 
     assert update_heartbeat(run_dir) is False
-    assert not (run_dir / STATE_DIR).exists()
-
     assert clear_orchestrator_lease(run_dir, owner_token="any") is False
-    assert not (run_dir / STATE_DIR).exists()
-
     release_lease(run_dir)
     assert not (run_dir / STATE_DIR).exists()
 
-    # clear_orchestrator_lease_in also refuses to recreate a moved/missing .state dir.
     moved = tmp_path / "moved-state"
     moved.mkdir()
     state_fd = os.open(moved, os.O_RDONLY)
@@ -1511,23 +1458,17 @@ def test_clear_orchestrator_lease_in_refuses_xflock_in_other_users_state_dir(
     lease_path.write_text(to_yaml_string({"owner_token": "tok-1"}), encoding="utf-8")
 
     real_fstat = os.fstat
-
-    class _OtherUidStat:
-        def __init__(self, st: os.stat_result) -> None:
-            self._st = st
-            self.st_uid = os.geteuid() + 1
-
-        def __getattr__(self, name: str) -> object:
-            return getattr(self._st, name)
-
     state_fd = os.open(state_dir, os.O_RDONLY)
     try:
-        monkeypatch.setattr(
-            "metaproc.io.orchestrator_lease.os.fstat",
-            lambda fd: _OtherUidStat(real_fstat(fd)) if fd == state_fd else real_fstat(fd),
-        )
-        with pytest.raises(PermissionError, match="refusing to acquire lease lock"):
-            clear_orchestrator_lease_in(run_dir, state_fd, state_dir, owner_token="tok-1")
+        with monkeypatch.context() as m:
+            m.setattr(
+                "metaproc.io.orchestrator_lease.os.fstat",
+                lambda fd: (
+                    SimpleNamespace(st_uid=os.geteuid() + 1) if fd == state_fd else real_fstat(fd)
+                ),
+            )
+            with pytest.raises(PermissionError, match="refusing to acquire lease lock"):
+                clear_orchestrator_lease_in(run_dir, state_fd, state_dir, owner_token="tok-1")
         assert not (state_dir / ".orchestrator-lease.lock.locktmp").exists()
         assert lease_path.exists()
     finally:

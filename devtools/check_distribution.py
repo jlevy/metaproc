@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -261,13 +260,7 @@ def main() -> int:
     sdist = _single_sdist()
     _inspect_wheel(wheel)
     _inspect_sdist(sdist)
-    try:
-        _smoke_install(wheel)
-    except subprocess.CalledProcessError as exc:
-        # The smoke steps capture their output; show why uv or the installed CLI failed.
-        if exc.stderr:
-            print(exc.stderr, file=sys.stderr, end="")
-        raise
+    _smoke_install(wheel)
     print(f"Distribution checks passed: {wheel.name}, {sdist.name}")
     return 0
 
