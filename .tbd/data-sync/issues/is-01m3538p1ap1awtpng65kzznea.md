@@ -3,14 +3,19 @@ type: is
 id: is-01m3538p1ap1awtpng65kzznea
 title: Fix the host-admission slot reclaim race that over-admits
 kind: bug
-status: open
+status: closed
 priority: 1
-version: 1
+version: 2
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
+review: null
 created_at: 2026-09-22T17:40:23.210Z
-updated_at: 2026-09-22T17:40:23.210Z
+updated_at: 2026-12-28T14:50:55.740Z
+closed_at: 2026-12-28T14:50:55.740Z
+close_reason: "Resolved on main via Stack #149 (PR #147 adopted xflock>=0.1.1 replacing mkdir_lock.py; PR #148 serialized host_admission slot mutations and stale reclamation under one namespace slots.lock + atomic slots.json with v0.8.0 non-rolling cutover documented @ 2c90186; 4/4 CI green on macOS and Linux CI). Future Safeproc broker mixed-client rollout remains tracked under F5 (mp-p71a)."
+resolution: null
+duplicate_of: null
 ---
 `_try_acquire_slot` in `src/metaproc/runpool/host_admission.py:218-226` is
 check-then-delete-then-create:

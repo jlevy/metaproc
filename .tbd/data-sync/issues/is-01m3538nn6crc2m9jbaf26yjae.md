@@ -3,14 +3,19 @@ type: is
 id: is-01m3538nn6crc2m9jbaf26yjae
 title: Fix the mkdir-lock stale-reclaim race that breaks mutual exclusion
 kind: bug
-status: open
+status: closed
 priority: 1
-version: 1
+version: 2
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
+review: null
 created_at: 2026-09-22T17:40:22.822Z
-updated_at: 2026-09-22T17:40:22.822Z
+updated_at: 2026-12-28T14:50:55.729Z
+closed_at: 2026-12-28T14:50:55.729Z
+close_reason: "Resolved on main via Stack #149 (PR #147 adopted xflock>=0.1.1 replacing mkdir_lock.py; PR #148 serialized host_admission slot mutations and stale reclamation under one namespace slots.lock + atomic slots.json with v0.8.0 non-rolling cutover documented @ 2c90186; 4/4 CI green on macOS and Linux CI). Future Safeproc broker mixed-client rollout remains tracked under F5 (mp-p71a)."
+resolution: null
+duplicate_of: null
 ---
 `acquire_mkdir_lock` claims the lock with a bare `lock_path.mkdir()`, which is the right
 `O_EXCL`-style primitive. The defect is in the stale-reclaim arm at
