@@ -34,6 +34,8 @@ BUILD_OR_VERIFY_COMMAND = re.compile(
 )
 RELEASE_PUBLISHED_EVENT = re.compile(r"github\.event_name\s*==\s*['\"]release['\"]")
 RELEASE_PUBLISHED_ACTION = re.compile(r"github\.event\.action\s*==\s*['\"]published['\"]")
+UV_PUBLISH_COMMAND = re.compile(r"\buv\b[^\n]*\bpublish\b")
+TRUSTED_PUBLISH_FLAG = re.compile(r"--trusted-publishing(?:=|\s+)always\b")
 TOOLCHAIN_SCRIPT = "devtools/ensure-toolchain.sh"
 AGENT_HOOK_CONFIGS = (".claude/settings.json", ".codex/hooks.json")
 # tbd generates each of these hook scripts once per agent, writing byte-identical
@@ -264,8 +266,11 @@ def _session_start_commands(path: Path) -> list[str]:
     return commands
 
 
+def _as_mapping(raw: object) -> dict[object, object] | None:
+    return cast(dict[object, object], raw) if isinstance(raw, dict) else None
+
+
 def _job_needs(raw: object) -> list[str]:
-    """Normalize a GitHub Actions job `needs` value to a list of job names."""
     if isinstance(raw, str):
         return [raw]
     if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
@@ -273,179 +278,150 @@ def _job_needs(raw: object) -> list[str]:
     return []
 
 
+def _job_steps(job: dict[object, object]) -> list[dict[object, object]]:
+    raw = job.get("steps")
+    return (
+        [m for item in raw if (m := _as_mapping(item)) is not None] if isinstance(raw, list) else []
+    )
+
+
 def _environment_name(raw: object) -> str:
-    """Return the bound GitHub Actions environment name, or empty string if absent."""
     if isinstance(raw, str):
         return raw.strip()
-    if isinstance(raw, dict):
-        name = cast(dict[object, object], raw).get("name")
-        if isinstance(name, str):
-            return name.strip()
+    if (mapping := _as_mapping(raw)) is not None and isinstance(mapping.get("name"), str):
+        return str(mapping["name"]).strip()
     return ""
+
+
+def _has_action(steps: list[dict[object, object]], prefix: str) -> bool:
+    return any(isinstance(u := s.get("uses"), str) and u.startswith(prefix) for s in steps)
+
+
+def _has_run(steps: list[dict[object, object]], pattern: re.Pattern[str]) -> bool:
+    return any(isinstance(r := s.get("run"), str) and pattern.search(r) is not None for s in steps)
 
 
 def _check_publish_workflow(path: Path, text: str, errors: list[str]) -> None:
     """Enforce isolated two-job OIDC publishing invariants on publish.yml."""
-    parsed: object = yaml.safe_load(text)
-    if not isinstance(parsed, dict):
+    workflow = _as_mapping(yaml.safe_load(text))
+    if workflow is None:
         errors.append(f"{path.name}: publish workflow must parse to a YAML mapping")
         return
-    workflow = cast(dict[object, object], parsed)
 
-    top_permissions = workflow.get("permissions")
-    if not isinstance(top_permissions, dict) or len(top_permissions) != 0:
+    top_perms = _as_mapping(workflow.get("permissions"))
+    if top_perms is None or len(top_perms) != 0:
         errors.append(f"{path.name}: publish workflow must set top-level permissions: {{}}")
 
     # PyYAML parses unquoted YAML 1.1 `on:` as boolean True.
-    triggers_obj = workflow.get("on") if "on" in workflow else workflow.get(True)
-    if not isinstance(triggers_obj, dict):
+    triggers = _as_mapping(workflow.get("on") if "on" in workflow else workflow.get(True))
+    if triggers is None:
         errors.append(f"{path.name}: publish workflow triggers must be a mapping")
     else:
-        triggers = cast(dict[object, object], triggers_obj)
-        unexpected_triggers = sorted({str(key) for key in triggers} - PUBLISH_ALLOWED_TRIGGERS)
-        if unexpected_triggers:
-            errors.append(
-                f"{path.name}: publish workflow allows unexpected triggers: {unexpected_triggers}"
-            )
-        release_cfg = triggers.get("release")
-        release_types = (
-            cast(dict[object, object], release_cfg).get("types")
-            if isinstance(release_cfg, dict)
-            else None
-        )
-        if release_types != ["published"]:
+        unexpected = sorted({str(k) for k in triggers} - PUBLISH_ALLOWED_TRIGGERS)
+        if unexpected:
+            errors.append(f"{path.name}: publish workflow allows unexpected triggers: {unexpected}")
+        release_cfg = _as_mapping(triggers.get("release"))
+        if release_cfg is None or release_cfg.get("types") != ["published"]:
             errors.append(f"{path.name}: trusted publishing must run only for published releases")
 
-    jobs_obj = workflow.get("jobs")
-    if not isinstance(jobs_obj, dict) or not jobs_obj:
+    raw_jobs = _as_mapping(workflow.get("jobs"))
+    if not raw_jobs:
         errors.append(f"{path.name}: publish workflow must define jobs")
         return
-    jobs = cast(dict[object, object], jobs_obj)
 
+    jobs: dict[str, dict[object, object]] = {}
     publish_jobs: list[str] = []
-    job_steps: dict[str, list[dict[object, object]]] = {}
-    job_permissions: dict[str, object] = {}
-    job_environments: dict[str, str] = {}
-
-    for raw_name, raw_job in jobs.items():
-        if not isinstance(raw_name, str) or not isinstance(raw_job, dict):
+    for name, raw_job in raw_jobs.items():
+        job = _as_mapping(raw_job)
+        if not isinstance(name, str) or job is None:
             errors.append(f"{path.name}: workflow jobs must map string names to mappings")
             continue
-        job = cast(dict[object, object], raw_job)
+        jobs[name] = job
         timeout = job.get("timeout-minutes")
         if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
-            errors.append(f"{path.name}: job '{raw_name}' must set a positive timeout-minutes")
+            errors.append(f"{path.name}: job '{name}' must set a positive timeout-minutes")
 
-        permissions = job.get("permissions")
-        job_permissions[raw_name] = permissions
-        job_environments[raw_name] = _environment_name(job.get("environment"))
-
-        raw_steps = job.get("steps")
-        steps: list[dict[object, object]] = (
-            [cast(dict[object, object], s) for s in raw_steps if isinstance(s, dict)]
-            if isinstance(raw_steps, list)
-            else []
-        )
-        job_steps[raw_name] = steps
-
-        for step in steps:
-            uses = step.get("uses")
-            step_with = step.get("with")
-            with_map = cast(dict[object, object], step_with) if isinstance(step_with, dict) else {}
+        for step in _job_steps(job):
+            uses, with_map = step.get("uses"), _as_mapping(step.get("with")) or {}
             if isinstance(uses, str) and uses.startswith("actions/checkout@"):
                 if with_map.get("persist-credentials") is not False:
                     errors.append(
-                        f"{path.name}: job '{raw_name}' actions/checkout must set "
+                        f"{path.name}: job '{name}' actions/checkout must set "
                         f"persist-credentials: false"
                     )
             if isinstance(uses, str) and uses.startswith("astral-sh/setup-uv@"):
                 if with_map.get("enable-cache") is not False:
                     errors.append(
-                        f"{path.name}: job '{raw_name}' setup-uv must set enable-cache: false"
+                        f"{path.name}: job '{name}' setup-uv must set enable-cache: false"
                     )
             run_cmd = step.get("run")
-            if isinstance(run_cmd, str) and "publish --trusted-publishing always" in run_cmd:
-                if raw_name not in publish_jobs:
-                    publish_jobs.append(raw_name)
-            elif isinstance(run_cmd, str) and re.search(r"\buv\b[^\n]*\bpublish\b", run_cmd):
-                errors.append(
-                    f"{path.name}: job '{raw_name}' uv publish must set --trusted-publishing always"
-                )
+            if isinstance(run_cmd, str) and UV_PUBLISH_COMMAND.search(run_cmd):
+                if TRUSTED_PUBLISH_FLAG.search(run_cmd):
+                    if name not in publish_jobs:
+                        publish_jobs.append(name)
+                else:
+                    errors.append(
+                        f"{path.name}: job '{name}' uv publish must set --trusted-publishing always"
+                    )
 
-    if not publish_jobs:
-        errors.append(f"{path.name}: publish workflow requires uv trusted publishing")
-        return
     if len(publish_jobs) != 1:
-        errors.append(
-            f"{path.name}: publish workflow must have exactly one publish job, "
+        msg = (
+            f"{path.name}: publish workflow requires uv trusted publishing"
+            if not publish_jobs
+            else f"{path.name}: publish workflow must have exactly one publish job, "
             f"found {sorted(publish_jobs)}"
         )
+        errors.append(msg)
         return
 
     pub_name = publish_jobs[0]
-    pub_job = cast(dict[object, object], jobs[pub_name])
+    pub_job = jobs[pub_name]
+    pub_steps = _job_steps(pub_job)
 
-    for name in sorted(job_permissions):
+    for name, job in sorted(jobs.items()):
         if name == pub_name:
             continue
-        perms = job_permissions[name]
-        if not isinstance(perms, dict):
+        perms = _as_mapping(job.get("permissions"))
+        if perms is None:
             errors.append(f"{path.name}: job '{name}' must declare an explicit permissions map")
-        else:
-            perms_map = cast(dict[object, object], perms)
-            id_token = perms_map.get("id-token")
-            if id_token is not None and id_token != "none":
-                errors.append(
-                    f"{path.name}: job '{name}' must not grant id-token permission outside "
-                    f"the publish job"
-                )
-        if job_environments[name]:
+        elif perms.get("id-token") not in (None, "none"):
+            errors.append(
+                f"{path.name}: job '{name}' must not grant id-token permission outside "
+                f"the publish job"
+            )
+        if _environment_name(job.get("environment")):
             errors.append(
                 f"{path.name}: job '{name}' must not bind an environment outside the publish job"
             )
 
-    pub_perms = job_permissions[pub_name]
-    if not isinstance(pub_perms, dict) or pub_perms.get("id-token") != "write":
+    pub_perms = _as_mapping(pub_job.get("permissions"))
+    if pub_perms is None or pub_perms.get("id-token") != "write":
         errors.append(f"{path.name}: trusted publishing requires id-token: write on '{pub_name}'")
-    elif set(cast(dict[object, object], pub_perms)) != {"id-token"}:
+    elif set(pub_perms) != {"id-token"}:
         errors.append(f"{path.name}: publish job '{pub_name}' must grant only id-token: write")
-
-    if job_environments[pub_name] != "pypi":
+    if _environment_name(pub_job.get("environment")) != "pypi":
         errors.append(f"{path.name}: publish job '{pub_name}' must bind environment: pypi")
 
     pub_if = pub_job.get("if")
+    forbidden_if = ("workflow_dispatch", "||", "always(", "failure(", "cancelled(")
     if (
         not isinstance(pub_if, str)
         or RELEASE_PUBLISHED_EVENT.search(pub_if) is None
         or RELEASE_PUBLISHED_ACTION.search(pub_if) is None
-        or "workflow_dispatch" in pub_if
-        or "||" in pub_if
-        or "always(" in pub_if
-        or "failure(" in pub_if
+        or any(tok in pub_if for tok in forbidden_if)
     ):
         errors.append(
             f"{path.name}: publish job '{pub_name}' must gate execution to published release "
             f"events only"
         )
 
-    pub_steps = job_steps[pub_name]
-    if any(
-        isinstance(step.get("uses"), str) and str(step.get("uses")).startswith("actions/checkout@")
-        for step in pub_steps
-    ):
+    if _has_action(pub_steps, "actions/checkout@"):
         errors.append(f"{path.name}: publish job '{pub_name}' must not check out the repository")
-    if any(
-        isinstance(step.get("run"), str) and BUILD_OR_VERIFY_COMMAND.search(str(step.get("run")))
-        for step in pub_steps
-    ):
+    if _has_run(pub_steps, BUILD_OR_VERIFY_COMMAND):
         errors.append(
             f"{path.name}: publish job '{pub_name}' must not run verify, test, or build commands"
         )
-    if not any(
-        isinstance(step.get("uses"), str)
-        and str(step.get("uses")).startswith("actions/download-artifact@")
-        for step in pub_steps
-    ):
+    if not _has_action(pub_steps, "actions/download-artifact@"):
         errors.append(
             f"{path.name}: publish job '{pub_name}' must download verified artifacts via "
             f"actions/download-artifact"
@@ -463,24 +439,16 @@ def _check_publish_workflow(path: Path, text: str, errors: list[str]) -> None:
                 f"{path.name}: publish job '{pub_name}' needs unknown or invalid job '{upstream}'"
             )
             continue
-        upstream_perms = job_permissions[upstream]
-        if upstream_perms != {"contents": "read"}:
+        up_job = jobs[upstream]
+        if up_job.get("permissions") != {"contents": "read"}:
             errors.append(
                 f"{path.name}: upstream job '{upstream}' must have read-only permissions "
                 f"({{'contents': 'read'}})"
             )
-        upstream_steps = job_steps[upstream]
-        runs_verify = any(
-            isinstance(step.get("run"), str)
-            and BUILD_OR_VERIFY_COMMAND.search(str(step.get("run"))) is not None
-            for step in upstream_steps
-        )
-        uploads_artifact = any(
-            isinstance(step.get("uses"), str)
-            and str(step.get("uses")).startswith("actions/upload-artifact@")
-            for step in upstream_steps
-        )
-        if runs_verify and uploads_artifact:
+        up_steps = _job_steps(up_job)
+        if _has_run(up_steps, BUILD_OR_VERIFY_COMMAND) and _has_action(
+            up_steps, "actions/upload-artifact@"
+        ):
             has_verified_upstream = True
 
     if not has_verified_upstream:

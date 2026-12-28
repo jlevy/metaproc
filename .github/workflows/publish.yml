@@ -60,7 +60,6 @@ jobs:
             exit 1
           fi
           expected="${RELEASE_TAG#v}"
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           checked_out="$(git rev-parse HEAD)"
           event_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
           if [ "$checked_out" != "$event_commit" ]; then
@@ -68,9 +67,9 @@ jobs:
               "$checked_out" "$event_commit" >&2
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+          if ! git merge-base --is-ancestor "$event_commit" refs/remotes/origin/main; then
             printf 'Refusing to publish tag %s (%s): not an ancestor of origin/main\n' \
-              "$RELEASE_TAG" "$GITHUB_SHA" >&2
+              "$RELEASE_TAG" "$event_commit" >&2
             exit 1
           fi
           if ! grep -Eq "^## \[${expected//./\\.}\]" CHANGELOG.md; then
@@ -156,7 +155,7 @@ jobs:
         # `gh run rerun <run-id> --failed` against these exact verified artifacts.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: dist-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
           retention-days: 7
