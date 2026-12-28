@@ -32,7 +32,7 @@ from typing import Any
 
 import typer
 from strif import atomic_output_file
-from xflock import ForeignEntriesLeftoverError, LockTimeoutError, acquire_xflock
+from xflock import ForeignEntriesLeftoverError, LockTimeoutError, XfLock, acquire_xflock
 
 from metaproc.cli import app, get_output
 from metaproc.dispatch.retry_later import (
@@ -140,44 +140,123 @@ def resume_daemon_cmd(
         f"resume-daemon: runs_dir={runs_dir} poll={poll_interval_s}s dry_run={dry_run} once={once}"
     )
     iters = 0
-    # Locks this daemon has already warned about, so a stuck one is reported once.
-    stuck_locks: set[tuple[Path, str | None, str]] = set()
+    # Active stuck/error state per lock_path already warned about, so each stuck state
+    # logs once, resets when recovered or acquired, and prunes vanished runs each scan.
+    stuck_locks: dict[Path, tuple[object, ...]] = {}
+    # Unreleased lock handles retained after transient release OSErrors so the next scan
+    # retries releasing them instead of permanently self-deadlocking the checkpoint.
+    pending_releases: dict[Path, XfLock] = {}
     while True:
         iters += 1
         scanned = 0
         spawned = 0
         archived = 0
+        for pending_path, pending_lease in list(pending_releases.items()):
+            try:
+                released = pending_lease.release()
+            except ForeignEntriesLeftoverError as exc:
+                pending_releases.pop(pending_path, None)
+                log.warning(
+                    "resume-daemon: released lock %s (token %s) on retry, but foreign "
+                    "entries remain (%s); remove them so the next scan can acquire it",
+                    pending_path,
+                    pending_lease.token,
+                    ", ".join(exc.entries),
+                )
+            except OSError:
+                log.debug(
+                    "resume-daemon: retry release still failing for lock %s (token %s)",
+                    pending_path,
+                    pending_lease.token,
+                    exc_info=True,
+                )
+            else:
+                pending_releases.pop(pending_path, None)
+                if not released:
+                    log.warning(
+                        "resume-daemon: lock %s (token %s) was no longer held on retry "
+                        "release; another process released or reclaimed it",
+                        pending_path,
+                        pending_lease.token,
+                    )
+                else:
+                    log.info("resume-daemon: released lock %s on retry", pending_path)
+
+        seen_lock_paths: set[Path] = set()
         for checkpoint_path in _find_pending_checkpoints(runs_dir):
             scanned += 1
-            # Non-blocking idempotency so two daemon instances cannot both
-            # re-dispatch the same checkpoint.
+            # Non-blocking try-lock (`timeout=0.0`) so two daemon instances cannot both
+            # re-dispatch the same checkpoint and contended scans do not sleep.
             lock_path = _lock_path_for(checkpoint_path)
+            seen_lock_paths.add(lock_path)
+            if lock_path in pending_releases:
+                log.debug(
+                    "resume-daemon: skipping %s (prior release for %s still pending)",
+                    checkpoint_path,
+                    lock_path,
+                )
+                continue
             try:
                 lock_lease = acquire_xflock(lock_path, timeout=0.0)
             except LockTimeoutError as exc:
-                stuck = (lock_path, exc.holder_token, exc.holder_state)
-                if exc.holder_state in ("running", "contended") or stuck in stuck_locks:
+                if exc.holder_state in ("running", "contended"):
+                    stuck_locks.pop(lock_path, None)
                     log.debug(
                         "resume-daemon: skipping %s (lock held by peer; holder_state=%s)",
                         checkpoint_path,
                         exc.holder_state,
                     )
                 else:
-                    # No running peer holds it, so the next scan may find it held too: a
-                    # holder that cannot be proven dead keeps it until an operator
-                    # releases it, and xflock's message says how.
-                    stuck_locks.add(stuck)
-                    log.warning(
-                        "resume-daemon: skipping %s until its lock is free (holder_state=%s): %s",
-                        checkpoint_path,
+                    stuck_state: tuple[object, ...] = (
+                        "timeout",
+                        exc.holder_token,
                         exc.holder_state,
-                        exc,
                     )
+                    if stuck_locks.get(lock_path) == stuck_state:
+                        log.debug(
+                            "resume-daemon: skipping %s (still waiting on stuck lock; "
+                            "holder_state=%s)",
+                            checkpoint_path,
+                            exc.holder_state,
+                        )
+                    else:
+                        # No running peer holds it, so the next scan may find it held too: a
+                        # holder that cannot be proven dead keeps it until an operator
+                        # releases it, and xflock's message says how.
+                        stuck_locks[lock_path] = stuck_state
+                        log.warning(
+                            "resume-daemon: skipping %s until its lock is free "
+                            "(holder_state=%s): %s",
+                            checkpoint_path,
+                            exc.holder_state,
+                            exc,
+                        )
                 continue
             except FileNotFoundError:
                 # The run's state directory was removed after the scan found it.
+                stuck_locks.pop(lock_path, None)
                 log.debug("resume-daemon: skipping %s (state directory removed)", checkpoint_path)
                 continue
+            except OSError as exc:
+                # A single broken checkpoint (stray file/symlink, bad permissions, or
+                # unsupported mount) must not crash a multi-run daemon.
+                err_state: tuple[object, ...] = ("oserror", type(exc).__name__, exc.errno)
+                if stuck_locks.get(lock_path) == err_state:
+                    log.debug(
+                        "resume-daemon: skipping %s (lock acquire error persists: %s)",
+                        checkpoint_path,
+                        exc,
+                    )
+                else:
+                    stuck_locks[lock_path] = err_state
+                    log.warning(
+                        "resume-daemon: skipping %s (cannot acquire lock %s): %s",
+                        checkpoint_path,
+                        lock_path,
+                        exc,
+                    )
+                continue
+            stuck_locks.pop(lock_path, None)
             try:
                 try:
                     checkpoint = read_checkpoint(checkpoint_path)
@@ -271,8 +350,10 @@ def resume_daemon_cmd(
                         ", ".join(exc.entries),
                     )
                 except OSError:
+                    pending_releases[lock_path] = lock_lease
                     log.warning(
-                        "resume-daemon: failed to release lock %s; after confirming no "
+                        "resume-daemon: failed to release lock %s (will retry on next "
+                        "scan); if the daemon exits before release succeeds and no "
                         "re-dispatch process is active, release it with "
                         "xflock.release_xflock(%r, token=%r)",
                         lock_path,
@@ -289,6 +370,9 @@ def resume_daemon_cmd(
                             lock_path,
                             lock_lease.token,
                         )
+
+        for stale_path in [p for p in stuck_locks if p not in seen_lock_paths]:
+            del stuck_locks[stale_path]
 
         out.progress(
             f"resume-daemon iter={iters}: scanned={scanned} spawned={spawned} archived={archived}"

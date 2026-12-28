@@ -52,6 +52,11 @@ class TestClaimedItems:
 
         assert read_claimed_items(tmp_path, "generate-record", worker_id="0") is None
 
+    def test_clear_claimed_items_on_missing_dir_creates_nothing(self, tmp_path: Path) -> None:
+        """B7: pure deletion path does not create missing step dirs or locktmp sidecars."""
+        clear_claimed_items(tmp_path, "missing-step", worker_id="0")
+        assert not (tmp_path / ".state").exists()
+
 
 class TestStepClaimLock:
     def _lock_path(self, run_dir: Path, step_id: str) -> Path:

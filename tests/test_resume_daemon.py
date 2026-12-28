@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from typer.testing import CliRunner
-from xflock import LockTimeoutError, XfLock, release_xflock, xflock
+from xflock import LockTimeoutError, XfLock, acquire_xflock, release_xflock, xflock
 
 from metaproc.cli import app
 from metaproc.commands import resume_daemon
@@ -457,3 +457,130 @@ class TestResumeDaemon:
             ],
         )
         assert result.exit_code == 0
+
+    def test_invalid_lock_rewarns_after_recovery_and_second_incident(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A3: clearing stuck_locks on acquire lets a later invalid lock warn again."""
+        checkpoint = self._write_checkpoint(
+            tmp_path, "r1", "predict", cooling_until_ts=int(_time.time()) + 3600
+        )
+        lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
+        call_num = 0
+
+        def flaky_acquire(path: Path, **kwargs: object) -> XfLock:
+            nonlocal call_num
+            call_num += 1
+            if call_num in (1, 3):
+                raise LockTimeoutError(
+                    f"invalid lock {path}",
+                    lock_path=Path(path),
+                    holder_token=None,
+                    holder_state="invalid",
+                )
+            return acquire_xflock(path, **kwargs)  # pyright: ignore[reportArgumentType]
+
+        monkeypatch.setattr(resume_daemon, "acquire_xflock", flaky_acquire)
+        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "3",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 2, warnings
+        assert all("holder_state=invalid" in w and str(lock_path) in w for w in warnings)
+
+    def test_acquire_oserror_warns_once_and_scans_remaining_checkpoints(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A3: a broken checkpoint (NotADirectoryError) does not crash the daemon loop."""
+        broken = self._write_checkpoint(tmp_path, "r1", "broken", cooling_until_ts=0)
+        healthy = self._write_checkpoint(tmp_path, "r2", "healthy", cooling_until_ts=0)
+        # Plant a regular file at the broken checkpoint's lock path -> NotADirectoryError.
+        resume_daemon._lock_path_for(broken).write_text("stray file", encoding="utf-8")  # pyright: ignore[reportPrivateUsage]
+
+        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "2",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        # Healthy checkpoint was processed and archived despite r1 failing.
+        assert not healthy.exists()
+        assert (tmp_path / "r2" / "healthy" / ".state" / "retry_later.resumed.yaml").exists()
+        # Broken checkpoint warned once across 2 scans.
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1, warnings
+        assert "cannot acquire lock" in warnings[0]
+
+    def test_transient_release_oserror_retries_on_next_scan_without_self_deadlock(
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """B2: retaining failed XfLock handles avoids permanent self-deadlock on EIO."""
+        checkpoint = self._write_checkpoint(
+            tmp_path, "r1", "predict", cooling_until_ts=int(_time.time()) + 3600
+        )
+        lock_path = resume_daemon._lock_path_for(checkpoint)  # pyright: ignore[reportPrivateUsage]
+        real_release = XfLock.release
+        failed_once = False
+
+        def flaky_release(lock_self: XfLock) -> bool:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                # Make checkpoint ready before scan 2 so scan 2 dispatches & archives it.
+                self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+                raise OSError(errno.EIO, "transient release EIO")
+            return real_release(lock_self)
+
+        monkeypatch.setattr(XfLock, "release", flaky_release)
+        with caplog.at_level(logging.WARNING, logger=resume_daemon.__name__):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "2",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert failed_once is True
+        # Scan 2 retried release, re-acquired, dispatched, and archived the checkpoint.
+        assert not checkpoint.exists()
+        assert (tmp_path / "r1" / "predict" / ".state" / "retry_later.resumed.yaml").exists()
+        assert not lock_path.exists()

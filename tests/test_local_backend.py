@@ -214,8 +214,29 @@ class TestDelete:
         with pytest.raises(KeyError):
             backend.get_entry("claude-code-cli", "laptop")
 
+    def test_delete_on_missing_directory_creates_nothing(self, tmp_path):
+        """C4: delete_entry never creates a missing credential dir with default perms."""
+        creds_dir = tmp_path / "creds_absent"
+        backend = LocalFilesystemBackend(path=creds_dir / "credentials.json")
+        backend.delete_entry("claude-code-cli", "ghost")
+        assert not creds_dir.exists()
 
-class TestMkdirLockContention:
+    def test_pre_write_upsert_failure_keeps_parent_directory_0700(self, tmp_path):
+        """C4: even when upsert_entry fails before writing, the parent dir is 0700."""
+        creds_dir = tmp_path / "creds_etag"
+        backend = LocalFilesystemBackend(path=creds_dir / "credentials.json")
+        with pytest.raises(ConcurrentModificationError):
+            backend.upsert_entry(
+                "claude-code-cli",
+                "work",
+                blob="b",
+                state=EntryState(status="active", fp="fp"),
+                expected_etag="wrong-etag",
+            )
+        assert (creds_dir.stat().st_mode & 0o777) == 0o700
+
+
+class TestLockContention:
     """P2b.7: two concurrent upserts must serialize, both succeed."""
 
     def test_two_concurrent_pushes_both_land(self, tmp_path):

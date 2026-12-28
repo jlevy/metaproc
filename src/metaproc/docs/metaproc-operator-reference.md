@@ -566,11 +566,11 @@ Three kinds stay:
 
 Metaproc’s directory locks (listed under Directory Locks in
 `metaproc help arch-file-io`) come from
-[`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0) (`xflock f01`). A lock whose
-holder is proven dead on this machine and PID namespace (or in an earlier boot on a
-verified local-only filesystem in macOS or Linux’s initial PID namespace, when the token
-predates this boot by at least 60 seconds) is reclaimed by the next process that waits
-for it. One whose holder cannot be proven dead (on another host, on a preempted VM, in a
+[`xflock`](https://github.com/jlevy/xflock/tree/v0.1.1). A lock whose holder is proven
+dead on this machine and PID namespace (or in an earlier boot on a verified local-only
+filesystem in macOS or Linux’s initial PID namespace, when the token predates this boot
+by at least 60 seconds) is reclaimed by the next process that waits for it.
+One whose holder cannot be proven dead (on another host, on a preempted VM, in a
 container or WSL2 distribution after a reboot or restart, on a network mount across a
 reboot, or on a Linux SMB mount) is never reclaimed automatically: a waiter times out
 with a message that names the holder’s PID, host, and token, which
@@ -589,29 +589,31 @@ one, read it once from `<lock>/owner-<token>.json` (on a Linux SMB mount, inspec
 lock on the server or after stopping waiting processes, never from a contending Linux
 SMB client). Then make sure that the holder process that token names is gone on the host
 the message names, and release the lock with that token—never with one read again at
-release time.
-Run the release from a directory only you can write, and pass the lock path
-and the token as shell arguments, never inside the Python code, because whoever can
-write the lock’s directory chooses what `owner-<token>.json` holds and can plant files
-beside it. `--no-config` keeps uv from reading a `uv.toml` or `.python-version` from the
-working directory or its parents, and `python -I` keeps Python from importing modules
-from it. No flag stops uv from running a `.venv/bin/python` that it finds in the working
-directory or a parent, which is why the block starts with `cd ~`:
+release time. Run the release after leaving the lock’s directory (`cd / || exit 1`), and
+pass the lock path and the token as shell arguments, never inside the Python code,
+because whoever can write the lock’s directory chooses what `owner-<token>.json` holds
+and can plant files beside it.
+`env -u VIRTUAL_ENV -u CONDA_PREFIX` clears active-environment variables that `uv run`
+would otherwise prefer over `--no-project`, `--no-config` keeps `uv` from reading a
+`uv.toml` or `.python-version` from the working directory or its parents, `--no-build`
+forbids building an sdist, `--python "$(command -v python3)"` pins the interpreter from
+`PATH` rather than discovering a planted `.venv`, and `python -I` keeps Python from
+importing modules from the working directory:
 
 ```bash
-cd ~    # run this from a directory only you can write, never from the lock's directory
+cd / || exit 1    # leave any shared lock directory before invoking uv or python
 LOCK='<absolute lock path>'
 TOKEN='<holder_token from the timeout message>'
-# Without a timeout message, read the token once from "$LOCK"/owner-*.json before checking the holder:
-# TOKEN=$(python3 -I -c 'import json, pathlib, sys; p = [f for f in pathlib.Path(sys.argv[1]).glob("owner-*.json") if not f.is_symlink() and f.is_file()]; assert len(p) == 1, p; print(json.loads(p[0].read_text(encoding="utf-8"))["token"])' "$LOCK")
+# Without a timeout message, inspect host/pid and read the token once from "$LOCK"/owner-*.json before checking the holder:
+# TOKEN=$(python3 -I -c 'import json, os, stat, sys; dfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); names = [n for n in os.listdir(dfd) if n.startswith("owner-") and n.endswith(".json")]; assert len(names) == 1, names; fd = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd); os.close(dfd); st = os.fstat(fd); assert stat.S_ISREG(st.st_mode) and st.st_size <= 4096; f = os.fdopen(fd, "rb"); raw = f.read(4097); f.close(); assert len(raw) <= 4096; d = json.loads(raw.decode("utf-8")); assert isinstance(d, dict); tok = d.get("token"); assert isinstance(tok, str) and f"owner-{tok}.json" == names[0]; print("host=%r pid=%r token=%r" % (d.get("host"), d.get("pid"), tok), file=sys.stderr); print(tok)' "$LOCK")
 # Confirm that the holder this token names is gone, then:
-uv run --no-config --no-project --with 'xflock==0.1.0' python -I -c \
+env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build --python "$(command -v python3)" --with 'xflock==0.1.1' python -I -c \
   'import sys, xflock; print(xflock.release_xflock(sys.argv[1], token=sys.argv[2]))' \
   "$LOCK" "$TOKEN"
 ```
 
-If `UV_EXCLUDE_NEWER` is exported in your shell while `xflock==0.1.0` is within its
-14-day cool-off window, pass `--exclude-newer-package 'xflock=2026-12-27T21:00:00Z'` to
+If `UV_EXCLUDE_NEWER` is exported in your shell while `xflock==0.1.1` is within its
+14-day cool-off window, pass `--exclude-newer-package 'xflock=2026-12-27T21:32:00Z'` to
 `uv run`. `True` means the lock is released.
 `False` means the lock no longer holds that token, because it was released already or
 changed hands since you took the token; nothing is changed, so look again.
@@ -624,11 +626,11 @@ live holder.
 A lock that `xflock` reports as `invalid`—such as one holding foreign files without an
 owner record, or `owner.json` / `lock_info.json` from an unreleased development build,
 or a record written by a newer `xflock` format (in which case upgrade `xflock` instead
-of deleting it)—has no releasable `f01` token and is never reclaimed.
+of deleting it)—has no releasable token and is never reclaimed.
 For a confirmed leftover, stop every Metaproc process that uses the lock, then remove
 `<lock>/` together with any `.<name>.locktmp/` beside it and any other development
 leftovers listed under Directory Locks in `metaproc help arch-file-io`. See
-[`xflock` Operator Recovery](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md#operator-recovery).
+[`xflock` Operator Recovery](https://github.com/jlevy/xflock/blob/v0.1.1/docs/xflock-reference.md#operator-recovery).
 
 ## Iterating on a Single Step
 
@@ -1101,7 +1103,9 @@ defaults Metaproc itself wrote there.
 When only those defaults changed, as after an upgrade, it replaces them and logs a
 warning naming the keys; it records the defaults it wrote in
 `.gemini/.metaproc-settings.json` beside the file.
-Workspace settings remain after the invocation so retries use the same bytes.
+Workspace settings remain after the invocation so retries use the same bytes, and an
+empty `.gemini/..metaproc-settings.lock.locktmp/` sidecar directory remains beside the
+lock path for `xflock`.
 
 Under the default scope each private home has its own Gemini project registry, so
 launches do not share one.
@@ -1605,8 +1609,13 @@ or the user running it owns; it refuses a link that anyone else owns, since whoe
 the link chooses which run it names, so name the run directory itself.
 Inside the run, it refuses a `.state/`, status file or lease that is a symbolic link,
 and, without `--force`, a status file or lease owned by a user other than the run
-directory’s owner. It clears a lease only through the `.state/` it opened.
-Run as root on another user’s run, it then signals only processes that run as that user.
+directory’s owner.
+It clears a lease only through the `.state/` it opened, and refuses to
+acquire `xflock` inside a `.state/` owned by another user (`lease_cleared: false` with
+`lease_error`) so running as root on another user’s run never creates lock directories
+in their tree.
+Run as root on another user’s run, it then signals only processes that run
+as that user.
 
 Useful options:
 

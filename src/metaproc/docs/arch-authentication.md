@@ -6,7 +6,7 @@ status: Draft — partial currency notice below
 ---
 # Architecture: Authentication and Credentials
 
-**Date:** 2026-04-21 (last updated 2026-12-27) **Status:** Draft — partial currency
+**Date:** 2026-04-21 (last updated 2026-12-28) **Status:** Draft — partial currency
 notice below
 
 ## Currency notice (2026-04-28)
@@ -1462,8 +1462,8 @@ is eliminated.
   `holder_state` is `running` or `contended` (the label is busy), and, conditioned on
   the holder being a live dispatch, when it is `unknown` (the holder could not be proven
   dead, which is how both a busy label held from another host and a stuck lock look).
-  A lock that `xflock` reports as `invalid` has no releasable `f01` token; remove it
-  only after every process that uses it has stopped.
+  A lock that `xflock` reports as `invalid` has no releasable token; remove it only
+  after every process that uses it has stopped.
   `metaproc help arch-file-io` (Directory Locks) and the operator reference (Clearing
   Stuck Locks) give the commands.
 - Materialize-failure release: if `materialize_credential` raises mid-acquire, the lock

@@ -7,7 +7,7 @@ user's live process (``hidepid=2``). Windows never uses ``os.kill(pid, 0)``: CPy
 maps signal ``0`` to ``CTRL_C_EVENT`` there.
 
 The rule mirrors the scoped process-liveness contract used by ``xflock``
-(``xflock f01``) for directory locks (where ``xflock`` additionally requires a
+for directory locks (where ``xflock`` additionally requires a
 verified local-only filesystem and a 60-second boot-time margin for earlier-boot
 reclaim):
 
@@ -268,7 +268,7 @@ def hash_machine_id(platform_id: bytes) -> str:
     """Return the recorded machine id for a platform identifier.
 
     The first 32 hex digits of HMAC-SHA256 keyed by *platform_id* over
-    ``xflock machine_id`` (``xflock f01`` ``XF-JSN-05``): equal identifiers give equal
+    ``xflock machine_id`` (``xflock`` ``XF-JSN-05``): equal identifiers give equal
     values, and the value does not reveal the identifier.
     """
     digest = hmac.digest(platform_id, _MACHINE_ID_HMAC_MESSAGE, hashlib.sha256)
@@ -420,8 +420,9 @@ def is_previous_boot_of_local_machine(
     scope and, on Linux, both are the initial PID namespace, and both boot ids are exact
     kernel boot ids (:func:`_is_exact_boot_id`) that differ. ``boot:<int>`` fallback ids
     are derived from the wall clock, so a mismatch between them proves nothing, and a
-    boot id written in another form may name this very boot. This is strif
-    ``dir_lock``'s earlier-boot rule (rule 6.2).
+    boot id written in another form may name this very boot. This matches ``xflock``'s
+    earlier-boot rule (rule 6.2), where ``xflock`` additionally gates earlier-boot
+    reclaim on a verified local-only filesystem and a 60-second boot-time margin.
 
     Containers started from one image share a machine id, and a container recreated
     after a reboot can show the same PID namespace inode, so a record from any PID

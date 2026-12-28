@@ -27,7 +27,7 @@ class OutputFormat(StrEnum):
 
 
 # C0 and C1 controls, DEL, lone surrogates, and the characters that reorder or break
-# lines: the characters strif's lock records forbid in their text fields.
+# lines: the characters xflock's lock records forbid in their text fields.
 _TERMINAL_UNSAFE_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
 )

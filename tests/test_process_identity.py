@@ -142,7 +142,7 @@ def test_create_time_later_than_the_live_start_is_unknown_not_reused() -> None:
     assert live is not None
     assert process_identity_matches(pid, create_time=live) is True
     assert process_identity_matches(pid, create_time=live - 60.0) is False
-    # As with start ticks, and as in strif: no process that held the PID started later.
+    # As with start ticks, and as in xflock: no process that held the PID started later.
     assert process_identity_matches(pid, create_time=live + 60.0) is None
 
 
@@ -209,10 +209,10 @@ def test_container_record_never_proves_an_earlier_boot(
 ) -> None:
     """Containers from one image share a machine id and can show one namespace number.
 
-    Strif review M1: with the same host name, machine id and PID namespace inode, a live
-    container's lock looked like a leftover of an earlier boot. Only a record and a
-    reader both in the initial PID namespace prove an earlier boot; anything else is
-    unknown, so a container's slot or lock needs an operator after a reboot.
+    xflock earlier-boot rule: with the same host name, machine id and PID namespace
+    inode, a live container's lock would look like a leftover of an earlier boot. Only a
+    record and a reader both in the initial PID namespace prove an earlier boot; anything
+    else is unknown, so a container's slot or lock needs an operator after a reboot.
     """
     monkeypatch.setattr(pl, "local_host", lambda: _THIS_HOST)
     monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
@@ -313,7 +313,7 @@ def test_generic_host_names_never_prove_an_earlier_boot(
 
 
 def test_empty_host_name_never_proves_an_earlier_boot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strif review N5: an empty host name never qualifies, even when this host's is empty."""
+    """Earlier-boot rule: an empty host name never qualifies, even when this host's is empty."""
     monkeypatch.setattr(pl, "local_host", lambda: "")
     monkeypatch.setattr(pl, "local_boot_id", lambda: _THIS_BOOT)
     monkeypatch.setattr(pl, "local_machine_id", lambda: _THIS_MACHINE)
@@ -356,7 +356,7 @@ def test_earlier_boot_rule_takes_only_canonical_kernel_boot_ids(
     recorded_boot: str,
     expected: bool,
 ) -> None:
-    """Strif review N1: a boot id is exact only in its platform's canonical form.
+    """Earlier-boot rule: a boot id is exact only in its platform's canonical form.
 
     The same boot written another way (another letter case, no hyphens, braces, another
     prefix) may name this very boot, so a mismatch with it is unknown, never dead.
@@ -381,7 +381,7 @@ def test_earlier_boot_rule_takes_only_canonical_kernel_boot_ids(
 def test_this_boot_written_another_way_never_proves_a_live_owner_dead(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Strif review N1: this process's own record, with only its boot id rewritten."""
+    """Earlier-boot rule: this process's own record, with only its boot id rewritten."""
     current = pl.local_boot_id()
     if current is None or not pl._is_exact_boot_id(current):
         pytest.skip(f"no exact kernel boot id here: {current!r}")
@@ -594,7 +594,7 @@ def test_reader_in_another_time_namespace_never_takes_a_live_lease(tmp_path: Pat
         holder.wait()
 
 
-# The two normative test vectors of xflock f01 (`XF-JSN-05`, `machine_id`
+# The two normative test vectors of xflock (`XF-JSN-05`, `machine_id`
 # derivation): a Linux machine id and a macOS hardware UUID.
 _XFLOCK_MACHINE_ID_VECTORS = [
     (b"0123456789abcdef0123456789abcdef", "d37febb2c74b26b885fd490fa98c892c"),
@@ -604,7 +604,7 @@ _XFLOCK_MACHINE_ID_VECTORS = [
 
 @pytest.mark.parametrize(("raw", "expected"), _XFLOCK_MACHINE_ID_VECTORS)
 def test_machine_id_matches_xflock_test_vectors(raw: bytes, expected: str) -> None:
-    """The recorded machine id matches xflock f01 XF-JSN-05, bit for bit."""
+    """The recorded machine id matches xflock XF-JSN-05, bit for bit."""
     assert hash_machine_id(raw) == expected
     assert hmac.new(raw, b"xflock machine_id", hashlib.sha256).hexdigest()[:32] == expected
 
@@ -683,8 +683,8 @@ def test_pid_that_psutil_cannot_see_is_confirmed_with_kill(
 ) -> None:
     """Review F2: a ``/proc`` with ``hidepid=2`` hides another user's live process.
 
-    psutil then raises ``NoSuchProcess``, so ``kill(pid, 0)`` decides, as in strif's
-    rule 6.3: ``EPERM`` (or success) is a process that exists, ``ESRCH`` is gone.
+    psutil then raises ``NoSuchProcess``, so ``kill(pid, 0)`` decides, matching xflock's
+    liveness rules: ``EPERM`` (or success) is a process that exists, ``ESRCH`` is gone.
     """
     calls: list[tuple[int, int]] = []
 
@@ -816,7 +816,7 @@ def _linux_stat_state(pid: int) -> tuple[str, int]:
 
 @linux_only
 def test_zombie_thread_group_leader_with_live_threads_is_alive() -> None:
-    """Review A2 (#141): strif's rule 6.3 keeps a zombie leader with live threads alive.
+    """xflock liveness rule: keeps a zombie thread-group leader with live threads alive.
 
     State ``Z`` describes only the thread-group leader. When its main thread calls
     ``pthread_exit`` while another thread runs, the process still runs, so its lease,

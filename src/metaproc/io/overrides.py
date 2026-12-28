@@ -139,18 +139,21 @@ def clear_override(
     target_fd = tuple(sorted(for_downstream)) if for_downstream else None
     target_key = (step, item, target_fd)
 
-    with xflock(_overrides_lock_path(run_dir), make_parents=True):
-        doc = read_overrides(run_dir)
-        if doc is None:
-            return False
+    try:
+        with xflock(_overrides_lock_path(run_dir), make_parents=False):
+            doc = read_overrides(run_dir)
+            if doc is None:
+                return False
 
-        original_len = len(doc.entries)
-        doc.entries = [e for e in doc.entries if _entry_key(e) != target_key]
+            original_len = len(doc.entries)
+            doc.entries = [e for e in doc.entries if _entry_key(e) != target_key]
 
-        if len(doc.entries) == original_len:
-            return False
+            if len(doc.entries) == original_len:
+                return False
 
-        _write_overrides(run_dir, doc)
+            _write_overrides(run_dir, doc)
+    except FileNotFoundError:
+        return False
     log.info("Override cleared: step=%s item=%s", step, item)
     return True
 

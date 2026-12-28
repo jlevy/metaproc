@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_NPMRC_SETTINGS = {
@@ -34,6 +37,23 @@ PYPI_FILES_PREFIX = "https://files.pythonhosted.org/packages/"
 # uv adds these build requirements without recording them in uv.lock, so neither the
 # lock rules below nor `uv lock --check` would see a source from outside PyPI there.
 UV_UNLOCKED_BUILD_DEPENDENCIES = "extra-build-dependencies"
+# Other uv build-execution and index/link settings that either inject unlocked build
+# behavior or redirect resolution away from PyPI (including unlocked `--no-project`
+# wheel smoke runs).
+UV_FORBIDDEN_BUILD_AND_INDEX_KEYS = (
+    "extra-build-variables",
+    "no-build-isolation",
+    "no-build-isolation-package",
+    "allow-insecure-host",
+    "index",
+    "default-index",
+    "index-url",
+    "extra-index-url",
+    "find-links",
+    "pip",
+)
+SHA256_LOCK_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
+ISO8601_UTC_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 # A uv source other than PyPI gets no cool-off and ships nothing a user installs, so one
 # is allowed only as a git commit, and only while a comment line directly above the
 # `[tool.uv.sources]` header names its package and the tracked issue that removes it,
@@ -129,19 +149,57 @@ def _check_uv(root: Path, errors: list[str]) -> None:
     config = tomllib.loads((root / "uv.toml").read_text(encoding="utf-8"))
     if config.get("exclude-newer") != UV_COOL_OFF:
         errors.append(f"uv.toml must set exclude-newer to {UV_COOL_OFF}")
+    _check_exclude_newer_package("uv.toml", config.get("exclude-newer-package"), errors)
     _check_unlocked_build_dependencies("uv.toml", config, errors)
     _check_uv_sources(root, errors)
+
+
+def _check_exclude_newer_package(where: str, raw_overrides: object, errors: list[str]) -> None:
+    """Validate package-scoped cool-off ceilings as non-future ISO-8601 UTC timestamps."""
+    if raw_overrides is None:
+        return
+    if not isinstance(raw_overrides, dict):
+        errors.append(f"{where} [exclude-newer-package] must be a table of UTC timestamps")
+        return
+    now = datetime.now(tz=UTC)
+    for pkg, value in cast(dict[object, object], raw_overrides).items():
+        if not isinstance(pkg, str) or not pkg:
+            errors.append(f"{where} [exclude-newer-package] package name {pkg!r} must be a string")
+            continue
+        if not isinstance(value, str) or ISO8601_UTC_TIMESTAMP.fullmatch(value) is None:
+            errors.append(
+                f"{where} [exclude-newer-package] {pkg} must be a UTC timestamp "
+                f"(YYYY-MM-DDTHH:MM:SSZ), got {value!r}"
+            )
+            continue
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            errors.append(
+                f"{where} [exclude-newer-package] {pkg} has invalid UTC timestamp {value!r}"
+            )
+            continue
+        if parsed > now:
+            errors.append(
+                f"{where} [exclude-newer-package] {pkg} timestamp {value!r} must not be in the future"
+            )
 
 
 def _check_unlocked_build_dependencies(
     where: str, uv_settings: dict[str, object], errors: list[str]
 ) -> None:
-    """Fail on build requirements that uv adds without recording them in ``uv.lock``."""
+    """Fail on unlocked build-execution settings and custom index/link overrides."""
     if uv_settings.get(UV_UNLOCKED_BUILD_DEPENDENCIES):
         errors.append(
             f"{where} {UV_UNLOCKED_BUILD_DEPENDENCIES} must be empty: uv does not lock "
             "these build requirements, so no lock check covers where they come from"
         )
+    for key in UV_FORBIDDEN_BUILD_AND_INDEX_KEYS:
+        if key in uv_settings and (key in ("default-index", "index-url") or bool(uv_settings[key])):
+            errors.append(
+                f"{where} {key} must not be set: unlocked build settings and custom "
+                "index/link overrides bypass the PyPI-only supply-chain policy"
+            )
 
 
 def _check_uv_sources(root: Path, errors: list[str]) -> None:
@@ -152,14 +210,15 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
     unless an allow comment directly above ``[tool.uv.sources]`` names the package (see
     ``ALLOW_NON_REGISTRY_SOURCE``). An allowed package passes only as a git source pinned
     to a full commit SHA, locked at that commit, or as a PyPI package. Every sdist and
-    wheel the lock records must come from ``PYPI_FILES_PREFIX``. Build requirements must
-    be exact ``name==version`` pins, and ``[tool.uv]`` may add none that uv leaves out of
-    the lock (``extra-build-dependencies``). The check does not ask the registry whether
-    a release exists, so it needs no network.
+    wheel the lock records must come from ``PYPI_FILES_PREFIX`` and carry a valid
+    ``sha256:`` digest. Build requirements must be a non-empty list of exact
+    ``name==version`` pins with no ``backend-path``, and neither ``uv.toml`` nor
+    ``[tool.uv]`` may set unlocked build settings or custom index/link overrides. The
+    check does not ask the registry whether a release exists, so it needs no network.
     """
     pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
     pyproject = tomllib.loads(pyproject_text)
-    allowed = _allowed_non_registry_sources(pyproject_text)
+    allowed = _allowed_non_registry_sources(pyproject_text, existing_keys=pyproject)
     hint = (
         "or pin it to a full commit SHA as a git source named in a "
         f"`# supply-chain: allow-non-registry-source <name> until <issue>` comment line "
@@ -167,6 +226,12 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
     )
     tool = cast(dict[str, object], pyproject.get("tool", {}))
     uv = cast(dict[str, object], tool.get("uv", {}))
+    for cool_off_key in ("exclude-newer", "exclude-newer-package"):
+        if cool_off_key in uv:
+            errors.append(
+                f"pyproject.toml [tool.uv] {cool_off_key} must not be set: "
+                "uv.toml owns cool-off policy"
+            )
     _check_unlocked_build_dependencies("pyproject.toml [tool.uv]", uv, errors)
     sources = cast(dict[str, object], uv.get("sources", {}))
     # The uv.lock source each allowed git pin must lock as.
@@ -180,28 +245,67 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
         errors.append(f"pyproject.toml [tool.uv.sources] {name} must resolve from PyPI, {hint}")
 
     project = cast(dict[str, object], pyproject.get("project", {}))
+    project_name = project.get("name")
     lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+    seen_self = 0
     for package_value in cast(list[object], lock.get("package", [])):
         if not isinstance(package_value, dict):
             continue
         package = cast(dict[str, object], package_value)
         name = str(package.get("name", ""))
         source = package.get("source", {})
-        if name == project.get("name"):
+        if name == project_name:
+            seen_self += 1
+            if seen_self > 1:
+                errors.append(f"uv.lock {name} appears more than once for the root project")
+            if source not in ({"editable": "."}, {"virtual": "."}) or _has_artifacts(package):
+                errors.append(
+                    f"uv.lock {name} must use editable or virtual local source '.' "
+                    "with no external artifacts"
+                )
             continue
-        errors.extend(
-            f"uv.lock {name} {kind} {location!r} must be downloaded from {PYPI_FILES_PREFIX}"
-            for kind, location in _artifact_locations(package)
-            if not (isinstance(location, str) and location.startswith(PYPI_FILES_PREFIX))
-        )
+
+        artifact_entries = _package_artifact_entries(name, package, errors)
+        for kind, entry in artifact_entries:
+            if not isinstance(entry, dict):
+                errors.append(
+                    f"uv.lock {name} {kind} {entry!r} must be downloaded from {PYPI_FILES_PREFIX}"
+                )
+                continue
+            entry_dict = cast(dict[str, object], entry)
+            location = entry_dict.get("url", entry_dict)
+            if not (isinstance(location, str) and location.startswith(PYPI_FILES_PREFIX)):
+                errors.append(
+                    f"uv.lock {name} {kind} {location!r} must be downloaded from "
+                    f"{PYPI_FILES_PREFIX}"
+                )
+            digest = entry_dict.get("hash")
+            if not (isinstance(digest, str) and SHA256_LOCK_HASH.fullmatch(digest)):
+                errors.append(f"uv.lock {name} {kind} must declare a valid sha256 hash")
+
         if source == {"registry": UV_REGISTRY}:
+            if not artifact_entries:
+                errors.append(f"uv.lock {name} must declare at least one sdist or wheel artifact")
             continue
         if name in pinned and source == {"git": pinned[name]}:
             continue
         errors.append(f"uv.lock {name} must resolve from {UV_REGISTRY}, {hint}")
 
-    build_system = cast(dict[str, object], pyproject.get("build-system", {}))
-    for requirement in cast(list[object], build_system.get("requires", [])):
+    build_system_raw = pyproject.get("build-system")
+    if not isinstance(build_system_raw, dict):
+        errors.append("pyproject.toml must declare a [build-system] table")
+        return
+    build_system = cast(dict[str, object], build_system_raw)
+    if "backend-path" in build_system:
+        errors.append("pyproject.toml [build-system] must not set backend-path")
+    requires_raw = build_system.get("requires")
+    if not isinstance(requires_raw, list) or not requires_raw:
+        errors.append(
+            "pyproject.toml [build-system] requires must be a non-empty list of exact "
+            "name==version pins"
+        )
+        return
+    for requirement in cast(list[object], requires_raw):
         if not isinstance(requirement, str) or not EXACT_BUILD_REQUIREMENT.fullmatch(
             requirement.strip()
         ):
@@ -211,25 +315,24 @@ def _check_uv_sources(root: Path, errors: list[str]) -> None:
             )
 
 
-def _artifact_locations(package: dict[str, object]) -> list[tuple[str, object]]:
-    """Each sdist and wheel a ``uv.lock`` package records, with its URL (or other locator).
+def _has_artifacts(package: dict[str, object]) -> bool:
+    return package.get("sdist") is not None or bool(package.get("wheels"))
 
-    An artifact recorded by ``path`` or without a ``url`` yields its whole table, which
-    no URL prefix matches.
-    """
+
+def _package_artifact_entries(
+    name: str, package: dict[str, object], errors: list[str]
+) -> list[tuple[str, object]]:
+    """Collect raw ``sdist`` and ``wheels`` entries from a ``uv.lock`` package table."""
     artifacts: list[tuple[str, object]] = []
-    sdist = package.get("sdist")
-    if sdist is not None:
-        artifacts.append(("sdist", sdist))
-    wheels = package.get("wheels", [])
-    artifacts.extend(("wheel", wheel) for wheel in cast(list[object], wheels or []))
-    return [
-        (
-            kind,
-            cast(dict[str, object], entry).get("url", entry) if isinstance(entry, dict) else entry,
-        )
-        for kind, entry in artifacts
-    ]
+    if "sdist" in package:
+        artifacts.append(("sdist", package["sdist"]))
+    if "wheels" in package:
+        wheels = package["wheels"]
+        if not isinstance(wheels, list):
+            errors.append(f"uv.lock {name} wheels must be a list")
+        else:
+            artifacts.extend(("wheel", wheel) for wheel in cast(list[object], wheels))
+    return artifacts
 
 
 def _git_pin(entry: object) -> str | None:
@@ -245,15 +348,37 @@ def _git_pin(entry: object) -> str | None:
     if set(pin) != {"git", "rev"} or not isinstance(git, str) or not isinstance(rev, str):
         return None
     if (
-        not git.startswith("https://")
+        "\\" in git
         or any(c in git for c in "?#@")
+        or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in git)
         or not FULL_SHA.fullmatch(rev)
+    ):
+        return None
+    parsed = urlsplit(git)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query != ""
+        or parsed.fragment != ""
     ):
         return None
     return f"{git}?rev={rev}#{rev}"
 
 
-def _allowed_non_registry_sources(pyproject_text: str) -> set[str]:
+def _comment_probe_key(existing_keys: Mapping[str, object]) -> str:
+    candidate = _COMMENT_PROBE
+    suffix = 0
+    while candidate in existing_keys:
+        suffix += 1
+        candidate = f"{_COMMENT_PROBE}-{suffix}"
+    return candidate
+
+
+def _allowed_non_registry_sources(
+    pyproject_text: str, *, existing_keys: Mapping[str, object] | None = None
+) -> set[str]:
     """The package names that allow comments directly above ``[tool.uv.sources]`` name.
 
     Only the run of comment lines that ends at the header counts, and only a line that
@@ -262,6 +387,7 @@ def _allowed_non_registry_sources(pyproject_text: str) -> set[str]:
     U+2028 and U+2029, which TOML reads as ordinary characters, and so let allow text
     that follows a key on the same line pass as a comment line.
     """
+    probe_key = _comment_probe_key(existing_keys or {})
     lines = [line.removesuffix("\r") for line in pyproject_text.split("\n")]
     allowed: set[str] = set()
     for header, line in enumerate(lines):
@@ -270,21 +396,22 @@ def _allowed_non_registry_sources(pyproject_text: str) -> set[str]:
         above = header - 1
         while above >= 0 and lines[above].lstrip().startswith("#"):
             match = ALLOW_NON_REGISTRY_SOURCE.fullmatch(lines[above].strip())
-            if match is not None and _is_toml_comment(lines, above):
+            if match is not None and _is_toml_comment(lines, above, probe_key):
                 allowed.add(match.group("name"))
             above -= 1
     return allowed
 
 
-def _is_toml_comment(lines: list[str], index: int) -> bool:
+def _is_toml_comment(lines: list[str], index: int, probe_key: str = _COMMENT_PROBE) -> bool:
     """Whether TOML reads ``lines[index]`` as a comment rather than as string content.
 
-    The line is replaced with an array-of-tables header: outside a string that adds a
-    top-level key, and inside one it is only text.
+    The line is replaced with an array-of-tables header using a key absent from the
+    original document: outside a string that adds a top-level key, and inside one it is
+    only text.
     """
-    probed = [*lines[:index], f"[[{_COMMENT_PROBE}]]", *lines[index + 1 :]]
+    probed = [*lines[:index], f"[[{probe_key}]]", *lines[index + 1 :]]
     try:
-        return _COMMENT_PROBE in tomllib.loads("\n".join(probed))
+        return probe_key in tomllib.loads("\n".join(probed))
     except tomllib.TOMLDecodeError:
         return False
 

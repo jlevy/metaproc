@@ -9,7 +9,7 @@ status: Approved
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-12-27) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-28) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -479,9 +479,9 @@ whose resolved limit differs.
 No daemon is required; a later acquisition reclaims a slot once its owner and its
 recorded child are proven dead.
 Host slots, orchestrator leases, and directory locks judge an owner by the same scoped
-liveness model used by [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0)
-(`xflock f01`; `xflock` additionally gates earlier-boot reclaim on a verified local-only
-filesystem and a 60-second boot-time margin):
+liveness model used by [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.1) (`xflock`
+additionally gates earlier-boot reclaim on a verified local-only filesystem and a
+60-second boot-time margin):
 
 - **Current boot.** An owner is probed by PID and start time only when its record names
   this host name, machine id, boot-session id, Linux PID namespace, and Linux time
@@ -599,10 +599,10 @@ filesystems such as NFS, Filestore, and SMB:
 - `flock` and `fcntl` semantics differ across platforms and filesystems.
   They are a common agent suggestion, but they are not the RunPool locking primitive.
 
-The reusable mutex is [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0)
-(`xflock f01`: a directory holding `owner-<token>.json`, with a persistent
-`.<name>.locktmp/` sidecar and fail-closed dead-owner reclaim; see the
-[`xflock` reference](https://github.com/jlevy/xflock/blob/v0.1.0/docs/xflock-reference.md)).
+The reusable mutex is [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.1) (a
+directory holding `owner-<token>.json`, with a persistent `.<name>.locktmp/` sidecar and
+fail-closed dead-owner reclaim; see the
+[`xflock` reference](https://github.com/jlevy/xflock/blob/v0.1.1/docs/xflock-reference.md)).
 `host_admission.py` owns the RunPool slot lease format because it tracks both owner and
 launched child PIDs with process start-time evidence and an unrecorded-child grace
 period.

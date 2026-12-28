@@ -134,6 +134,13 @@ class TestClearOverride:
         run_dir = _run_dir(tmp_path)
         assert clear_override(run_dir, step="a") is False
 
+    def test_returns_false_and_creates_nothing_when_state_dir_absent(self, tmp_path: Path) -> None:
+        """B7: pure deletion path does not create missing .state/ or locktmp sidecar."""
+        run_dir = tmp_path / "missing-state-run"
+        run_dir.mkdir()
+        assert clear_override(run_dir, step="a") is False
+        assert not (run_dir / ".state").exists()
+
 
 class TestIsStepOverridden:
     def _make_doc(self, entries: list[dict[str, Any]]) -> OverridesDocument:

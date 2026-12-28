@@ -66,6 +66,13 @@ makes the destination briefly absent and several of these are polled continuousl
 | `runpool-status.yaml` (worker-scoped) | `<run>/.state/workers/worker-<id>/` | `RunPoolStatus` | atomic, rewritten each tick | `runpool/status.py:write_status` | human, `metaproc pool`, metabrowser |
 | `pool-kill-requested.yaml` | `<run>/.state/` or `<run>/.state/steps/<step>/` | ad-hoc dict | atomic, once, never through a symbolic link | `runpool/kill.py:kill_pool` | engine pool loop |
 
+Cross-process directory locks under `<run>/.state/` (`orchestrator-lease.lock`,
+`.overrides.lock`, `retry_later.yaml.lock`) and `<run>/.state/steps/<step>/`
+(`.claim.lock`) leave one persistent empty hidden sidecar directory, `.<name>.locktmp/`,
+beside each lock path (for dotfile locks such as `.overrides.lock`,
+`..overrides.lock.locktmp/`); see
+[arch-file-io-utilities.md § Directory Locks](arch-file-io-utilities.md#directory-locks).
+
 ## Stream artifacts (JSONL)
 
 Append-only operational streams under `<run>/.logs/`. Line-recoverable, parseable in

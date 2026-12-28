@@ -51,25 +51,28 @@ version number.
 
 Eight exact first-party releases are exempt from the ordinary cool-off for this release:
 
-- `xflock==0.1.0`, adopted with the owner’s explicit first-party cool-off exemption on
+- `xflock==0.1.1`, adopted with the owner’s explicit first-party cool-off exemption on
   2026-12-27. Standalone MIT-licensed library from the
-  [`jlevy/xflock`](https://github.com/jlevy/xflock/tree/v0.1.0) repository (tag
-  `v0.1.0`, commit `f50bd1aef56cc1272f33a458e298954d9306f37a`), Python `>=3.11,<4.0`
-  floor, zero runtime dependencies, and zero installation hooks.
-  Both PyPI artifacts (uploaded `2026-12-27T20:49:34Z`–`20:49:35Z`) are non-yanked and
+  [`jlevy/xflock`](https://github.com/jlevy/xflock/tree/v0.1.1) repository (tag
+  `v0.1.1`, commit `0320f05ef04a12c757f3f9369b8a233fa9b94915`), Python `>=3.11,<4.0`
+  floor, zero runtime dependencies, zero installation hooks, and published via tokenless
+  OIDC Trusted Publishing.
+  Reviewed from `v0.1.0` to `v0.1.1`: two commits updating release publishing docs and
+  version metadata with no protocol, API, or runtime changes.
+  Both PyPI artifacts (uploaded `2026-12-27T21:31:30Z`–`21:31:31Z`) are non-yanked and
   match the SHA-256 digests in the GitHub release’s `release-manifest.json`: wheel
-  `xflock-0.1.0-py3-none-any.whl`
-  (`66b6403e6ad7c1c03e463e18bb0629ac2ee808bf4a27f7776783747c40715b83`) and sdist
-  `xflock-0.1.0.tar.gz`
-  (`498dc38fb37c34b50a0aaee5144b344efc1bf3e3e11c827a390cac07e8a08925`). It provides the
-  `xflock f01` cross-platform directory mutex replacing `metaproc.io.mkdir_lock`: staged
+  `xflock-0.1.1-py3-none-any.whl`
+  (`c2cb7bf2ed97d8cf3f4687ca49bdeeb560df9850ce164fe95df4e531616d836e`) and sdist
+  `xflock-0.1.1.tar.gz`
+  (`13203a7e9b531270170588f8cdb393c08f724b40c1b22759041f6a81ace44dd9`). It provides the
+  cross-platform directory mutex replacing `metaproc.io.mkdir_lock`: staged
   `owner-<token>.json` published in one atomic `os.rename` with `fsync=True` by default,
   persistent `.<name>.locktmp/` sidecar directory, dotfile lock support, token-bound
   retirement without tombstones or hazard guards, fail-closed proven-dead-only local
   reclaim (with verified-local earlier-boot checks and a 60-second boot-time margin),
   structured `LockTimeoutError.holder_state`, `LockLostError` and
   `ForeignEntriesLeftoverError`, and Linux FUSE mount refusal (`ENOTSUP`). Relocking
-  adds only `xflock==0.1.0` with zero transitive changes;
+  adds only `xflock==0.1.1` with zero transitive changes;
 
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
   on 2026-10-25. Reviewed against `0.8.0`: same MIT license, `jlevy/softschema` source

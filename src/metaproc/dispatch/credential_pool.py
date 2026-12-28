@@ -918,6 +918,13 @@ class LocalFilesystemBackend:
 
     # ── Write ─────────────────────────────────────────────────
 
+    def _ensure_private_parent_dir(self) -> None:
+        """Create the credential directory with mode 0700 before locking or writing."""
+        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Ensure parent dir is 0700 even when it pre-existed or umask widened mode.
+        with contextlib.suppress(OSError):
+            self._path.parent.chmod(0o700)
+
     def _write_document(self, doc: dict[str, Any]) -> None:
         """Atomic write via strif.atomic_output_file + 0600 perms.
 
@@ -927,10 +934,7 @@ class LocalFilesystemBackend:
         """
 
         doc["schema_version"] = self.SCHEMA_VERSION
-        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # Ensure parent dir is 0700 even when it pre-existed.
-        with contextlib.suppress(OSError):
-            self._path.parent.chmod(0o700)
+        self._ensure_private_parent_dir()
         with atomic_output_file(self._path) as tmp:
             Path(tmp).write_text(_json.dumps(doc, indent=2), encoding="utf-8")
             Path(tmp).chmod(0o600)
@@ -946,7 +950,8 @@ class LocalFilesystemBackend:
     ) -> str:
 
         validate_operator_label(label)
-        with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=True):
+        self._ensure_private_parent_dir()
+        with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=False):
             current_etag = self._compute_etag()
             if expected_etag is not None and current_etag != expected_etag:
                 msg = (
@@ -1025,21 +1030,24 @@ class LocalFilesystemBackend:
 
     def delete_entry(self, adapter: str, label: str) -> None:
 
-        with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=True):
-            doc = self._load_document()
-            adapters = doc.get("adapters")
-            if not isinstance(adapters, dict):
-                return
-            block = cast("dict[str, Any]", adapters).get(adapter)
-            if not isinstance(block, dict):
-                return
-            entries_map = cast("dict[str, Any]", block).get("entries")
-            if not isinstance(entries_map, dict):
-                return
-            entries_typed = cast("dict[str, Any]", entries_map)
-            if label in entries_typed:
-                del entries_typed[label]
-                self._write_document(doc)
+        try:
+            with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=False):
+                doc = self._load_document()
+                adapters = doc.get("adapters")
+                if not isinstance(adapters, dict):
+                    return
+                block = cast("dict[str, Any]", adapters).get(adapter)
+                if not isinstance(block, dict):
+                    return
+                entries_map = cast("dict[str, Any]", block).get("entries")
+                if not isinstance(entries_map, dict):
+                    return
+                entries_typed = cast("dict[str, Any]", entries_map)
+                if label in entries_typed:
+                    del entries_typed[label]
+                    self._write_document(doc)
+        except FileNotFoundError:
+            return
 
 
 def local_backend(

@@ -33,6 +33,7 @@ returned :class:`SlotLease` carries.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import logging
@@ -198,6 +199,10 @@ def vehicle_b_lock_dir() -> Path:
 _WINDOWS_RESERVED_NAME_RE = re.compile(
     r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE
 )
+# xflock XF-NAM-02 requires ASCII [A-Za-z0-9._][A-Za-z0-9._-]{0,127}(?<!\.).
+# Combined with the 5-character ".lock" suffix, a safe non-dot label stem must
+# start with an ASCII alphanumeric/underscore and be at most 123 characters.
+_XFLOCK_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,122}$")
 
 
 def vehicle_b_label_lock_path(adapter: str, label: str) -> Path:
@@ -206,14 +211,23 @@ def vehicle_b_label_lock_path(adapter: str, label: str) -> Path:
     Stable across attempts so two parallel dispatches against the
     same label serialize through the same dir. Sanitized via the
     same path-segment rule slot dirs use, plus xflock's XF-NAM-02
-    guard against Windows reserved device names, so labels with
-    awkward characters or reserved stems don't break the lock
-    filesystem layout.
+    lock-name grammar (ASCII only, no leading ``-`` or ``.``, no
+    trailing ``.``, no Windows reserved device stems, length <= 128
+    with ``.lock``), so every valid operator label produces a valid
+    xflock path.
     """
     safe_label = _safe_path_segment(label)
-    if _WINDOWS_RESERVED_NAME_RE.match(safe_label) or safe_label.endswith("."):
+    if (
+        _XFLOCK_SAFE_LABEL_RE.fullmatch(safe_label) is None
+        or _WINDOWS_RESERVED_NAME_RE.match(safe_label)
+        or safe_label.endswith(".")
+    ):
         digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:12]
-        prefix = "".join(c for c in label[:16] if c.isalnum() or c in "-_") or "x"
+        prefix = "".join(
+            c for c in label[:16] if c.isascii() and (c.isalnum() or c in "-_")
+        ).lstrip("-")
+        if not prefix or _WINDOWS_RESERVED_NAME_RE.match(prefix):
+            prefix = "x"
         safe_label = f"{prefix}-{digest}"
     return vehicle_b_lock_dir() / _safe_path_segment(adapter) / f"{safe_label}.lock"
 
@@ -245,8 +259,17 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> XfLock:
     ``acquire_xflock`` rather than the context-manager wrapper.
     """
     timeout_s = _vehicle_b_lock_timeout_s()
+    metaproc_home = Path.home() / ".metaproc"
+    if lock_path.is_relative_to(metaproc_home):
+        # Never let xflock create ~/.metaproc with default 0o755 permissions.
+        metaproc_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            metaproc_home.chmod(0o700)
+        lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    else:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        return acquire_xflock(lock_path, timeout=timeout_s, make_parents=True)
+        return acquire_xflock(lock_path, timeout=timeout_s, make_parents=False)
     except LockTimeoutError as exc:
         msg = f"V-B safe-mode: {exc}"
         if exc.holder_state in ("running", "contended"):
@@ -276,11 +299,15 @@ def _release_vehicle_b_label_lock(lock_lease: XfLock) -> None:
     """Release the V-B per-label lock via its token-bound lease handle.
 
     Runs from teardown and from the acquire error path, so it never raises: a
-    release error is logged (the lock may still be held, and stays held until this
-    process exits), foreign leftovers after retirement are logged clearly, and a
-    lock found already released or reclaimed by another process is logged because
-    two attempts may then have shared the refresh window.
+    duplicate release on an already-released handle is a quiet no-op
+    (preserving :meth:`SlotCoordinator.teardown`'s idempotency), a forked
+    child's ``RuntimeError`` or release ``OSError`` is logged, foreign
+    leftovers after retirement are logged clearly, and a lock found released
+    or reclaimed by another process is logged because two attempts may then
+    have shared the refresh window.
     """
+    if lock_lease.released:
+        return
     try:
         released = lock_lease.release()
     except ForeignEntriesLeftoverError as exc:
@@ -300,7 +327,15 @@ def _release_vehicle_b_label_lock(lock_lease: XfLock) -> None:
             exc_info=True,
         )
         return
-    if not released:
+    except RuntimeError:
+        log.warning(
+            "V-B safe-mode: refusing to release per-label lock %s (token %s) from another process",
+            lock_lease.lock_path,
+            lock_lease.token,
+            exc_info=True,
+        )
+        return
+    if not released and not lock_lease.released:
         log.warning(
             "V-B safe-mode: per-label lock %s (token %s) was no longer held at release; "
             "another process released or reclaimed it",
@@ -435,7 +470,7 @@ class SlotCoordinator:
                 attempt=attempt,
             )
             # V-B safe mode: for Vehicle B leases, acquire a per-label
-            # mkdir-lock BEFORE materializing so two parallel attempts on
+            # xflock BEFORE materializing so two parallel attempts on
             # the same V-B label serialize through one access-token-
             # refresh window. V-A leases have no refresh writeback path,
             # so no lock.

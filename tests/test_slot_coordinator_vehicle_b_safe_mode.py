@@ -3,7 +3,7 @@
 Phase 5 of the Vehicle A pool redesign (epic the fix, bead
 the credential-pool compatibility path).
 
-V-B safe mode introduces a per-label mkdir-lock acquired in
+V-B safe mode introduces a per-label xflock acquired in
 ``acquire_slot`` and released in ``teardown``. Two parallel V-B
 attempts on the same label serialize through the lock so the
 refresh-window race that produces snapshot-staleness is eliminated.
@@ -679,3 +679,85 @@ class TestVehicleBLockHardening:
                 )
         assert not lock_path.exists()
         assert c._active_counter.snapshot().get(("claude-code-cli", "alt1"), 0) == 0
+
+    @pytest.mark.parametrize(
+        "label",
+        ["-work", "--", "-1", "café", ".-work", "-con.", "con", "nul.txt", "a.", "x" * 130],
+    )
+    def test_vehicle_b_label_lock_path_satisfies_xflock_naming_for_edge_labels(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str
+    ) -> None:
+        """A1: every operator/edge label produces a lock path accepted by real xflock."""
+        monkeypatch.setenv("METAPROC_AUTH_POOL_LOCK_DIR", str(tmp_path / "locks"))
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", label)
+        lease = acquire_xflock(lock_path, timeout=0, make_parents=True)
+        try:
+            assert lock_path.is_dir()
+        finally:
+            assert lease.release() is True
+
+    def test_duplicate_teardown_is_quietly_idempotent(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """B4: calling teardown twice emits no false-alarm lock-loss warning."""
+        c, _pool, runs_dir = coord
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+        lease = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i1",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease is not None
+        with caplog.at_level(logging.WARNING, logger="metaproc.dispatch.slot_coordinator"):
+            c.teardown(lease, failure=None)
+            c.teardown(lease, failure=None)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_forked_child_teardown_catches_runtime_error_and_releases_counter(
+        self,
+        coord: tuple[SlotCoordinator, _InMemoryPool, Path],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """B4: RuntimeError from forked-child release never escapes teardown or leaks counter."""
+        c, _pool, runs_dir = coord
+        strategy = SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",))
+        lease = c.acquire_slot(
+            "claude-code-cli",
+            runs_dir=runs_dir,
+            run_id="r",
+            step="s",
+            item="i1",
+            attempt=0,
+            strategy=strategy,
+        )
+        assert lease is not None and lease.label_lock_lease is not None
+        real_pid = lease.label_lock_lease._owner_pid
+        object.__setattr__(lease.label_lock_lease, "_owner_pid", real_pid + 1)
+        try:
+            with caplog.at_level(logging.WARNING, logger="metaproc.dispatch.slot_coordinator"):
+                c.teardown(lease, failure=None)
+            assert c._active_counter.snapshot().get(("claude-code-cli", "alt1"), 0) == 0
+            assert any("another process" in r.getMessage() for r in caplog.records)
+        finally:
+            object.__setattr__(lease.label_lock_lease, "_owner_pid", real_pid)
+            lease.label_lock_lease.release()
+
+    def test_default_metaproc_home_lock_dir_is_created_mode_0700(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C4: acquiring a default V-B lock never creates ~/.metaproc with mode 0755."""
+        monkeypatch.delenv("METAPROC_AUTH_POOL_LOCK_DIR", raising=False)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        lock_path = vehicle_b_label_lock_path("claude-code-cli", "alt1")
+        lease = slot_coordinator_module._acquire_vehicle_b_label_lock(lock_path)  # pyright: ignore[reportPrivateUsage]
+        try:
+            metaproc_home = tmp_path / ".metaproc"
+            assert (metaproc_home.stat().st_mode & 0o777) == 0o700
+        finally:
+            assert lease.release() is True

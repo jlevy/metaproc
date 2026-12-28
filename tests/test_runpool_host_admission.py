@@ -2161,7 +2161,7 @@ def test_slot_left_by_an_earlier_boot_of_this_machine_is_reclaimed(tmp_path: Pat
 def test_container_slot_from_an_earlier_boot_is_not_reclaimed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Strif review M1: a container's slot is unknown after a reboot, never stale.
+    """Earlier-boot rule: a container's slot is unknown after a reboot, never stale.
 
     Containers started from one image share a host name only if told to, but always a
     machine id, and a container recreated after a reboot can show the same PID namespace

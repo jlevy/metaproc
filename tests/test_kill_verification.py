@@ -1336,6 +1336,41 @@ def test_kill_reports_a_lease_it_could_not_clear_by_the_runs_own_lock_path(
     assert lease.exists()
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX uid ownership check")
+def test_kill_refuses_xflock_when_state_dir_belongs_to_another_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C5: kill reports lease_error instead of running xflock inside another user's .state/."""
+    run_dir = tmp_path / "run"
+    data = _lease_naming(_dead_pid())
+    data["owner_start_ticks"] = 12345
+    data["owner_create_time"] = None
+    lease = _write_lease(run_dir, data)
+
+    real_fstat = os.fstat
+
+    class _OtherUidStat:
+        def __init__(self, st: os.stat_result) -> None:
+            self._st = st
+            self.st_uid = os.geteuid() + 1
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._st, name)
+
+    monkeypatch.setattr(
+        "metaproc.io.orchestrator_lease.os.fstat", lambda fd: _OtherUidStat(real_fstat(fd))
+    )
+
+    code, payload, output = _kill(run_dir)
+
+    assert code == 0, output
+    assert payload is not None and payload["status"] == "already_exited", output
+    assert payload["lease_cleared"] is False
+    assert "refusing to acquire lease lock" in str(payload["lease_error"])
+    assert not (run_dir / STATE_DIR / ".orchestrator-lease.lock.locktmp").exists()
+    assert lease.exists()
+
+
 def _status_text(pool_pid: int, child_pid: int, **changes: object) -> str:
     data = _status(pool_pid, child_pid, owner=None).model_dump(mode="json")
     data.update(changes)

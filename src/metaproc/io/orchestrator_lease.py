@@ -35,7 +35,7 @@ from typing import Self
 
 from frontmatter_format import from_yaml_string, read_yaml_file, to_yaml_string
 from strif import atomic_write_text
-from xflock import LockTimeoutError, xflock
+from xflock import ForeignEntriesLeftoverError, LockLostError, LockTimeoutError, xflock
 
 from metaproc.errors import CLIError
 from metaproc.io._lock_fs import probe_fs_now
@@ -253,22 +253,25 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
     This is intentionally narrower than ``release_lease()``: it is used by
     operator tooling after terminating an orchestrator process that cannot run
     its own ``finally`` block. If ``owner_token`` is supplied and the lease has
-    changed owners, the file is left alone.
+    changed owners, the file is left alone. Does not recreate a missing ``.state/``.
     """
     path = _lease_path(run_dir)
-    with _LeaseWriteLock(run_dir):
-        if owner_token is None:
-            try:
-                path.unlink()
-            except FileNotFoundError:
+    try:
+        with _LeaseWriteLock(run_dir):
+            if owner_token is None:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    return False
+                return True
+            raw = _read_lease_mapping_strict(path, allow_corrupt=False)
+            if raw is None:
                 return False
-            return True
-        raw = _read_lease_mapping_strict(path, allow_corrupt=False)
-        if raw is None:
-            return False
-        if raw.get("owner_token") != owner_token:
-            return False
-        path.unlink(missing_ok=True)
+            if raw.get("owner_token") != owner_token:
+                return False
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return False
     return True
 
 
@@ -281,14 +284,32 @@ def clear_orchestrator_lease_in(
     operation on the lease file goes through *state_fd*, so a ``.state`` swapped for a
     link after it was opened cannot point the removal at another run's lease.
     *state_dir* names the same directory for the lease lock: ``/proc/self/fd/<state_fd>``
-    on Linux, which follows the opened directory too. Under that lock, the lease is read
-    without following links, its token is compared, and the same file (by device and
-    inode) is unlinked. A lease without a token is never removed. Raises
-    :class:`LeaseLockTimeoutError`, naming the lock as ``<run_dir>/.state/...``, when the
-    lock is not free in time.
+    on Linux, which follows the opened directory too (off Linux, *state_dir* is a path
+    name, so a racing rename/symlink swap of ``.state`` by the same user before lock
+    entry is a residual path-based limitation). Because ``xflock`` requires every writer
+    of a lock's parent directory to be mutually trusted, this refuses with
+    :class:`PermissionError` when ``fstat(state_fd).st_uid != geteuid()`` rather than
+    creating lock directories inside another user's writable ``.state/``. Under the
+    lock, the lease is read without following links, its token is compared, and the same
+    file (by device and inode) is unlinked. A lease without a token is never removed.
+    Raises :class:`LeaseLockTimeoutError`, naming the lock as ``<run_dir>/.state/...``,
+    when the lock is not free in time.
     """
     if not owner_token:
         return False
+    if hasattr(os, "geteuid"):
+        state_st = os.fstat(state_fd)
+        euid = os.geteuid()
+        if state_st.st_uid != euid:
+            raise PermissionError(
+                errno.EACCES,
+                (
+                    f"refusing to acquire lease lock in directory owned by uid "
+                    f"{state_st.st_uid} (caller euid is {euid}); clear the lease "
+                    "as the run directory owner"
+                ),
+                str(run_dir / STATE_DIR),
+            )
     lock_path = (state_dir / ORCHESTRATOR_LEASE_FILE).with_suffix(".lock")
     with _LeaseWriteLock(run_dir, lock_path=lock_path):
         try:
@@ -428,9 +449,16 @@ class _LeaseWriteLock:
     release problem and the body's exception propagates.
     """
 
-    def __init__(self, run_dir: Path, *, lock_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        lock_path: Path | None = None,
+        make_parents: bool = False,
+    ) -> None:
         self._shown = _lease_lock_path(run_dir)
         self._path = self._shown if lock_path is None else lock_path
+        self._make_parents = make_parents
         self._held = contextlib.ExitStack()
 
     @property
@@ -444,7 +472,7 @@ class _LeaseWriteLock:
                     self._path,
                     timeout=LEASE_LOCK_TIMEOUT_S,
                     poll_interval=LEASE_LOCK_RETRY_S,
-                    make_parents=True,
+                    make_parents=self._make_parents,
                 )
             )
         except LockTimeoutError as exc:
@@ -454,11 +482,63 @@ class _LeaseWriteLock:
                 f"(holder_state={exc.holder_state}): {self._describe(exc)}"
             )
             raise LeaseLockTimeoutError(msg) from exc
+        except (LockLostError, ForeignEntriesLeftoverError, OSError) as exc:
+            if self._path != self._shown:
+                raise self._rewrite_alias_error(exc) from exc
+            raise
         return self
 
     def _describe(self, exc: Exception) -> str:
         """Return *exc*'s text, naming the run's own lock path where it names the alias."""
-        return str(exc).replace(str(self._path), str(self._shown))
+        return self._scrub_text(str(exc))
+
+    def _scrub_text(self, text: str) -> str:
+        result = text.replace(str(self._path), str(self._shown))
+        path_parent = str(self._path.parent)
+        shown_parent = str(self._shown.parent)
+        if path_parent != shown_parent and path_parent not in ("", "/", "."):
+            result = result.replace(path_parent, shown_parent)
+        return result
+
+    def _rewrite_alias_error(
+        self, exc: LockLostError | ForeignEntriesLeftoverError | OSError
+    ) -> LockLostError | ForeignEntriesLeftoverError | OSError:
+        """Rewrite an xflock/OS error so ephemeral alias paths never leak to callers."""
+        rewritten: LockLostError | ForeignEntriesLeftoverError | OSError
+        if isinstance(exc, LockLostError):
+            rewritten = LockLostError(
+                self._scrub_text(str(exc)),
+                lock_path=self._shown,
+                token=exc.token,
+            )
+        elif isinstance(exc, ForeignEntriesLeftoverError):
+            rewritten = ForeignEntriesLeftoverError(
+                exc.errno,
+                self._scrub_text(exc.strerror or str(exc)),
+                lock_path=self._shown,
+                entries=exc.entries,
+            )
+        elif exc.errno is not None:
+            strerror = self._scrub_text(exc.strerror) if exc.strerror is not None else None
+            filename = (
+                self._scrub_text(exc.filename) if isinstance(exc.filename, str) else exc.filename
+            )
+            filename2 = (
+                self._scrub_text(exc.filename2) if isinstance(exc.filename2, str) else exc.filename2
+            )
+            if filename2 is not None:
+                rewritten = type(exc)(exc.errno, strerror, filename, None, filename2)
+            elif filename is not None:
+                rewritten = type(exc)(exc.errno, strerror, filename)
+            else:
+                rewritten = type(exc)(exc.errno, strerror)
+        else:
+            rewritten = type(exc)(
+                *(self._scrub_text(arg) if isinstance(arg, str) else arg for arg in exc.args)
+            )
+        for note in getattr(exc, "__notes__", ()):
+            rewritten.add_note(self._scrub_text(note))
+        return rewritten
 
     def __exit__(
         self,
@@ -466,7 +546,12 @@ class _LeaseWriteLock:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self._held.__exit__(exc_type, exc, tb)
+        try:
+            self._held.__exit__(exc_type, exc, tb)
+        except (LockLostError, ForeignEntriesLeftoverError, OSError) as exit_exc:
+            if self._path != self._shown:
+                raise self._rewrite_alias_error(exit_exc) from exit_exc
+            raise
 
 
 def _owns_current_lease(path: Path, lease: dict[str, object]) -> bool:
@@ -490,7 +575,7 @@ def acquire_lease(
 
     owner_token = secrets.token_hex(16)
     ident = current_process_identity()
-    with _LeaseWriteLock(run_dir) as lock:
+    with _LeaseWriteLock(run_dir, make_parents=True) as lock:
         if not force:
             raw = _read_lease_mapping_strict(path, allow_corrupt=False)
             if raw is not None:
@@ -531,8 +616,8 @@ def acquire_lease(
         }
 
         atomic_write_text(path, to_yaml_string(data), make_parents=True)
-        _remember_owned_lease(path, owner_token)
 
+    _remember_owned_lease(path, owner_token)
     log.info("Acquired orchestrator lease: %s (PID %d)", path, ident.pid)
     return path
 
@@ -544,19 +629,22 @@ def update_heartbeat(run_dir: Path) -> bool:
     refreshed, or ``False`` when the lease is missing or owned by another token.
     """
     path = _lease_path(run_dir)
-    with _LeaseWriteLock(run_dir):
-        raw = _read_lease_mapping_strict(path, allow_corrupt=False)
-        if raw is None or not _owns_current_lease(path, raw):
-            return False
+    try:
+        with _LeaseWriteLock(run_dir):
+            raw = _read_lease_mapping_strict(path, allow_corrupt=False)
+            if raw is None or not _owns_current_lease(path, raw):
+                return False
 
-        raw["last_heartbeat_at"] = _now_iso()
-        prev_seq = raw.get("heartbeat_seq", 0)
-        if isinstance(prev_seq, int) and not isinstance(prev_seq, bool):
-            raw["heartbeat_seq"] = prev_seq + 1
-        else:
-            raw["heartbeat_seq"] = 1
-        atomic_write_text(path, to_yaml_string(raw), make_parents=True)
-        return True
+            raw["last_heartbeat_at"] = _now_iso()
+            prev_seq = raw.get("heartbeat_seq", 0)
+            if isinstance(prev_seq, int) and not isinstance(prev_seq, bool):
+                raw["heartbeat_seq"] = prev_seq + 1
+            else:
+                raw["heartbeat_seq"] = 1
+            atomic_write_text(path, to_yaml_string(raw), make_parents=False)
+            return True
+    except FileNotFoundError:
+        return False
 
 
 def release_lease(run_dir: Path) -> None:
@@ -569,6 +657,8 @@ def release_lease(run_dir: Path) -> None:
                 return
             path.unlink(missing_ok=True)
             log.info("Released orchestrator lease: %s", path)
+    except FileNotFoundError:
+        return
     finally:
         _forget_owned_lease(path)
 
@@ -664,6 +754,9 @@ class LeaseHeartbeat:
         while not self._stop.wait(retry_delay if in_retry else self._interval):
             try:
                 still_owned = update_heartbeat(self._run_dir)
+            except LockLostError as exc:
+                self._mark_lost(f"lease mutation lock lost during heartbeat refresh: {exc}")
+                return
             except Exception as exc:
                 elapsed = time.monotonic() - self._last_success_mono
                 if elapsed >= max_failure_window:

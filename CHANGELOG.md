@@ -36,13 +36,13 @@ development series.
 
 - **Leases, host slots and directory locks reclaim an owner only when it is proven
   dead.** Host slots, orchestrator leases, and directory locks share the scoped liveness
-  model and `machine_id` derivation of `xflock` (`xflock f01`): by PID and recorded
-  start (clock ticks on Linux, so a wall-clock step never makes a live owner look dead)
-  when the record names this host, machine id, boot, PID namespace and time namespace,
-  and as dead without a probe after a reboot of the same machine in its initial PID
-  namespace (`xflock` additionally gates earlier-boot reclaim on a verified local-only
-  filesystem and a 60-second boot-time margin, and a lease from an earlier boot is still
-  taken over only once its heartbeat has expired).
+  model and `machine_id` derivation of `xflock`: by PID and recorded start (clock ticks
+  on Linux, so a wall-clock step never makes a live owner look dead) when the record
+  names this host, machine id, boot, PID namespace and time namespace, and as dead
+  without a probe after a reboot of the same machine in its initial PID namespace
+  (`xflock` additionally gates earlier-boot reclaim on a verified local-only filesystem
+  and a 60-second boot-time margin, and a lease from an earlier boot is still taken over
+  only once its heartbeat has expired).
   Any other owner is unknown and is never reclaimed automatically: a slot or lock left
   on another host, in a container, or by an unreadable record stays until an operator
   clears it (see
@@ -64,10 +64,10 @@ development series.
   Metaproc’s own lock module, `metaproc.io.mkdir_lock`, is removed; import `xflock`,
   `acquire_xflock`, `release_xflock`, `XfLock`, `LockTimeoutError`, `LockLostError`, and
   `ForeignEntriesLeftoverError` from
-  [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.0) (`>=0.1.0`) instead.
-  A held lock is now a directory holding `owner-<token>.json` (`xflock f01`, flushed
-  with `fsync=True` by default) with one persistent empty hidden sidecar directory
-  `.<name>.locktmp/` beside it, where v0.7.0 held a bare empty directory.
+  [`xflock`](https://github.com/jlevy/xflock/tree/v0.1.1) (`>=0.1.1`) instead.
+  A held lock is now a directory holding `owner-<token>.json` (flushed with `fsync=True`
+  by default) with one persistent empty hidden sidecar directory `.<name>.locktmp/`
+  beside it, where v0.7.0 held a bare empty directory.
   The two formats do not exclude each other: an upgraded process takes a live v0.7.0
   lock at once, and a v0.7.0 process waiting on a new lock older than 60 seconds
   busy-spins past its own timeout.

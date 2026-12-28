@@ -108,7 +108,7 @@ def collect_claimed_items(
 
 
 @contextmanager
-def _step_claim_lock(run_dir: Path, step_id: str) -> Generator[None]:
+def _step_claim_lock(run_dir: Path, step_id: str, *, make_parents: bool = True) -> Generator[None]:
     """Serialize claim_item for a step via an NFS-safe directory mutex.
 
     Uses fail-closed local-scope dead-owner reclamation (never age-based
@@ -125,7 +125,7 @@ def _step_claim_lock(run_dir: Path, step_id: str) -> Generator[None]:
         lock_path,
         timeout=CLAIM_LOCK_TIMEOUT_S,
         poll_interval=CLAIM_LOCK_POLL_S,
-        make_parents=True,
+        make_parents=make_parents,
     ):
         yield
 
@@ -149,5 +149,8 @@ def claim_item(run_dir: Path, step_id: str, *, worker_id: str, item: str) -> boo
 def clear_claimed_items(run_dir: Path, step_id: str, *, worker_id: str) -> None:
     """Delete one worker's claim registry under the step claim lock."""
     path = claimed_items_path(run_dir, step_id, worker_id)
-    with _step_claim_lock(run_dir, step_id):
-        path.unlink(missing_ok=True)
+    try:
+        with _step_claim_lock(run_dir, step_id, make_parents=False):
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return
