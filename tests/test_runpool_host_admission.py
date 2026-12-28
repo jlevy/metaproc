@@ -380,6 +380,33 @@ def test_lock_lost_during_acquire_rolls_back_committed_slot(
     assert list_host_admission_slots(root_dir=root) == []
 
 
+def test_foreign_entries_leftover_on_acquire_returns_committed_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from contextlib import contextmanager  # noqa: PLC0415 -- test-only monkeypatch
+
+    from xflock import ForeignEntriesLeftoverError  # noqa: PLC0415 -- test-only monkeypatch
+    from xflock import xflock as real_xflock  # noqa: PLC0415 -- test-only monkeypatch
+
+    root = tmp_path / "slots"
+
+    @contextmanager
+    def dirty_exit_xflock(path: Path, **kwargs: Any):
+        with real_xflock(path, **kwargs):
+            yield
+        raise ForeignEntriesLeftoverError(
+            "leftover", lock_path=path, token="tok", entries=("stray.txt",)
+        )
+
+    monkeypatch.setattr("metaproc.runpool.host_admission.xflock", dirty_exit_xflock)
+    gate = HostAdmissionGate(root_dir=root, limit=1, poll_interval_s=0.01, acquire_timeout_s=0.5)
+    with caplog.at_level("WARNING", logger="metaproc.runpool.host_admission"):
+        lease = asyncio.run(gate.acquire(label="first", pool_id="p"))
+    assert lease.slot_id == 0
+    assert len(list_host_admission_slots(root_dir=root)) == 1
+    assert any("foreign entries remaining" in r.getMessage() for r in caplog.records)
+
+
 def test_list_slots_warns_on_corrupt_state_file(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

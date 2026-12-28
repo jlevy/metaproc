@@ -11,7 +11,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from xflock import LockLostError, LockTimeoutError, acquire_xflock, release_xflock, xflock
+from xflock import (
+    ForeignEntriesLeftoverError,
+    LockLostError,
+    LockTimeoutError,
+    LockWrongProcessError,
+    XfLockError,
+    acquire_xflock,
+    inspect_xflock,
+    is_valid_lock_name,
+    release_xflock,
+    xflock,
+)
 
 from metaproc.logutil.resource_events import ResourceEventLogger, read_events
 from metaproc.models.resources import HierarchyRef, SourceRef, UsageEvent
@@ -62,14 +73,81 @@ def test_xflock_fails_closed_on_unowned_lock_dir(tmp_path: Path) -> None:
     assert exc_info.value.holder_state == "invalid"
 
 
-def test_xflock_dotfile_lock_uses_double_dot_locktmp(tmp_path: Path) -> None:
+def test_xflock_dotfile_lock_uses_single_dot_locktmp(tmp_path: Path) -> None:
     lock_path = tmp_path / ".settings.lock"
     with xflock(lock_path, timeout=1.0):
         assert lock_path.is_dir()
     assert not lock_path.exists()
-    sidecar = tmp_path / "..settings.lock.locktmp"
+    assert not (tmp_path / "..settings.lock.locktmp").exists()
+    sidecar = tmp_path / ".settings.lock.locktmp"
     if sidecar.exists():
         assert list(sidecar.iterdir()) == []
+
+
+def test_xflock_exception_hierarchy() -> None:
+    for exc_type in (
+        LockTimeoutError,
+        LockLostError,
+        ForeignEntriesLeftoverError,
+        LockWrongProcessError,
+    ):
+        assert issubclass(exc_type, XfLockError)
+    assert not issubclass(ForeignEntriesLeftoverError, OSError)
+    assert not issubclass(LockWrongProcessError, RuntimeError)
+
+
+def test_xflock_inspect_and_name_validation(tmp_path: Path) -> None:
+    assert is_valid_lock_name("ok.lock") is True
+    assert is_valid_lock_name(".dot.lock") is True
+    assert is_valid_lock_name("-bad.lock") is False
+    assert is_valid_lock_name("CON.lock") is False
+    assert is_valid_lock_name("café.lock") is False
+
+    lock_path = tmp_path / "inspect.lock"
+    assert inspect_xflock(lock_path).status == "unlocked"
+    with xflock(lock_path, timeout=1.0) as lease:
+        info = inspect_xflock(lock_path)
+        assert info.status == "locked"
+        assert info.holder_state == "running"
+        assert info.token == lease.token
+        assert info.owner is not None
+    assert inspect_xflock(lock_path).status == "unlocked"
+
+
+def test_xflock_cli_inspect_and_release(tmp_path: Path) -> None:
+    lock_path = tmp_path / "cli.lock"
+    lease = acquire_xflock(lock_path, timeout=1.0)
+    inspected = subprocess.run(
+        [sys.executable, "-P", "-m", "xflock", "inspect", "--json", "--", str(lock_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    payload = json.loads(inspected.stdout)
+    assert payload["status"] == "locked"
+    assert payload["token"] == lease.token
+
+    released = subprocess.run(
+        [
+            sys.executable,
+            "-P",
+            "-m",
+            "xflock",
+            "release",
+            "--json",
+            "--token",
+            lease.token,
+            "--",
+            str(lock_path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    assert json.loads(released.stdout)["released"] is True
+    assert not lock_path.exists()
 
 
 def test_release_xflock_is_token_bound_and_detects_lock_loss(tmp_path: Path) -> None:

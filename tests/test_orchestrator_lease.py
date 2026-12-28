@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import subprocess
 import sys
@@ -13,7 +12,13 @@ from unittest.mock import patch
 import psutil
 import pytest
 from strif import atomic_output_file
-from xflock import ForeignEntriesLeftoverError, LockLostError, acquire_xflock, release_xflock
+from xflock import (
+    ForeignEntriesLeftoverError,
+    LockLostError,
+    acquire_xflock,
+    inspect_xflock,
+    release_xflock,
+)
 
 from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file, to_yaml_string
@@ -111,8 +116,9 @@ class TestAcquireLease:
         lock_path = _lease_lock_path(tmp_path)
 
         with _LeaseWriteLock(tmp_path):
-            assert lock_path.is_dir()
-            assert list(lock_path.glob("owner-*.json"))
+            info = inspect_xflock(lock_path)
+            assert info.status == "locked"
+            assert info.token is not None
 
         assert not lock_path.exists()
 
@@ -123,10 +129,9 @@ class TestAcquireLease:
 
         with pytest.raises(LockLostError):
             with _LeaseWriteLock(tmp_path):
-                owner_files = list(lock_path.glob("owner-*.json"))
-                assert len(owner_files) == 1
-                token = owner_files[0].stem.removeprefix("owner-")
-                assert release_xflock(lock_path, token=token) is True
+                info = inspect_xflock(lock_path)
+                assert info.token is not None
+                assert release_xflock(lock_path, token=info.token) is True
 
         assert not lock_path.exists()
 
@@ -225,7 +230,7 @@ class TestReleaseLease:
     def test_release_and_clear_tolerate_foreign_entries_leftover(self, tmp_path: Path) -> None:
         path = acquire_lease(tmp_path)
         err = ForeignEntriesLeftoverError(
-            errno.ENOTEMPTY, "leftover", lock_path=_lease_lock_path(tmp_path), entries=("x",)
+            "leftover", lock_path=_lease_lock_path(tmp_path), token="tok", entries=("x",)
         )
         with patch.object(_LeaseWriteLock, "__exit__", side_effect=err):
             release_lease(tmp_path)

@@ -37,14 +37,16 @@ development series.
 
 ### Changed
 
-- **Shared-filesystem directory locks now use `xflock`.** All lock sites (orchestrator
-  lease mutations, local credential pool, Vehicle B slot locks, step item claims,
-  operator overrides, resume daemon, and Gemini workspace settings) replaced the
+- **Shared-filesystem directory locks now use `xflock` (v0.2.0).** All lock sites
+  (orchestrator lease mutations, local credential pool, Vehicle B slot locks, step item
+  claims, operator overrides, resume daemon, and Gemini workspace settings) replaced the
   internal `metaproc.io.mkdir_lock` helper with `xflock`. Dead local holders are
-  reclaimed automatically via `owner-<token>.json` metadata and `.<name>.locktmp/`
-  staging sidecars; remote holders are never evicted by age alone.
-  Upgrading from v0.7.0 is non-rolling — stop active runs before upgrading so older and
-  newer processes do not share a lock directory.
+  reclaimed automatically via `owner-<token>.json` metadata and sibling `.locktmp/`
+  staging sidecars (`.<name>.locktmp/`, or `<name>.locktmp/` for dotfile locks); remote
+  holders are never evicted by age alone and can be inspected or released by token with
+  the bundled `xflock inspect` and `xflock release` CLI. Upgrading from v0.7.0 is
+  non-rolling — stop active runs before upgrading so older and newer processes do not
+  share a lock directory.
 
 ### Fixed
 

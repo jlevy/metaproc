@@ -170,24 +170,27 @@ destination is briefly absent, and `status.yaml`, `process-status.yaml`,
 ## Directory Locks
 
 Shared-filesystem mutual exclusion uses [`xflock`](https://github.com/jlevy/xflock)
-(`xflock.xflock` for scoped critical sections and `xflock.acquire_xflock` for leases
-held across calls). Do not use `flock(2)`, `fcntl`, `filelock`, or `portalocker`:
+(`xflock.xflock` for scoped critical sections, `xflock.acquire_xflock` for leases held
+across calls, `xflock.inspect_xflock` for read-only inspection, and
+`xflock.is_valid_lock_name` for validating lock filenames; lock errors inherit from
+`xflock.XfLockError`). Do not use `flock(2)`, `fcntl`, `filelock`, or `portalocker`:
 kernel-held advisory locks do not fail closed or remain inspectable across NFS,
 Filestore, and SMB.
 
 Each lock is a directory `<path>` containing an `owner-<token>.json` record, paired with
-a sibling `.<name>.locktmp/` staging directory used during atomic acquisition and
-reclamation.
-`xflock` reclaims locks automatically only when the recorded owner is on the
-same host, boot, and PID namespace and its process is proven dead; remote locks or
-directories with unrecognized entries stay held rather than being evicted by age.
+a sibling staging directory (`<parent>/.<name>.locktmp/`, or `<parent>/<name>.locktmp/`
+when `<name>` already starts with `.`) used during atomic acquisition and reclamation.
+`xflock` reclaims locks automatically only when the recorded owner is on the same host,
+boot, and PID namespace and its process is proven dead; remote locks or directories with
+unrecognized entries stay held rather than being evicted by age.
 Upgrading from v0.7.0 is non-rolling because v0.7.0 created empty lock directories that
 POSIX `rename(2)` can replace; stop active runs before upgrading.
 When a lock is left behind by a dead remote host, inspect and release it with the
-operator procedure in
+`xflock` CLI procedure in
 [Clearing Stuck Locks](metaproc-operator-reference.md#clearing-stuck-locks).
-For full protocol details, see the
-[xflock reference](https://github.com/jlevy/xflock/blob/v0.1.1/docs/xflock-reference.md).
+For full protocol and CLI details, see the
+[xflock reference](https://github.com/jlevy/xflock/blob/v0.2.0/docs/xflock-reference.md)
+and [xflock CLI guide](https://github.com/jlevy/xflock/blob/v0.2.0/docs/xflock-cli.md).
 
 ## Compressed Artifacts
 

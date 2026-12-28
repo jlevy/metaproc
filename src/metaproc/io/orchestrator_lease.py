@@ -30,7 +30,7 @@ from typing import Self
 
 from frontmatter_format import read_yaml_file, to_yaml_string
 from strif import atomic_write_text
-from xflock import ForeignEntriesLeftoverError, LockLostError, LockTimeoutError, xflock
+from xflock import LockLostError, LockTimeoutError, XfLockError, xflock
 
 from metaproc.errors import CLIError
 from metaproc.io.process_liveness import (
@@ -230,7 +230,7 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
             removed = True
     except FileNotFoundError:
         return False
-    except LockLostError, ForeignEntriesLeftoverError, OSError:
+    except XfLockError, OSError:
         log.warning(
             "Orchestrator lease write lock %s failed during lease clear",
             _lease_lock_path(run_dir),
@@ -440,7 +440,7 @@ def release_lease(run_dir: Path) -> None:
             log.info("Released orchestrator lease: %s", path)
     except FileNotFoundError:
         return
-    except LockLostError, ForeignEntriesLeftoverError, OSError:
+    except XfLockError, OSError:
         log.warning(
             "Orchestrator lease write lock %s failed during lease release",
             _lease_lock_path(run_dir),

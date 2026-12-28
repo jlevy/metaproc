@@ -32,7 +32,13 @@ from typing import Any
 
 import typer
 from strif import atomic_output_file
-from xflock import ForeignEntriesLeftoverError, LockTimeoutError, XfLock, acquire_xflock
+from xflock import (
+    ForeignEntriesLeftoverError,
+    LockTimeoutError,
+    XfLock,
+    XfLockError,
+    acquire_xflock,
+)
 
 from metaproc.cli import app, get_output
 from metaproc.dispatch.retry_later import (
@@ -159,6 +165,14 @@ def resume_daemon_cmd(
                     ", ".join(exc.entries),
                 )
                 pending_releases.pop(p_path, None)
+            except XfLockError as exc:
+                log.warning(
+                    "resume-daemon: dropping unrecoverable release retry for %s (token %s): %s",
+                    p_path,
+                    p_lease.token,
+                    exc,
+                )
+                pending_releases.pop(p_path, None)
             except OSError:
                 log.debug("resume-daemon: retry release still failing for %s", p_path)
             else:
@@ -206,7 +220,7 @@ def resume_daemon_cmd(
                 stuck_locks.pop(lock_path, None)
                 log.debug("resume-daemon: skipping %s (state directory removed)", checkpoint_path)
                 continue
-            except OSError as exc:
+            except (XfLockError, OSError) as exc:
                 log.warning("resume-daemon: skipping %s (lock error: %s)", checkpoint_path, exc)
                 continue
             stuck_locks.pop(lock_path, None)
@@ -300,15 +314,26 @@ def resume_daemon_cmd(
                         lock_lease.token,
                         ", ".join(exc.entries),
                     )
+                except XfLockError:
+                    log.warning(
+                        "resume-daemon: failed to release lock %s (token %s); "
+                        "if it remains stuck after confirming no re-dispatch is active, run "
+                        "xflock release --token %r -- %r",
+                        lock_path,
+                        lock_lease.token,
+                        lock_lease.token,
+                        str(lock_path),
+                        exc_info=True,
+                    )
                 except OSError:
                     pending_releases[lock_path] = lock_lease
                     log.warning(
                         "resume-daemon: failed to release lock %s (will retry on next scan); "
                         "if it remains stuck after confirming no re-dispatch is active, run "
-                        "xflock.release_xflock(%r, token=%r)",
+                        "xflock release --token %r -- %r",
                         lock_path,
-                        str(lock_path),
                         lock_lease.token,
+                        str(lock_path),
                         exc_info=True,
                     )
                 else:

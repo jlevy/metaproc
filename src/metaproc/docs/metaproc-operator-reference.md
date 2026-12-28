@@ -1478,25 +1478,25 @@ status file exists if the run stopped before fan-out started.
 
 Metaproc’s directory locks use `xflock`, which reclaims crashed local holders
 automatically but never evicts a remote holder by age alone.
-If a remote host died while holding a shared-filesystem lock, inspect `owner-*.json`
-inside the lock directory and verify that the recorded host and PID are no longer
-running before clearing it.
-
-To release a lock bound to a specific owner token without risking a race against a new
-holder (from a Metaproc checkout, `uv run --locked python -I -c ...` uses the locked
-`xflock` package directly; outside a checkout, run):
+If a remote host died while holding a shared-filesystem lock, inspect the lock
+(read-only) to confirm the recorded host and PID are no longer running and copy its
+owner token, then release that exact token:
 
 ```bash
-cd / || exit 1
-env -u VIRTUAL_ENV -u CONDA_PREFIX uv run --no-config --no-project --no-build \
-  --exclude-newer-package 'xflock=2026-12-27T21:32:00Z' \
-  --with 'xflock==0.1.1' python -I -c \
-  'import sys; from pathlib import Path; from xflock import release_xflock; print(release_xflock(Path(sys.argv[1]), token=sys.argv[2]))' \
-  '/path/to/lock.lock' '<owner-token-from-owner-json>'
+uv run --locked xflock inspect -- '/path/to/lock.lock'
+uv run --locked xflock release --token '<owner-token>' -- '/path/to/lock.lock'
 ```
 
-If a lock directory contains unexpected foreign files instead of `owner-*.json`, confirm
-no process is using it and remove those files before removing the lock directory.
+Pass `--json` to either command for machine-readable output.
+Outside a Metaproc checkout, run `uvx --from 'xflock==0.2.0' xflock ...` (or pass
+`--no-build --exclude-newer-package 'xflock=2026-12-28T15:08:00Z'` if your uv
+configuration enforces a cool-off window).
+
+`xflock release` returns exit code `0` when the token was retired and the lock directory
+removed, `1` if the lock was already free or held by a different token, and `73` if the
+token was retired but unexpected foreign files remain inside the lock directory —
+confirm no process is using those files and remove them before removing the lock
+directory.
 
 ### Spend Cap and Breaker Stops
 

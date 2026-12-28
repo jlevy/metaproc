@@ -51,14 +51,17 @@ version number.
 
 Eight exact first-party releases are exempt from the ordinary cool-off for this release:
 
-- `xflock==0.1.1`, adopted under the owner’s first-party cool-off exemption on
-  2026-12-27 to replace Metaproc’s hand-rolled `metaproc.io.mkdir_lock`. MIT license,
-  `jlevy/xflock` source repository (tag `v0.1.1`, commit
-  `0320f05ef04a12c757f3f9369b8a233fa9b94915`), Python `>=3.11,<4.0` floor, zero runtime
-  dependencies, and zero install hooks.
-  Published via PyPI OIDC Trusted Publishing on 2026-12-27T21:31:30Z; the wheel
-  (`c2cb7bf2ed97d8cf3f4687ca49bdeeb560df9850ce164fe95df4e531616d836e`) and source
-  distribution (`13203a7e9b531270170588f8cdb393c08f724b40c1b22759041f6a81ace44dd9`) are
+- `xflock==0.2.0`, adopted under the owner’s first-party cool-off exemption on
+  2026-12-28 (upgraded from `0.1.1`). MIT license, `jlevy/xflock` source repository (tag
+  `v0.2.0`, verified signed commit `4b0aa1bb8341d8b86232cfeb21dc153d1f4539fb`), Python
+  `>=3.11,<4.0` floor, zero runtime dependencies, zero install hooks, and a
+  zero-dependency `xflock` console script (`xflock._cli:main`). Reviewed against
+  `0.1.1`: unifies lock exceptions under `XfLockError`, switches dotfile lock staging
+  sidecars to single-dot `<name>.locktmp/`, and adds `inspect_xflock`,
+  `is_valid_lock_name`, and the `xflock` CLI (`inspect`, `release`, `run`). Published
+  via PyPI OIDC Trusted Publishing on 2026-12-28T15:06:26Z; the wheel
+  (`9ebf4bfe893dc882ced56ef896692893636a5806986bea04a45e714b3b831d85`) and source
+  distribution (`d9128b25c2b80e3095ec6f4f7c9f349b75650ac7ae7d1baf7f5623579ed2029e`) are
   non-yanked and match the GitHub Release `release-manifest.json`, verified commit
   signature, and `uv.lock`;
 - `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
