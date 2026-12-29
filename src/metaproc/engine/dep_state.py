@@ -120,6 +120,9 @@ def fingerprint_step(step: ResolvedStep) -> str:
     # declared item price (``spend``) and the dispatch breaker govern whether items
     # start, not what an item produces, so repricing a step or retuning its breaker
     # must not invalidate completed work.
+    # ``sources`` and ``combines`` are authored lineage/visualization metadata
+    # rather than execution inputs, so adding or editing them must never
+    # invalidate completed runs or break resume reuse.
     payload = step.model_dump(
         mode="json",
         exclude_none=True,
@@ -128,6 +131,8 @@ def fingerprint_step(step: ResolvedStep) -> str:
             "produced_refs": True,
             "checkout_root": True,
             "spend": True,
+            "sources": True,
+            "combines": True,
         },
     )
     root_pattern = _checkout_root_pattern(step.checkout_root) if step.checkout_root else None

@@ -82,6 +82,8 @@ class ResolvedStep(BaseModel):
     with_: dict[str, str] = Field(default_factory=dict, alias="with")
     inputs: dict[str, IOSpec] = Field(default_factory=dict)
     outputs: dict[str, IOSpec] = Field(default_factory=dict)
+    sources: list[str] = Field(default_factory=list)
+    combines: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     needs: list[str] = Field(default_factory=list)
     on_failure: Literal["block", "continue"] = "block"

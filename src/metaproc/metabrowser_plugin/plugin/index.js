@@ -1,30 +1,9 @@
-// Metaproc Metabrowser plugin entry point.
+// Metaproc Metabrowser plugin entry point (Plugin SDK 0.9).
 //
 // Owns metaproc-domain views (process-spec, resource-report, runpool-log,
-// process-log). The "Steps" view (process-spec) is implemented entirely in
-// this file as a Mustache template + shared plugin-data request. The
-// "Document" and "Source" views (process-spec) reuse the renderers exported by the
-// markdown built-in plugin's index.js (mb.builtins.markdown.*). The SDK loads plugin
-// assets by selected kind, so this entry point explicitly loads every foreign kind
-// whose renderer it embeds before reading the corresponding namespace.
-//
-// New views can be added by adding a [[view]] block to manifest.toml and
-// a registerView() call here. No metabrowser core changes needed.
-
-const metaprocSdk = window.metabrowser;
-if (metaprocSdk) {
-  // `process-spec`, `runpool-log`, and `process-log` all select this plugin rather than
-  // the foreign renderer they embed. Top-level await keeps the host's plugin-load
-  // promise open until those dependencies have registered their namespaces. Load each
-  // independently so one unavailable renderer does not suppress the other.
-  for (const kind of ["markdown", "agent-log"]) {
-    try {
-      await metaprocSdk.ensureKindAssets(kind);
-    } catch (error) {
-      console.warn(`metaproc plugin: ${kind} built-in could not be loaded`, error);
-    }
-  }
-}
+// process-log, structure-report). Reuses the markdown and agents built-in
+// plugins through declared manifest dependencies (`requires = ["markdown", "agents"]`)
+// loaded on demand with `mb.plugins.load(...)`.
 
 (() => {
   const mb = window.metabrowser;
@@ -33,31 +12,78 @@ if (metaprocSdk) {
     return;
   }
 
-  // ── Generic markdown views (rendered + source) ──────────────────
-  //
-  // process-spec files ARE markdown; the kind classifier just tags
-  // them differently so we can offer the visual + steps views on top.
-  // Reuse the markdown plugin's renderers verbatim — Document and
-  // Source tabs render identically to a plain .md file.
+  // ── Shared provider views (markdown + agents via SDK 0.9 declared requires) ──
 
-  if (mb.builtins?.markdown) {
-    mb.registerView("process-spec", "rendered", {
-      // `mountRendered` was `renderRendered` before Metabrowser 0.9. It is what the
-      // markdown built-in passes to its own registerView for this view, so registering
-      // it here keeps the Document tab identical to a plain .md file, which is the whole
-      // reason this plugin borrows the renderer instead of owning one.
-      render: mb.builtins.markdown.mountRendered,
-    });
-    mb.registerView("process-spec", "source", {
-      render: mb.builtins.markdown.renderSource,
-    });
-    mb.registerView("structure-report", "source", {
-      render: mb.builtins.markdown.renderSource,
-    });
-  } else {
-    console.warn(
-      "metaproc plugin: markdown built-in not loaded; rendered/source views unavailable",
-    );
+  /** @type {WeakMap<HTMLElement, object>} */
+  const sharedMounts = new WeakMap();
+  /** @type {{disposeLog?: (container?: HTMLElement) => void} | null} */
+  let cachedAgentLog = null;
+
+  /**
+   * Delegate a view to the `markdown` built-in plugin's exported renderer.
+   * @param {"mountRendered" | "renderSource"} exportName
+   */
+  function markdownView(exportName) {
+    return {
+      async render(container, ctx, options) {
+        const mount = {};
+        sharedMounts.set(container, mount);
+        let provider = null;
+        if (mb.plugins?.load) {
+          provider = await mb.plugins.load("markdown");
+        } else if (mb.builtins?.markdown) {
+          provider = mb.builtins.markdown;
+        }
+        if (sharedMounts.get(container) !== mount) {
+          return undefined;
+        }
+        const fn = provider?.[exportName];
+        if (typeof fn !== "function") {
+          container.innerHTML = '<div class="preview-empty">Markdown view unavailable</div>';
+          return undefined;
+        }
+        return fn(container, ctx, options);
+      },
+      dispose(container) {
+        sharedMounts.delete(container);
+      },
+    };
+  }
+
+  /**
+   * Delegate JSONL log/raw views to the `agents` built-in plugin's `loadLogRenderers()`.
+   * @param {"renderLog" | "renderRaw"} exportName
+   */
+  function agentLogView(exportName) {
+    return {
+      async render(container, ctx) {
+        const mount = {};
+        sharedMounts.set(container, mount);
+        let provider = null;
+        if (mb.plugins?.load) {
+          const agents = await mb.plugins.load("agents");
+          provider = (await agents?.loadLogRenderers?.()) ?? null;
+        } else if (mb.builtins?.agentLog) {
+          provider = mb.builtins.agentLog;
+        }
+        cachedAgentLog = provider;
+        if (sharedMounts.get(container) !== mount) {
+          return undefined;
+        }
+        const fn = provider?.[exportName];
+        if (typeof fn !== "function") {
+          container.innerHTML = '<div class="preview-empty">Log view unavailable</div>';
+          return undefined;
+        }
+        return fn(container, ctx);
+      },
+      dispose(container) {
+        sharedMounts.delete(container);
+        if (exportName === "renderLog") {
+          cachedAgentLog?.disposeLog?.(container);
+        }
+      },
+    };
   }
 
   // Render a flat list of step IDs from the viz-model hook. Cheap; doubles
@@ -97,9 +123,28 @@ if (metaprocSdk) {
     };
   }
 
+  function domainViews() {
+    const views = window.MetaprocDomainViews;
+    if (!views) {
+      throw new Error("metaproc domain view runtime is unavailable");
+    }
+    return views;
+  }
+
+  function disposeAsyncData() {
+    domainViews().clearPluginDataRequests();
+  }
+
+  function disposeChartView(container) {
+    const views = domainViews();
+    views.clearPluginDataRequests();
+    views.disposeCharts(container);
+  }
+
   async function renderSteps(container, ctx, isCurrent) {
     try {
-      const data = await domainViews().loadVizModel(ctx.path);
+      const views = domainViews();
+      const data = await views.loadVizModel(ctx.path, views.currentRunDirQuery?.() || "");
       if (!isCurrent()) {
         return;
       }
@@ -109,7 +154,7 @@ if (metaprocSdk) {
       const steps = nodes.map((n) => ({
         id: n.id,
         mode: n.step?.mode || "",
-        label: n.label || "",
+        label: n.step?.description || n.label || "",
       }));
       container.innerHTML = mb.render(STEPS_TMPL, {
         header: { name: header.name || ctx.path },
@@ -129,27 +174,17 @@ if (metaprocSdk) {
     }
   }
 
-  function domainViews() {
-    const views = window.MetaprocDomainViews;
-    if (!views) {
-      throw new Error("metaproc domain view runtime is unavailable");
-    }
-    return views;
+  async function renderVisual(container, ctx, isCurrent) {
+    container.innerHTML =
+      '<div class="viz-placeholder preview-empty">Visualization loading...</div>';
+    await domainViews().loadVisual(container, ctx.path, isCurrent);
   }
 
-  function disposeAsyncData() {
-    domainViews().clearPluginDataRequests();
+  async function renderDataFlow(container, ctx, isCurrent) {
+    container.innerHTML =
+      '<div class="viz-placeholder preview-empty">Loading end-to-end data flow...</div>';
+    await domainViews().loadDataFlow(container, ctx.path, isCurrent);
   }
-
-  // The host disposes each view with the container it rendered into, so pass that
-  // container on to `MetabrowserCharts.dispose`, which is free to narrow to it.
-  function disposeChartView(container) {
-    const views = domainViews();
-    views.clearPluginDataRequests();
-    views.disposeCharts(container);
-  }
-
-  mb.registerView("process-spec", "steps", asyncView(renderSteps, disposeAsyncData));
 
   async function renderCharts(container, ctx, isCurrent) {
     container.innerHTML = '<div class="charts-placeholder preview-empty">Charts loading...</div>';
@@ -161,15 +196,6 @@ if (metaprocSdk) {
     await domainViews().loadStats(container, ctx.path, isCurrent);
   }
 
-  async function renderVisual(container, ctx, isCurrent) {
-    container.innerHTML =
-      '<div class="viz-placeholder preview-empty">Visualization loading...</div>';
-    await domainViews().loadVisual(container, ctx.path, isCurrent);
-  }
-
-  // Resource-report data is the parsed JSON of the resources.json file
-  // (ctx.raw.content). The consumer domain-view runtime owns the synchronous
-  // renderers and state.
   function _parsePayload(ctx) {
     try {
       return JSON.parse(ctx.raw.content || "{}");
@@ -327,29 +353,6 @@ if (metaprocSdk) {
     `;
   }
 
-  // Reusable raw-JSON renderer for JSONL kinds (runpool-log, process-log).
-  // Same body as mb.builtins.agentLog.renderRaw — delegate to keep the
-  // metaproc plugin lean.
-  function jsonlRaw(container, ctx) {
-    if (mb.builtins?.agentLog?.renderRaw) {
-      mb.builtins.agentLog.renderRaw(container, ctx);
-    } else {
-      container.innerHTML = '<div class="preview-empty">Raw view unavailable</div>';
-    }
-  }
-  function jsonlLog(container, ctx) {
-    if (mb.builtins?.agentLog?.renderLog) {
-      mb.builtins.agentLog.renderLog(container, ctx);
-    } else {
-      container.innerHTML = '<div class="preview-empty">Log view unavailable</div>';
-    }
-  }
-
-  // Raw view for the resource-report kind (a single JSON file, not JSONL).
-  // /api/file serves it as text with `content`, not `raw_text` — using
-  // jsonlRaw here would render an empty <code> block. Pretty-print when
-  // possible; fall back to verbatim text for malformed JSON so the
-  // operator can still inspect the bytes.
   function jsonRaw(container, ctx) {
     const content = ctx.raw?.content || "";
     let formatted;
@@ -367,19 +370,22 @@ if (metaprocSdk) {
 
   // process-spec
   mb.registerView("process-spec", "visual", asyncView(renderVisual, disposeAsyncData));
+  mb.registerView("process-spec", "data-flow", asyncView(renderDataFlow, disposeAsyncData));
+  mb.registerView("process-spec", "rendered", markdownView("mountRendered"));
+  mb.registerView("process-spec", "source", markdownView("renderSource"));
+  mb.registerView("process-spec", "steps", asyncView(renderSteps, disposeAsyncData));
 
   // runpool-log
   mb.registerView("runpool-log", "charts", asyncView(renderCharts, disposeChartView));
   mb.registerView("runpool-log", "stats", asyncView(renderStats, disposeAsyncData));
-  mb.registerView("runpool-log", "log", { render: jsonlLog });
-  mb.registerView("runpool-log", "raw", { render: jsonlRaw });
+  mb.registerView("runpool-log", "log", agentLogView("renderLog"));
+  mb.registerView("runpool-log", "raw", agentLogView("renderRaw"));
 
   // process-log
-  mb.registerView("process-log", "log", { render: jsonlLog });
-  mb.registerView("process-log", "raw", { render: jsonlRaw });
+  mb.registerView("process-log", "log", agentLogView("renderLog"));
+  mb.registerView("process-log", "raw", agentLogView("renderRaw"));
 
-  // resource-report — raw uses jsonRaw, not jsonlRaw, because the file
-  // is a single JSON document served as text/content (not a JSONL stream).
+  // resource-report
   mb.registerView("resource-report", "resources", asyncView(renderResources, disposeAsyncData));
   mb.registerView("resource-report", "treemap", { render: renderTreemap });
   mb.registerView("resource-report", "raw", { render: jsonRaw });
@@ -388,6 +394,7 @@ if (metaprocSdk) {
   mb.registerView("structure-report", "summary", { render: renderStructureSummary });
   mb.registerView("structure-report", "artifacts", { render: renderStructureArtifacts });
   mb.registerView("structure-report", "graph", { render: renderStructureGraph });
+  mb.registerView("structure-report", "source", markdownView("renderSource"));
 })();
 
 export {};

@@ -74,6 +74,7 @@ _VOLATILE_FIELDS = {
     "logical_ext",
     "compressed",
     "compression",
+    "mtime",
 }
 
 

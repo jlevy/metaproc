@@ -11,11 +11,15 @@ entry-point plugin alongside the built-ins.
 
 from __future__ import annotations
 
+import tomllib
+
 import pytest
 from metabrowser.plugin_loader.discovery import discover_plugins
 from metabrowser.plugin_loader.static_assets import build_plugin_routes
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+
+from metaproc.metabrowser_plugin import plugin_dir
 
 
 @pytest.fixture
@@ -36,10 +40,12 @@ def metaproc_app() -> TestClient:
 
 
 def test_info_handler_returns_plugin_metadata(metaproc_app: TestClient) -> None:
+    manifest = tomllib.loads((plugin_dir() / "manifest.toml").read_text(encoding="utf-8"))
     resp = metaproc_app.get("/api/plugin/metaproc/info")
     assert resp.status_code == 200
     data = resp.json()
     assert data["name"] == "metaproc"
+    assert data["version"] == manifest["plugin"]["version"]
     assert "process-spec" in data["kinds"]
     assert "resource-report" in data["kinds"]
     assert "structure-report" in data["kinds"]

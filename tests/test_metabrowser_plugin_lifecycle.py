@@ -45,14 +45,28 @@ def test_async_views_ignore_stale_responses_and_share_requests_until_dispose() -
     assert [call["container"] for call in payload["renderCalls"]] == [
         "second",
         "shared-visual",
+        "df-visual",
         "retry-visual",
     ]
     assert payload["renderCalls"][0]["viz"] == {"name": "second"}
     assert payload["renderCalls"][1]["viz"]["name"] == "shared"
-    assert payload["renderCalls"][2]["viz"] == {"name": "recovered"}
+    assert payload["renderCalls"][2]["viz"]["name"] == "flow"
+    assert payload["renderCalls"][3]["viz"] == {"name": "recovered"}
     assert payload["firstHtml"].startswith('<div class="loading"')
     assert payload["secondHtml"] == "rendered:second"
     assert payload["sharedVisualHtml"] == "rendered:shared"
+    assert payload["runDirFlowRequestCount"] == 1
+    df_html = payload["dataFlowHtml"]
+    assert "Rendered with validation warnings (1)" in df_html
+    assert "test_warn: missing optional artifact" in df_html
+    # Source URL with empty endpoints must render once, never duplicated.
+    assert df_html.count("https://root.example.com/api ↗") == 1
+    # Composite child source_id 'a' must not overwrite root step's 'Root Source A'.
+    assert "sub::child_step" in df_html
+    root_row = df_html.split("<code>root_step</code>", 1)[1].split("</tr>", 1)[0]
+    assert "Root Source A" in root_row
+    assert "Child Source A" not in root_row
+    assert "published_out" in df_html
     assert "sidekick unavailable" in payload["failedVisualHtml"]
     assert payload["retryVisualHtml"] == "rendered:recovered"
     assert payload["logHtml"] == "agent-log:rendered"
@@ -80,7 +94,7 @@ def test_async_views_ignore_stale_responses_and_share_requests_until_dispose() -
     assert "declared task has no durable state" in payload["resourceHtml"]
     assert "batch / review" in payload["resourceHtml"]
     assert "declared child scope has no durable state" in payload["resourceHtml"]
-    assert payload["ensureKindCalls"] == ["markdown", "agent-log"]
+    assert payload["pluginLoadCalls"] == ["markdown", "agents", "agents"]
     # One per Charts render: two shared renders and the fresh one after dispose.
     assert payload["ensureAssetCalls"] == ["chart", "chart", "chart"]
     assert payload["renderedViewRegistered"] is True

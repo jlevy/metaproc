@@ -1013,6 +1013,27 @@ def build_plan(
         )
         raise ValueError(msg)
 
+    if validate_spec and (spec.sources or any(s.sources for s in spec.steps)):
+        declared_step_ids = {s.id for s in spec.steps}
+        source_errors: list[str] = []
+        for src_id, src_decl in spec.sources.items():
+            for cid in src_decl.consumed_by:
+                if cid not in declared_step_ids:
+                    source_errors.append(
+                        f"source '{src_id}': consumed_by references unknown step {cid!r}"
+                    )
+        for s in spec.steps:
+            for sid in s.sources:
+                if sid not in spec.sources:
+                    source_errors.append(
+                        f"step '{s.id}': sources references undeclared source {sid!r}"
+                    )
+        if source_errors:
+            msg = "invalid process source references:\n" + "\n".join(
+                f"  - {e}" for e in source_errors
+            )
+            raise ValueError(msg)
+
     scope_errors = validate_scope_collisions(spec)
     if validate_spec and scope_errors:
         msg = "invalid scope collisions:\n" + "\n".join(f"  - {e}" for e in scope_errors)
@@ -1350,6 +1371,8 @@ def build_plan(
                 with_=dict(step.with_ or {}),  # pyright: ignore[reportCallIssue]  # Pydantic populate_by_name: field name accepted at runtime; `with` alias is Python keyword
                 inputs=resolved_inputs,
                 outputs=resolved_outputs,
+                sources=list(step.sources),
+                combines=step.combines,
                 env=resolved_env,
                 needs=list(dict.fromkeys([*step.needs, *ref_needs])),
                 on_failure=step.on_failure,

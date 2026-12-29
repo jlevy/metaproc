@@ -23,6 +23,7 @@ from metaproc.metabrowser_plugin import sidekick
 from metaproc.models.authored import IOSpec, RepeatDeadline, RepeatPolicy
 from metaproc.models.viz import (
     AcceptedOutputProjection,
+    ArtifactDetails,
     DepDetails,
     FanOutDetails,
     InputSpec,
@@ -31,6 +32,7 @@ from metaproc.models.viz import (
     ProcessHeader,
     ProgressSnapshot,
     RuntimeTaskProjection,
+    SourceDetails,
     StepDetails,
     TaskKeyProjection,
     TaskOutputProjection,
@@ -84,8 +86,8 @@ def test_metaproc_plugin_registers_visual_view() -> None:
     assert "loadVisual" not in app_js
 
 
-def _plugin_asset_config(tmp_path: Path) -> dict[str, list[dict[str, Any]]]:
-    """The kind-to-assets map the index page hands the plugin host."""
+def _plugin_asset_config(tmp_path: Path) -> dict[str, Any]:
+    """The plugin-asset config object the index page hands the plugin host."""
     proc_browser._set_root_dir(tmp_path)  # noqa: SLF001
     resp = asyncio.run(proc_browser.index(Mock()))
     body = bytes(resp.body).decode("utf-8")
@@ -94,20 +96,25 @@ def _plugin_asset_config(tmp_path: Path) -> dict[str, list[dict[str, Any]]]:
     return json.loads(match.group(1))
 
 
-def test_the_plugin_declares_its_assets_for_every_kind_it_owns(tmp_path: Path) -> None:
-    """Metabrowser 0.9 stopped putting plugin assets in the page eagerly.
+def _strip_asset_stamp(url: str) -> str:
+    """Normalize stamped `/plugin-static/<name>/@<digest>/<file>` URLs."""
+    return re.sub(r"(/plugin-static/[^/]+)/@[^/]+/", r"\1/", url)
 
-    Assets are declared per kind and the host loads a descriptor the first time
-    `app.js` selects a kind that claims it, so the old assertion — that the bare index
-    page carries a `<link>` for viz.css — now describes a shell that no longer exists.
-    What has to stay true is that every metaproc kind can still reach the metaproc
-    renderers, which is what this checks instead.
+
+def test_the_plugin_declares_its_assets_for_every_kind_it_owns(tmp_path: Path) -> None:
+    """Metabrowser loads plugin assets on demand per kind.
+
+    In SDK 0.9, `configureAssets` carries `{plugins: {name: descriptor}, kinds: {kind: [names]}}`.
+    Every metaproc kind must map to the metaproc plugin, and its descriptor must be registered.
     """
     config = _plugin_asset_config(tmp_path)
+    kinds = config.get("kinds", {})
+    plugins = config.get("plugins", {})
+    assert "metaproc" in plugins
     for kind in ("process-spec", "resource-report", "runpool-log", "process-log"):
-        descriptors = config.get(kind, [])
-        assert any(d["name"] == "metaproc" for d in descriptors), (
-            f"kind {kind!r} owns metaproc views but declares no metaproc assets"
+        names = kinds.get(kind, [])
+        assert "metaproc" in names, (
+            f"kind {kind!r} owns metaproc views but does not reference the metaproc plugin"
         )
 
 
@@ -119,14 +126,16 @@ def test_the_layout_engine_loads_before_the_visualization_code(tmp_path: Path) -
     module after them.
     """
     config = _plugin_asset_config(tmp_path)
-    descriptor = next(d for d in config["process-spec"] if d["name"] == "metaproc")
-    assert descriptor["scripts"] == [
+    descriptor = config["plugins"]["metaproc"]
+    assert [_strip_asset_stamp(s) for s in descriptor["scripts"]] == [
         "/plugin-static/metaproc/elk.bundled.js",
         "/plugin-static/metaproc/viz.js",
         "/plugin-static/metaproc/domain_views.js",
     ]
-    assert descriptor["module"] == "/plugin-static/metaproc/index.js"
-    assert "/plugin-static/metaproc/viz.css" in descriptor["styles"]
+    assert _strip_asset_stamp(descriptor["module"]) == "/plugin-static/metaproc/index.js"
+    assert "/plugin-static/metaproc/viz.css" in [
+        _strip_asset_stamp(s) for s in descriptor["styles"]
+    ]
 
 
 def test_the_declared_assets_exist_and_carry_what_they_promise(tmp_path: Path) -> None:
@@ -342,3 +351,91 @@ def test_relativize_viz_paths_redacts_external_repeat_deadline_path(tmp_path: Pa
     assert model.nodes[0].step is not None and model.nodes[0].step.repeat is not None
     assert isinstance(model.nodes[0].step.repeat.deadline, RepeatDeadline)
     assert model.nodes[0].step.repeat.deadline.path == "<external>"
+
+
+def test_relativize_viz_paths_redacts_external_source_and_artifact_paths(tmp_path: Path) -> None:
+    proc_browser._set_root_dir(tmp_path)  # noqa: SLF001
+    in_root_spec = str(tmp_path / "p" / "process.md")
+    in_root_art = str(tmp_path / "runs" / "out.json")
+    ext_spec = "/etc/private/child.process.md"
+    ext_art = "/var/private/secret_report.json"
+
+    model = VizModel(
+        root_process=in_root_spec,
+        header=ProcessHeader(
+            name="p",
+            process_schema_token="metaproc:ProcessSpec/0.1",
+            source_path=in_root_spec,
+        ),
+        nodes=[
+            VizNode(
+                id="src:local",
+                kind="source",
+                label="Local Source",
+                path=in_root_spec,
+                source=SourceDetails(
+                    source_id="local",
+                    label="Local Source",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=in_root_spec,
+                ),
+            ),
+            VizNode(
+                id="sub::src:ext",
+                kind="source",
+                label="External Source",
+                path=ext_spec,
+                source=SourceDetails(
+                    source_id="ext",
+                    label="External Source",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=ext_spec,
+                ),
+            ),
+            VizNode(
+                id="art:s.local",
+                kind="artifact",
+                label="local",
+                path=in_root_art,
+                artifact=ArtifactDetails(
+                    artifact_name="local",
+                    path=in_root_art,
+                    produced_by="s",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=in_root_spec,
+                ),
+            ),
+            VizNode(
+                id="sub::art:s.secret",
+                kind="artifact",
+                label="secret",
+                path=ext_art,
+                artifact=ArtifactDetails(
+                    artifact_name="secret",
+                    path=ext_art,
+                    produced_by="s",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=ext_spec,
+                ),
+            ),
+        ],
+    )
+
+    sidekick._relativize_viz_paths(model)  # noqa: SLF001
+
+    local_src, ext_src, local_art, ext_art_node = model.nodes
+    assert local_src.path == "p/process.md"
+    assert local_src.source is not None and local_src.source.source_path == "p/process.md"
+
+    assert ext_src.path is None
+    assert ext_src.source is not None and ext_src.source.source_path == "<external>"
+
+    assert local_art.path == "runs/out.json"
+    assert local_art.artifact is not None
+    assert local_art.artifact.path == "runs/out.json"
+    assert local_art.artifact.source_path == "p/process.md"
+
+    assert ext_art_node.path is None
+    assert ext_art_node.artifact is not None
+    assert ext_art_node.artifact.path == "<external>"
+    assert ext_art_node.artifact.source_path == "<external>"

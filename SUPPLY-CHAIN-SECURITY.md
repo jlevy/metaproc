@@ -49,7 +49,10 @@ Each exception is still audited: an entry below records the release it was revie
 against and what changed, and a version bump requires a fresh review, not an edited
 version number.
 
-Eight exact first-party releases are exempt from the ordinary cool-off for this release:
+Six exact first-party releases carry explicit cool-off exemptions in this repository
+(two previously exempt first-party dependencies, `softschema==0.11.0` and
+`kpress==0.3.12`, have cleared the 14-day window and no longer carry `uv.toml` package
+exclusions, with their reviewed digests retained below for audit traceability):
 
 - `xflock==0.2.0`, adopted under the owner’s first-party cool-off exemption on
   2026-12-28 (upgraded from `0.1.1`). MIT license, `jlevy/xflock` source repository (tag
@@ -64,22 +67,8 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   distribution (`d9128b25c2b80e3095ec6f4f7c9f349b75650ac7ae7d1baf7f5623579ed2029e`) are
   non-yanked and match the GitHub Release `release-manifest.json`, verified commit
   signature, and `uv.lock`;
-- `softschema==0.9.1`, adopted with the owner’s explicit first-party cool-off exemption
-  on 2026-10-25. Reviewed against `0.8.0`: same MIT license, `jlevy/softschema` source
-  repository, Python `>=3.11,<4.0` floor, and five direct dependencies.
-  Its frontmatter-format floor rises to `>=0.5.1`; no transitive dependencies are added.
-  Validation result constructors require explicit `execution` evidence, and model-only
-  enforcement produces an advisory.
-  Metaproc forwards both native layer records and warnings without constructing results
-  or inventing execution evidence for retained reports.
-  The release also hardens portable YAML/frontmatter input and adds guarded JSON and
-  C-parser paths with a pure-parser fallback.
-  Its public `yaml_parser_mode()` reports the effective mode.
-  The 0.9.1 patch restricts native parsing to the checked clib implementation, fixes
-  `doctor` runner suggestions and excludes ruamel.yaml `0.19.0`; the lock keeps
-  `0.19.1`. The validation-result API and bundled schemas are unchanged;
-- `frontmatter-format==0.5.1`, adopted under the same owner exemption in the
-  compatibility series required by Softschema 0.9.1. Reviewed against `0.4.0`: same MIT
+- `frontmatter-format==0.5.1`, adopted under the owner’s first-party exemption in the
+  compatibility series required by Softschema 0.9.1+. Reviewed against `0.4.0`: same MIT
   license, `jlevy/frontmatter-format` source repository, Python `>=3.10,<4.0` floor, and
   sole `ruamel-yaml>=0.18.10` dependency, now excluding `0.19.0`. The lock keeps
   `0.19.1`. The used APIs remain available.
@@ -90,27 +79,34 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   Both release wheels were non-yanked and matched their PyPI SHA-256 digests, and
   neither contains installation hooks.
   Their runtime modules match the published
-  [Softschema](https://github.com/jlevy/softschema/tree/c01e5fd85aa51e7d3b32621c964fd8335ebf115c/packages/python/src/softschema)
-  and
   [frontmatter-format](https://github.com/jlevy/frontmatter-format/tree/a9e062a1859dc4ad2a68cc8343ca3b8a6c40ca4c/src/frontmatter_format)
-  release sources. Only these two package ceilings advance;
-- `metabrowser==0.9.1`, the current release, used by the development and plugin test
+  release sources;
+- `metabrowser==0.19.0`, the current release, used by the development and plugin test
   group and by the optional `browser` extra.
-  Reviewed against `0.1.0`, the release it replaces here: same AGPL-3.0-or-later license
-  and `jlevy/metabrowser` source repository, and relocking changed exactly two packages
-  while adding and removing no transitive ones.
-  Its Python floor rises from 3.11 to 3.12, which this project already requires.
-  It advances the browser plugin SDK from 0.1 to 0.5, which is a contract change rather
-  than a version bump: plugin discovery refuses a manifest targeting the wrong SDK, so
-  this release was adopted together with the plugin migration that answers it.
-  The 0.9.0-to-0.9.1 step within that adoption is a reviewed patch release carrying two
-  correctness fixes — lazy plugin-view binding and schema-4 folder-rollup identity —
-  with no license, source-repository, or dependency change and no Metaproc runtime or
-  compatibility-layer change of its own;
-- `kpress==0.3.5`, the current release, pinned exactly by `metabrowser==0.9.1` and so
-  adopted with it rather than chosen separately.
-  Reviewed as a compatible first-party maintenance update: same source repository and
-  license, and no added dependencies;
+  Published on 2026-12-28T05:13:27Z and adopted under the owner’s first-party cool-off
+  exemption on 2026-12-29. Reviewed against `0.9.1`, the release it replaces here: same
+  AGPL-3.0-or-later license, `jlevy/metabrowser` source repository, and Python
+  `>=3.12,<4.0` floor.
+  The wheel (`de91e3292fdf0a9eae666ece65a04f46300326b9860a590285f51d4114b693b1`) and
+  source distribution
+  (`519aa4507de9e430a416ec89a2289fe2549212d00863c5d7b85d11094aa912a8`) are non-yanked
+  and match PyPI and `uv.lock`. Relocking updated only `metabrowser`
+  (`0.9.1 -> 0.19.0`), `softschema` (`0.9.1 -> 0.11.0`, published 2026-11-30, outside
+  the 14-day cool-off; wheel
+  `860c54b6f782ff1df3d210f4dc2abfc609401773626e7bc800454866cb64cf5f`, sdist
+  `5fda1342884831093cd613a894212d17e6109fd65b61589f6edd81548bf45353`), `kpress`
+  (`0.3.5 -> 0.3.12`, published 2026-11-30, outside the 14-day cool-off; wheel
+  `53abe2d3f5045b9f9ddfd5df13e717b7538ad49122e60ec5f55b1bdb82f60399`, sdist
+  `8a180a359c78f51d2582f73f689d24eb32198c5d55c0639a39dc30f3a9dac2f2`), and added one
+  transitive dependency required by Metabrowser’s PDF preview: `pypdfium2==5.15.2`
+  (uploaded 2026-11-09, clearing the 14-day cool-off; publisher `pypdfium2-team`;
+  `BSD-3-Clause` / `Apache-2.0` license; zero transitive dependencies; 22 prebuilt
+  platform wheels bundling `libpdfium`, installed exclusively as wheels under
+  `no-build = true`, with every lockfile digest matching PyPI). It advances the browser
+  plugin SDK from `0.5` to `0.9`, a contract change: plugin discovery refuses manifests
+  targeting another SDK and loads cross-plugin providers via declared `requires = [...]`
+  and `mb.plugins.load(...)`, so this release was adopted together with the Metaproc
+  plugin migration that answers it;
 - `flowmark-rs==0.3.2`, used to format and verify Markdown.
   This first-party release was reviewed against `0.3.1`; its formatting output is
   unchanged, while its skill, publishing, and Markdown-parser configuration are more

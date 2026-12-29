@@ -38,7 +38,8 @@ const sandbox = {
   Set,
   Map,
   URL,
-  location: { origin: "http://localhost" },
+  URLSearchParams,
+  location: { origin: "http://localhost", href: "http://localhost/", pathname: "/", search: "" },
   fetch(url) {
     const parsed = new URL(url, "http://localhost");
     const key = parsed.pathname + parsed.search;
@@ -98,24 +99,34 @@ async function main() {
   sandbox.metabrowser.ensureAsset = async (name) => {
     ensureAssetCalls.push(name);
   };
+  const pluginLoadCalls = [];
   sandbox.metabrowser.builtins = {};
+  sandbox.metabrowser.plugins = {
+    async load(name) {
+      pluginLoadCalls.push(name);
+      if (name === "markdown") {
+        return {
+          mountRendered: () => {},
+          renderSource: () => {},
+        };
+      }
+      if (name === "agents") {
+        return {
+          loadLogRenderers: async () => ({
+            renderLog: (container) => {
+              container.innerHTML = "agent-log:rendered";
+            },
+            renderRaw: (container) => {
+              container.innerHTML = "agent-log:raw";
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected plugin load: ${name}`);
+    },
+  };
   sandbox.metabrowser.ensureKindAssets = async (kind) => {
     ensureKindCalls.push(kind);
-    if (kind === "markdown") {
-      sandbox.metabrowser.builtins.markdown = {
-        mountRendered: () => {},
-        renderSource: () => {},
-      };
-    } else if (kind === "agent-log") {
-      sandbox.metabrowser.builtins.agentLog = {
-        renderLog: (container) => {
-          container.innerHTML = "agent-log:rendered";
-        },
-        renderRaw: (container) => {
-          container.innerHTML = "agent-log:raw";
-        },
-      };
-    }
   };
   await loadPluginScripts(
     metaprocPluginRoot,
@@ -171,6 +182,109 @@ async function main() {
   );
   await Promise.all([sharedVisualRender, sharedStepsRender]);
 
+  // SDK 0.9 navigation.current().query is a serialized query string (not an object).
+  // Verify Visual, Data Flow, and Steps all read run_dir from the string query, share
+  // one viz-model request, render validation warnings, avoid duplicate URLs, isolate
+  // composite source_ids, and handle "__proto__" step IDs safely.
+  sandbox.metabrowser.navigation = {
+    current: () => ({ path: "flow.process.md", query: "run_dir=runs%2Fdemo" }),
+    open: () => {},
+  };
+  const dataflow = sandbox.metabrowser.getRegisteredView("process-spec", "data-flow");
+  const dfVisual = { name: "df-visual", innerHTML: "" };
+  const dfContainer = { name: "df-panel", innerHTML: "" };
+  const dfSteps = { name: "df-steps", innerHTML: "" };
+  const dfVisualRender = visual.render(dfVisual, { path: "flow.process.md" });
+  const dfRender = dataflow.render(dfContainer, { path: "flow.process.md" });
+  const dfStepsRender = steps.render(dfSteps, { path: "flow.process.md" });
+  const dfRequests = matchingRequests("viz-model?run_dir=runs%2Fdemo&process=flow.process.md");
+  if (dfRequests.length !== 1) {
+    throw new Error(
+      `expected one shared run_dir viz-model request across Visual/Data Flow/Steps, got ${dfRequests.length}`,
+    );
+  }
+  dfRequests[0].resolve(
+    ok({
+      validation_warnings: [{ code: "test_warn", message: "missing optional artifact" }],
+      viz: {
+        name: "flow",
+        header: { name: "Flow Demo", description: "Composite lineage check" },
+        nodes: [
+          {
+            id: "src:a",
+            kind: "source",
+            label: "Root Source A",
+            source: {
+              source_id: "a",
+              label: "Root Source A",
+              source_kind: "api",
+              url: "https://root.example.com/api",
+              endpoints: [],
+              consumers: ["root_step"],
+            },
+          },
+          {
+            id: "sub::src:a",
+            kind: "source",
+            label: "Child Source A",
+            source: {
+              source_id: "a",
+              label: "Child Source A",
+              source_kind: "api",
+              url: "https://child.example.com/api",
+              endpoints: [],
+              consumers: ["child_step"],
+            },
+          },
+          {
+            id: "root_step",
+            kind: "step",
+            label: "root_step",
+            step: {
+              step_id: "root_step",
+              mode: "code",
+              sources: ["a"],
+              combines: "Joins root data.",
+              fan_in_count: 2,
+            },
+          },
+          {
+            id: "__proto__",
+            kind: "step",
+            label: "__proto__",
+            step: {
+              step_id: "__proto__",
+              mode: "code",
+              sources: ["toString"],
+              fan_in_count: 1,
+            },
+          },
+          {
+            id: "art:__proto__.out",
+            kind: "artifact",
+            label: "out",
+            artifact: {
+              artifact_name: "out",
+              path: "runs/demo/out.json",
+              produced_by: "__proto__",
+              consumers: ["root_step"],
+              is_public_output: true,
+              public_output_name: "published_out",
+            },
+          },
+        ],
+        edges: [
+          { source: "src:a", target: "root_step", kind: "sources" },
+          { source: "sub::src:a", target: "sub::child_step", kind: "sources" },
+          { source: "__proto__", target: "art:__proto__.out", kind: "produces" },
+          { source: "root_step", target: "art:__proto__.out", kind: "consumes" },
+        ],
+      },
+    }),
+  );
+  await Promise.all([dfVisualRender, dfRender, dfStepsRender]);
+  sandbox.metabrowser.navigation = { current: () => null, open: () => {} };
+
   const failedVisual = { name: "failed-visual", innerHTML: "" };
   const failedVisualRender = visual.render(failedVisual, { path: "failure.md" });
   const failureRequests = matchingRequests("viz-model?process=failure.md");
@@ -194,11 +308,15 @@ async function main() {
   retriedFailureRequests[1].resolve(ok({ viz: { name: "recovered" } }));
   await retryVisualRender;
 
+  const renderedContainer = { name: "rendered", innerHTML: "" };
+  await sandbox.metabrowser
+    .getRegisteredView("process-spec", "rendered")
+    .render(renderedContainer, {});
   const charts = sandbox.metabrowser.getRegisteredView("runpool-log", "charts");
   const logContainer = { name: "log", innerHTML: "" };
-  sandbox.metabrowser.getRegisteredView("runpool-log", "log").render(logContainer, {});
+  await sandbox.metabrowser.getRegisteredView("runpool-log", "log").render(logContainer, {});
   const rawLogContainer = { name: "raw-log", innerHTML: "" };
-  sandbox.metabrowser.getRegisteredView("process-log", "raw").render(rawLogContainer, {});
+  await sandbox.metabrowser.getRegisteredView("process-log", "raw").render(rawLogContainer, {});
   const firstCharts = { name: "first-charts", innerHTML: "" };
   const secondCharts = { name: "second-charts", innerHTML: "" };
   const firstChartsRender = charts.render(firstCharts, { path: "run/.logs/pool.jsonl" });
@@ -319,6 +437,10 @@ async function main() {
       secondStatsHtml: secondStats.innerHTML,
       freshChartsHtml: freshCharts.innerHTML,
       vizModelRequestCount: requestCounts.get("/api/plugin/metaproc/viz-model?process=shared.md"),
+      runDirFlowRequestCount: requestCounts.get(
+        "/api/plugin/metaproc/viz-model?run_dir=runs%2Fdemo&process=flow.process.md",
+      ),
+      dataFlowHtml: dfContainer.innerHTML,
       failedVizModelRequestCount: requestCounts.get(
         "/api/plugin/metaproc/viz-model?process=failure.md",
       ),
@@ -334,6 +456,7 @@ async function main() {
         "/api/plugin/metaproc/viz-model?run_dir=runs%2Fcurrent",
       ),
       ensureKindCalls,
+      pluginLoadCalls,
       ensureAssetCalls,
       renderedViewRegistered: Boolean(
         sandbox.metabrowser.getRegisteredView("process-spec", "rendered"),

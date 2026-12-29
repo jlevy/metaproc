@@ -1,7 +1,11 @@
 /* Metaproc plugin styles, scoped under .mb-plugin-metaproc. */
 
-.mb-plugin-metaproc.steps-view {
-  padding: 1em;
+.mb-plugin-metaproc.steps-view,
+.mb-plugin-metaproc.dataflow-view {
+  padding: 16px 20px 32px;
+  font-family: var(--font-sans);
+  color: var(--viz-text, var(--text));
+  max-width: 1280px;
 }
 
 .mb-plugin-metaproc .step-list {
@@ -34,4 +38,173 @@
 .mb-plugin-metaproc .empty {
   color: var(--muted);
   font-style: italic;
+}
+
+/* ── End-to-End Data Flow Lineage View ────────────────────────── */
+
+.dataflow-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 16px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--viz-border, var(--border));
+  margin-bottom: 14px;
+}
+
+.dataflow-title {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--viz-text, var(--text));
+}
+
+.dataflow-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--viz-text-muted, var(--muted));
+  line-height: 1.45;
+  max-width: 920px;
+}
+
+.dataflow-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 1px;
+  background: var(--viz-border, var(--border));
+  border: 1px solid var(--viz-border, var(--border));
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 18px;
+}
+
+.dataflow-kpi {
+  background: var(--viz-surface-card, var(--bg));
+  padding: 10px 12px;
+}
+
+.dataflow-kpi-val {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.dataflow-kpi-label {
+  font-size: 11px;
+  color: var(--viz-text-muted, var(--muted));
+  margin-top: 2px;
+}
+
+.dataflow-section {
+  margin-bottom: 22px;
+}
+
+.dataflow-section-title {
+  margin: 0 0 8px;
+  font-family: var(--font-sans);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--viz-text, var(--text));
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--viz-border-subtle, var(--border));
+}
+
+.dataflow-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--viz-border, var(--border));
+  border-radius: 4px;
+  background: var(--viz-surface, var(--bg));
+}
+
+.dataflow-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.42;
+}
+
+.dataflow-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--viz-text-muted, var(--muted));
+  background: var(--viz-surface-sunken, var(--sidebar-bg));
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--viz-border, var(--border));
+  white-space: nowrap;
+}
+
+.dataflow-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--viz-border-subtle, var(--border));
+  vertical-align: top;
+}
+
+.dataflow-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.dataflow-table tr.is-join-hub {
+  background: color-mix(
+    in oklch,
+    var(--viz-chip-fan-bg, var(--viz-surface-raised)) 35%,
+    transparent
+  );
+}
+
+.dataflow-name {
+  font-weight: 600;
+  color: var(--viz-text, var(--text));
+}
+
+.dataflow-desc {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--viz-text-muted, var(--muted));
+}
+
+.dataflow-combine-box {
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--viz-border, var(--border));
+  border-left: 3px solid var(--viz-chip-fan-border, var(--viz-border-strong));
+  background: var(--viz-surface-raised, var(--bg));
+  color: var(--viz-text, var(--text));
+  font-size: 11px;
+}
+
+.dataflow-url {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--viz-panel-link, var(--link));
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.dataflow-url:hover {
+  text-decoration: underline;
+}
+
+.dataflow-code-list {
+  margin: 0;
+  padding-left: 16px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--viz-text-meta, var(--text));
+}
+
+.dataflow-code-list li {
+  margin-bottom: 2px;
+  overflow-wrap: anywhere;
+}
+
+.dataflow-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }

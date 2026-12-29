@@ -8,6 +8,7 @@ from metaproc.models.authored import IOSpec, RetryPolicy
 from metaproc.models.viz import (
     AcceptedOutputProjection,
     AdapterSummary,
+    ArtifactDetails,
     DefaultsBlock,
     DepDetails,
     FanOutDetails,
@@ -20,6 +21,7 @@ from metaproc.models.viz import (
     ProcessHeader,
     ProgressSnapshot,
     RuntimeTaskProjection,
+    SourceDetails,
     StepDetails,
     TaskKeyProjection,
     TaskOutputProjection,
@@ -97,13 +99,35 @@ def _sample_process_header() -> ProcessHeader:
     [
         (
             lambda: VizNode(id="n1", kind="step", label="predict", step=_sample_step_details()),
-            "metaproc:VizNode/0.1",
+            "metaproc:VizNode/0.2",
         ),
         (
             lambda: VizEdge(source="a", target="b", kind="needs"),
-            "metaproc:VizEdge/0.2",
+            "metaproc:VizEdge/0.3",
         ),
-        (lambda: _sample_step_details(), "metaproc:StepDetails/0.2"),
+        (lambda: _sample_step_details(), "metaproc:StepDetails/0.3"),
+        (
+            lambda: SourceDetails(
+                source_id="sec_api",
+                label="SEC EDGAR API",
+                source_kind="api",
+                url="https://data.sec.gov/",
+                process_schema_token="metaproc:ProcessSpec/0.1",
+                source_path="example_plugin/main.process.md",
+            ),
+            "metaproc:SourceDetails/0.1",
+        ),
+        (
+            lambda: ArtifactDetails(
+                artifact_name="snapshot",
+                path="runs/demo/snapshot.json",
+                produced_by="combine",
+                consumers=["publish"],
+                process_schema_token="metaproc:ProcessSpec/0.1",
+                source_path="example_plugin/main.process.md",
+            ),
+            "metaproc:ArtifactDetails/0.1",
+        ),
         (lambda: _sample_dep_details(), "metaproc:DepDetails/0.1"),
         (lambda: _sample_process_header(), "metaproc:ProcessHeader/0.2"),
         (
@@ -177,7 +201,7 @@ def test_viz_model_round_trip_with_full_payload():
 
     restored = VizModel.model_validate_json(model.model_dump_json(by_alias=True))
     assert restored == model
-    assert restored.model_dump(by_alias=True)["schema"] == "metaproc:VizModel/0.4"
+    assert restored.model_dump(by_alias=True)["schema"] == "metaproc:VizModel/0.5"
     assert restored.header.name == "example_plugin"
     assert restored.nodes[0].step is not None
     assert restored.nodes[0].step.fan_out is not None
@@ -198,6 +222,28 @@ def test_task_projection_rejects_unknown_fields_and_wrong_schema() -> None:
     payload["schema"] = "metaproc:TaskOutputProjection/9.9"
     with pytest.raises(ValueError):
         TaskOutputProjection.model_validate(payload)
+
+
+def test_viz_model_accepts_historical_0_4_and_prior_node_edge_tokens() -> None:
+    model = VizModel(
+        root_process="example_plugin/main.process.md",
+        header=_sample_process_header(),
+        nodes=[VizNode(id="predict", kind="step", label="predict", step=_sample_step_details())],
+        edges=[VizEdge(source="predict", target="dep:tickers", kind="produces")],
+    )
+    payload = model.model_dump(by_alias=True, exclude_none=True)
+    payload["schema"] = "metaproc:VizModel/0.4"
+    payload["nodes"][0]["schema"] = "metaproc:VizNode/0.1"
+    payload["nodes"][0]["step"]["schema"] = "metaproc:StepDetails/0.2"
+    payload["edges"][0]["schema"] = "metaproc:VizEdge/0.2"
+
+    restored = VizModel.model_validate(payload)
+
+    assert restored.schema_ == "metaproc:VizModel/0.4"
+    assert restored.nodes[0].schema_ == "metaproc:VizNode/0.1"
+    assert restored.nodes[0].step is not None
+    assert restored.nodes[0].step.schema_ == "metaproc:StepDetails/0.2"
+    assert restored.edges[0].schema_ == "metaproc:VizEdge/0.2"
 
 
 def test_viz_model_accepts_historical_0_3_without_task_projection() -> None:

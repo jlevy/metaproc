@@ -72,10 +72,10 @@ def shim_output() -> dict[str, Any]:
 
 
 def test_shim_loads_every_builtin_plugin(shim_output: dict[str, Any]) -> None:
-    """All five built-in plugins (markdown, agent_log, binary, text,
+    """Core built-in plugins (markdown, agents, binary, text,
     unknown_jsonl) load + run their index.js."""
     plugins = shim_output["plugins"]
-    for expected in ("markdown", "agent_log", "binary", "text", "unknown_jsonl"):
+    for expected in ("markdown", "agents", "binary", "text", "unknown_jsonl"):
         assert expected in plugins, f"plugin {expected!r} should load; got {plugins!r}"
 
 

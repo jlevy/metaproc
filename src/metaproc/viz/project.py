@@ -22,12 +22,14 @@ from metaproc.models.authored import (
     ProcessDefaults,
     ProcessInput,
     ProcessOutput,
+    ProcessSource,
     ProcessSpec,
     ValueType,
 )
 from metaproc.models.plan import FanOut, ResolvedAdapter, ResolvedDep, ResolvedStep
 from metaproc.models.viz import (
     AdapterSummary,
+    ArtifactDetails,
     DefaultsBlock,
     DepDetails,
     FanOutDetails,
@@ -36,6 +38,7 @@ from metaproc.models.viz import (
     OutputSpec,
     ProcessHeader,
     ProgressSnapshot,
+    SourceDetails,
     StepDetails,
     TaskOutputProjection,
     VizEdge,
@@ -155,6 +158,61 @@ def _project_bundle(
     bucket.append(process_node_id)
 
     step_ids = {step.step_id for step in bundle.plan.steps}
+    authored_steps_by_id = {step.id: step for step in bundle.spec.steps}
+    resolved_steps_by_id = {step.step_id: step for step in bundle.plan.steps}
+    seen_edges: set[tuple[str, str, str]] = set()
+
+    def _add_edge(
+        src: str,
+        tgt: str,
+        kind: Literal["needs", "produces", "consumes", "sources"],
+        label: str | None = None,
+    ) -> None:
+        key = (src, tgt, kind)
+        if key in seen_edges:
+            return
+        seen_edges.add(key)
+        edges.append(VizEdge(source=src, target=tgt, kind=kind, label=label))
+
+    # Project external/local data sources (websites, APIs, CLI tools, catalogs, benchmarks).
+    source_consumers: dict[str, list[str]] = {
+        src_id: [cid for cid in src.consumed_by if cid in step_ids]
+        for src_id, src in bundle.spec.sources.items()
+    }
+    step_sources_map: dict[str, list[str]] = {sid: [] for sid in step_ids}
+    for src_id, consumers in source_consumers.items():
+        for cid in consumers:
+            if src_id not in step_sources_map[cid]:
+                step_sources_map[cid].append(src_id)
+    for step in bundle.plan.steps:
+        for src_id in step.sources:
+            if src_id in bundle.spec.sources:
+                if step.step_id not in source_consumers[src_id]:
+                    source_consumers[src_id].append(step.step_id)
+                if src_id not in step_sources_map[step.step_id]:
+                    step_sources_map[step.step_id].append(src_id)
+
+    for src_id, src_decl in bundle.spec.sources.items():
+        s_node_id = _source_node_id(subgraph_key, src_id)
+        consumers = source_consumers.get(src_id, [])
+        nodes.append(
+            VizNode(
+                id=s_node_id,
+                kind="source",
+                label=src_decl.label or src_id,
+                parent=process_node_id,
+                source=_project_source_details(
+                    src_id,
+                    src_decl,
+                    consumers=consumers,
+                    source_path=bundle.source_path,
+                    process_schema_token=bundle.spec.schema_,
+                ),
+            )
+        )
+        bucket.append(s_node_id)
+        for cid in consumers:
+            _add_edge(s_node_id, _step_node_id(subgraph_key, cid), "sources", src_decl.kind)
 
     for dep_name, dep in bundle.plan.deps.items():
         node_id = _dep_node_id(subgraph_key, dep_name)
@@ -176,55 +234,37 @@ def _project_bundle(
         )
         bucket.append(node_id)
         if dep.produced_by and dep.produced_by in step_ids:
-            edges.append(
-                VizEdge(
-                    source=_step_node_id(subgraph_key, dep.produced_by),
-                    target=node_id,
-                    kind="produces",
-                    label=dep_name,
-                )
-            )
+            _add_edge(_step_node_id(subgraph_key, dep.produced_by), node_id, "produces", dep_name)
         for consumer in dep.consumers:
             if consumer in step_ids:
-                edges.append(
-                    VizEdge(
-                        source=_step_node_id(subgraph_key, consumer),
-                        target=node_id,
-                        kind="consumes",
-                        label=dep_name,
-                    )
-                )
+                _add_edge(_step_node_id(subgraph_key, consumer), node_id, "consumes", dep_name)
 
+    step_nodes_by_id: dict[str, VizNode] = {}
     for step in bundle.plan.steps:
         step_node_id = _step_node_id(subgraph_key, step.step_id)
         node_progress = None
         if progress is not None and step_node_id in progress.nodes:
             node_progress = progress.nodes[step_node_id]
-        nodes.append(
-            VizNode(
-                id=step_node_id,
-                kind="step",
-                label=step.step_id,
-                parent=process_node_id,
-                step=_project_step_details(
-                    step,
-                    bundle.plan.deps,
-                    source_path=bundle.source_path,
-                    process_schema_token=bundle.spec.schema_,
-                ),
-                progress=node_progress,
-            )
+        step_viz_node = VizNode(
+            id=step_node_id,
+            kind="step",
+            label=step.step_id,
+            parent=process_node_id,
+            step=_project_step_details(
+                step,
+                bundle.plan.deps,
+                source_ids=step_sources_map.get(step.step_id, []),
+                source_path=bundle.source_path,
+                process_schema_token=bundle.spec.schema_,
+            ),
+            progress=node_progress,
         )
+        nodes.append(step_viz_node)
+        step_nodes_by_id[step.step_id] = step_viz_node
         bucket.append(step_node_id)
         for need in step.needs:
             if need in step_ids:
-                edges.append(
-                    VizEdge(
-                        source=_step_node_id(subgraph_key, need),
-                        target=step_node_id,
-                        kind="needs",
-                    )
-                )
+                _add_edge(_step_node_id(subgraph_key, need), step_node_id, "needs")
 
         if step.mode == "composite" and step.step_id in bundle.children:
             child_bundle = bundle.children[step.step_id]
@@ -238,6 +278,171 @@ def _project_bundle(
                 subgraphs=subgraphs,
                 progress=progress,
             )
+
+    # Project step-produced artifacts (ref: producer.output, collect: upstream, public outputs).
+    # Keyed by (producer_step, art_name, collect_consumer) where collect_consumer is None for
+    # step outputs/refs and the consumer step ID for fan-in collect manifests, keeping collect
+    # manifests disjoint from same-named producer outputs and from sibling collect consumers.
+    artifacts_by_key: dict[tuple[str, str, str | None], ArtifactDetails] = {}
+    artifact_node_ids: dict[tuple[str, str, str | None], str] = {}
+
+    def _ensure_artifact(
+        producer_step: str,
+        art_name: str,
+        *,
+        io_spec: IOSpec | None = None,
+        collect_from: str | None = None,
+        collect_consumer: str | None = None,
+        require: str | None = None,
+        is_public_output: bool = False,
+        public_output_name: str | None = None,
+        public_output_format: str | None = None,
+        description: str | None = None,
+    ) -> tuple[str, ArtifactDetails]:
+        key = (producer_step, art_name, collect_consumer if collect_from else None)
+        existing = artifacts_by_key.get(key)
+        if existing is not None:
+            if is_public_output:
+                existing.is_public_output = True
+                if public_output_name and not existing.public_output_name:
+                    existing.public_output_name = public_output_name
+            if public_output_format and not existing.format:
+                existing.format = public_output_format
+            if description and not existing.description:
+                existing.description = description
+            return artifact_node_ids[key], existing
+        resolved_prod = resolved_steps_by_id.get(producer_step)
+        if collect_from is not None:
+            out_io = io_spec
+        else:
+            out_io = (
+                resolved_prod.outputs.get(art_name)
+                if resolved_prod is not None and art_name in resolved_prod.outputs
+                else io_spec
+            )
+        art_path = out_io.path if out_io is not None else None
+        art_format = (out_io.format if out_io is not None else None) or public_output_format
+        art_details = ArtifactDetails(
+            artifact_name=art_name,
+            path=art_path,
+            kind=out_io.kind if out_io is not None else None,
+            format=art_format,
+            contract=out_io.contract if out_io is not None else None,
+            produced_by=producer_step,
+            consumers=[],
+            collect_from=collect_from,
+            require=require,
+            is_public_output=is_public_output,
+            public_output_name=public_output_name,
+            description=description,
+            source_path=bundle.source_path,
+            process_schema_token=bundle.spec.schema_,
+        )
+        if collect_from is not None and collect_consumer is not None:
+            art_id = _collect_artifact_node_id(
+                subgraph_key, producer_step, collect_consumer, art_name
+            )
+        else:
+            art_id = _artifact_node_id(subgraph_key, producer_step, art_name)
+        artifacts_by_key[key] = art_details
+        artifact_node_ids[key] = art_id
+        label = _artifact_display_label(art_name, art_path)
+        nodes.append(
+            VizNode(
+                id=art_id,
+                kind="artifact",
+                label=label,
+                path=art_path,
+                parent=process_node_id,
+                artifact=art_details,
+            )
+        )
+        bucket.append(art_id)
+        _add_edge(
+            _step_node_id(subgraph_key, producer_step),
+            art_id,
+            "produces",
+            "collect" if collect_from else art_name,
+        )
+        return art_id, art_details
+
+    for step_id, authored_step in authored_steps_by_id.items():
+        if step_id not in step_ids:
+            continue
+        resolved_step = resolved_steps_by_id.get(step_id)
+        for in_name, authored_io in authored_step.inputs.items():
+            resolved_io = (
+                resolved_step.inputs.get(in_name, authored_io)
+                if resolved_step is not None
+                else authored_io
+            )
+            if (
+                authored_io.ref
+                and "." in authored_io.ref
+                and not authored_io.ref.startswith("deps.")
+            ):
+                prod_step, _, out_name = authored_io.ref.partition(".")
+                if prod_step in step_ids and out_name:
+                    art_id, details = _ensure_artifact(prod_step, out_name, io_spec=resolved_io)
+                    if step_id not in details.consumers:
+                        details.consumers.append(step_id)
+                    edge_label = (
+                        "for_each"
+                        if authored_step.for_each and authored_step.for_each.over == in_name
+                        else in_name
+                    )
+                    _add_edge(_step_node_id(subgraph_key, step_id), art_id, "consumes", edge_label)
+            elif authored_io.collect and authored_io.collect in step_ids:
+                upstream = authored_io.collect
+                art_id, details = _ensure_artifact(
+                    upstream,
+                    in_name,
+                    io_spec=resolved_io,
+                    collect_from=upstream,
+                    collect_consumer=step_id,
+                    require=authored_io.require or "succeeded",
+                )
+                if step_id not in details.consumers:
+                    details.consumers.append(step_id)
+                req_label = f"collect ({authored_io.require or 'succeeded'})"
+                _add_edge(_step_node_id(subgraph_key, step_id), art_id, "consumes", req_label)
+
+    # Project public process outputs (ref: step.output) and contract-bearing terminal outputs.
+    # Only top-level root process outputs are marked ``is_public_output=True``; child
+    # sub-process outputs are internal sub-process return ports.
+    is_root_process = parent_step_id is None
+    for out_key, out_decl in bundle.spec.outputs.items():
+        if out_decl.ref and "." in out_decl.ref:
+            prod_step, _, step_out = out_decl.ref.partition(".")
+            if prod_step in step_ids and step_out:
+                _ensure_artifact(
+                    prod_step,
+                    step_out,
+                    is_public_output=is_root_process,
+                    public_output_name=out_key if is_root_process else None,
+                    public_output_format=out_decl.format,
+                    description=out_decl.description,
+                )
+
+    for step in bundle.plan.steps:
+        for out_name, out_io in step.outputs.items():
+            if out_io.contract and (step.step_id, out_name, None) not in artifacts_by_key:
+                _ensure_artifact(step.step_id, out_name, io_spec=out_io)
+
+    # Compute per-step incoming data-stream fan-in (sources + consumed artifacts).
+    fan_in_counts: dict[str, int] = {sid: 0 for sid in step_ids}
+    step_node_id_to_step: dict[str, str] = {
+        _step_node_id(subgraph_key, sid): sid for sid in step_ids
+    }
+    for edge in edges:
+        if edge.kind == "sources" and edge.target in step_node_id_to_step:
+            fan_in_counts[step_node_id_to_step[edge.target]] += 1
+        elif edge.kind == "consumes" and edge.source in step_node_id_to_step:
+            if ":dep:" not in edge.target and not edge.target.startswith("dep:"):
+                fan_in_counts[step_node_id_to_step[edge.source]] += 1
+    for sid, s_node in step_nodes_by_id.items():
+        if s_node.step is not None:
+            s_node.step.fan_in_count = fan_in_counts.get(sid, 0)
 
 
 # ── Header projection ───────────────────────────────────────────
@@ -308,6 +513,7 @@ def _project_step_details(
     step: ResolvedStep,
     deps: Mapping[str, ResolvedDep],
     *,
+    source_ids: list[str] | None = None,
     source_path: str,
     process_schema_token: str,
 ) -> StepDetails:
@@ -347,7 +553,48 @@ def _project_step_details(
         repeat=step.repeat,
         inputs_summary=_io_summaries(step.inputs, deps),
         outputs_summary=_io_summaries(step.outputs, deps),
+        sources=list(source_ids if source_ids is not None else step.sources),
+        combines=step.combines,
     )
+
+
+def _project_source_details(
+    source_id: str,
+    src: ProcessSource,
+    *,
+    consumers: list[str],
+    source_path: str,
+    process_schema_token: str,
+) -> SourceDetails:
+    return SourceDetails(
+        source_id=source_id,
+        label=src.label or source_id,
+        source_kind=src.kind,
+        url=src.url,
+        docs_url=src.docs_url,
+        endpoints=list(src.endpoints),
+        cadence=src.cadence,
+        access=src.access,
+        evidence_class=src.evidence_class,
+        fields=list(src.fields),
+        description=src.description,
+        caveats=src.caveats,
+        consumers=list(consumers),
+        source_path=source_path,
+        process_schema_token=process_schema_token,
+    )
+
+
+def _artifact_display_label(
+    art_name: str,
+    art_path: str | None,
+) -> str:
+    if art_path:
+        cleaned = art_path.rstrip("/")
+        leaf = cleaned.rsplit("/", 1)[-1]
+        if leaf and "{{" not in leaf:
+            return leaf
+    return art_name
 
 
 def _io_summaries(
@@ -527,7 +774,13 @@ def _float_or_none(v: object) -> float | None:
 # call sites compile unchanged; new code should import from
 # `metaproc.models.node_ids` directly.
 from metaproc.models.node_ids import (
+    artifact_node_id as _artifact_node_id,
+)
+from metaproc.models.node_ids import (
     child_subgraph_key as _child_subgraph_key,
+)
+from metaproc.models.node_ids import (
+    collect_artifact_node_id as _collect_artifact_node_id,
 )
 from metaproc.models.node_ids import (
     dep_node_id as _dep_node_id,
@@ -536,12 +789,17 @@ from metaproc.models.node_ids import (
     process_node_id as _process_node_id,
 )
 from metaproc.models.node_ids import (
+    source_node_id as _source_node_id,
+)
+from metaproc.models.node_ids import (
     step_node_id as _step_node_id,
 )
 
 __all_node_id_helpers__ = (
     "_step_node_id",
     "_dep_node_id",
+    "_source_node_id",
+    "_artifact_node_id",
     "_process_node_id",
     "_child_subgraph_key",
 )

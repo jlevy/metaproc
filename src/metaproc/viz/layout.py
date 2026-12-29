@@ -72,11 +72,14 @@ def _assign_levels(model: VizModel) -> list[_LevelLayout]:
     """
     known_ids = {n.id for n in model.nodes}
     levels: list[_LevelLayout] = []
+    source_ids = [n.id for n in model.nodes if n.kind == "source"]
+    if source_ids:
+        levels.append(_LevelLayout(level_index=0, ordered_ids=source_ids))
     if model.levels:
-        for i, level in enumerate(model.levels):
-            levels.append(
-                _LevelLayout(level_index=i, ordered_ids=[nid for nid in level if nid in known_ids])
-            )
+        for level in model.levels:
+            ordered = [nid for nid in level if nid in known_ids and nid not in source_ids]
+            if ordered:
+                levels.append(_LevelLayout(level_index=len(levels), ordered_ids=ordered))
     placed = {nid for lvl in levels for nid in lvl.ordered_ids}
     leftover = [n.id for n in model.nodes if n.id not in placed]
     if leftover:

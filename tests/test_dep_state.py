@@ -482,6 +482,29 @@ class TestFingerprintStep:
 
         assert fingerprint_step(_step([])) == fingerprint_step(_step([str(tmp_path / "other.md")]))
 
+    def test_sources_and_combines_do_not_shift_step_fingerprint(self) -> None:
+        """``sources`` and ``combines`` are pure visualization lineage metadata.
+
+        Neither default empty ``sources=[]`` nor populated lineage annotations may
+        shift ``fingerprint_step`` — otherwise upgrading would invalidate every
+        completed step in every prior run.
+        """
+        plain = ResolvedStep(step_id="s1", mode="code", handler="demo.fn")
+        annotated = plain.model_copy(
+            update={
+                "sources": ["sec_api", "market_prices"],
+                "combines": "Joins quarterly SEC filings with daily market closes.",
+            }
+        )
+        edited = annotated.model_copy(
+            update={"combines": "Edited prose description of join semantics."}
+        )
+
+        # Pinned pre-PR digest for ResolvedStep(step_id="s1", mode="code", handler="demo.fn").
+        assert fingerprint_step(plain) == "b17a6cb06d2d21c3"
+        assert fingerprint_step(annotated) == fingerprint_step(plain)
+        assert fingerprint_step(edited) == fingerprint_step(plain)
+
     def test_missing_relative_runbook_warns_and_skips(
         self,
         tmp_path: Path,

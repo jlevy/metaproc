@@ -26,7 +26,9 @@ escape the served root.
 from __future__ import annotations
 
 import asyncio
+import tomllib
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -68,12 +70,22 @@ class ValidationWarning(TypedDict):
 # ── /info ───────────────────────────────────────────────────────
 
 
+@lru_cache(maxsize=1)
+def _plugin_manifest_version() -> str:
+    manifest_path = Path(__file__).resolve().parent / "plugin" / "manifest.toml"
+    data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    plugin_table = data.get("plugin")
+    if isinstance(plugin_table, dict) and isinstance(plugin_table.get("version"), str):
+        return plugin_table["version"]
+    return "0.0.2"
+
+
 def info_handler(request: Request) -> JSONResponse:  # noqa: ARG001
     """Return plugin metadata + the kinds it claims."""
     return JSONResponse(
         {
             "name": "metaproc",
-            "version": "0.0.1",
+            "version": _plugin_manifest_version(),
             "kinds": [
                 "process-spec",
                 "resource-report",
@@ -116,6 +128,14 @@ def _relativize_process_header_paths(header: Any) -> None:
     _relativize_io_paths(header.process_outputs)
 
 
+def _relativize_or_redact(raw: str) -> str:
+    """Return a served-root-relative path, or ``<external>`` for out-of-root host paths."""
+    rel = relativize_path(raw)
+    if rel and not Path(rel).is_absolute():
+        return rel
+    return "<external>"
+
+
 def _relativize_viz_paths(viz: Any) -> None:
     """Rewrite every path field on a ``VizModel`` to be ROOT_DIR-relative."""
     viz.root_process = relativize_path(viz.root_process) or viz.root_process
@@ -123,7 +143,14 @@ def _relativize_viz_paths(viz: Any) -> None:
         _relativize_process_header_paths(viz.header)
     for node in viz.nodes:
         if node.path is not None:
-            node.path = relativize_path(node.path)
+            rel_node_path = relativize_path(node.path)
+            if rel_node_path and not Path(rel_node_path).is_absolute():
+                node.path = rel_node_path
+            elif node.kind in {"source", "artifact"}:
+                # Never expose out-of-root absolute host paths as clickable node links.
+                node.path = None
+            else:
+                node.path = rel_node_path
         if node.step is not None:
             node.step.source_path = relativize_path(node.step.source_path) or node.step.source_path
             if node.step.uses_path is not None:
@@ -155,6 +182,12 @@ def _relativize_viz_paths(viz: Any) -> None:
         if node.dep is not None:
             node.dep.path = relativize_path(node.dep.path) or node.dep.path
             node.dep.source_path = relativize_path(node.dep.source_path) or node.dep.source_path
+        if node.source is not None:
+            node.source.source_path = _relativize_or_redact(node.source.source_path)
+        if node.artifact is not None:
+            if node.artifact.path is not None:
+                node.artifact.path = _relativize_or_redact(node.artifact.path)
+            node.artifact.source_path = _relativize_or_redact(node.artifact.source_path)
         if node.process is not None:
             _relativize_process_header_paths(node.process)
     if viz.progress is not None:

@@ -16,7 +16,7 @@ generic fallbacks:
 
 | File kind | Views |
 | --- | --- |
-| `process-spec` | Visual DAG, rendered document, source, and steps |
+| `process-spec` | Visual DAG, Data Flow lineage tables, rendered document, source, and steps |
 | `resource-report` | Resource table with meters/budgets/outcome, treemap, and raw JSON |
 | `runpool-log` | Charts, statistics, normalized log, and raw JSON |
 | `process-log` | Normalized log and raw JSON |
@@ -49,12 +49,12 @@ repository-relative asset path.
 
 Python sidekicks import server helpers from the public `metabrowser` package root.
 Browser code uses the documented `window.metabrowser` SDK, including
-`fetchPluginData(...)` and `openPath(...)`. See the public
+`fetchPluginData(...)`, `plugins.load(...)`, and `navigation.open(...)`. See the public
 [plugin authoring guide](https://github.com/jlevy/metabrowser/blob/main/docs/plugins.md)
 for the supported manifest, Python, and browser contracts.
 
-The repository resolves the published `metabrowser==0.9.1` package from PyPI, whose
-browser plugin SDK 0.5 the manifest targets.
+The repository resolves the published `metabrowser==0.19.0` package from PyPI, whose
+browser plugin SDK 0.9 the manifest targets.
 Package policy rejects workspace source overrides and restoration of an in-tree
 Metabrowser package.
 

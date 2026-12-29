@@ -16,6 +16,10 @@ function errorMessage(value) {
   return value instanceof Error ? value.message : String(value);
 }
 
+function errorPayload(value) {
+  return value && typeof value === "object" && "payload" in value ? value.payload : null;
+}
+
 // Share data-hook work across views for the current preview. Metabrowser mounts
 // non-default tabs lazily, but concurrent renders and the Visual/Steps pair can
 // still ask for the same payload. Disposing any asynchronous view clears this
@@ -972,7 +976,10 @@ function buildTreemapBreadcrumbs(focusNode, byId) {
 
 function layoutSquarified(parent, metricKey, x, y, w, h) {
   var children = (parent.children || [])
-    .map((c) => ({ node: c, value: Math.max(0, resourceMetric(c.total_metrics || {}, metricKey)) }))
+    .map((c) => ({
+      node: c,
+      value: Math.max(0, resourceMetric(c.total_metrics || {}, metricKey)),
+    }))
     .filter((c) => c.value > 0);
   children.sort((a, b) => b.value - a.value);
   if (!children.length) {
@@ -1280,11 +1287,27 @@ function renderResourceNodeDetail(node) {
 
 var visualLoadedForPath = null;
 
+function _currentRunDirQuery() {
+  try {
+    var navQuery = mb.navigation?.current?.()?.query || null;
+    if (typeof navQuery === "string" && navQuery) {
+      var parsed = new URLSearchParams(navQuery).get("run_dir");
+      if (parsed) {
+        return parsed;
+      }
+    }
+  } catch (_e) {
+    /* ignore when navigation route is unavailable (e.g. headless DOM tests) */
+  }
+  var search = typeof window !== "undefined" && window.location ? window.location.search : "";
+  return search ? new URLSearchParams(search).get("run_dir") || "" : "";
+}
+
 async function loadVisual(container, path, isCurrent) {
   container.innerHTML =
     '<div class="loading"><div class="spinner"></div>Loading visualization…</div>';
   try {
-    var payload = await loadVizModel(path);
+    var payload = await loadVizModel(path, _currentRunDirQuery());
     if (!isCurrent()) {
       return;
     }
@@ -1294,8 +1317,385 @@ async function loadVisual(container, path, isCurrent) {
     if (!isCurrent()) {
       return;
     }
-    container.innerHTML = renderVizError(null, errorMessage(err));
+    container.innerHTML = renderVizError(errorPayload(err), errorMessage(err));
   }
+}
+
+function _safeHttpUrl(raw) {
+  var shared = window.MetaprocViz?.safeExternalUrl;
+  if (typeof shared === "function") {
+    return shared(raw);
+  }
+  if (typeof raw !== "string") {
+    return null;
+  }
+  var trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed) || /\{[^}]+\}/.test(trimmed)) {
+    return null;
+  }
+  try {
+    var u = new URL(trimmed);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function _dfLink(raw) {
+  var trimmed = typeof raw === "string" ? raw.trim() : "";
+  var safe = _safeHttpUrl(trimmed);
+  if (!safe) {
+    return "<code>" + esc(trimmed || "—") + "</code>";
+  }
+  return (
+    '<a class="dataflow-url" href="' +
+    esc(safe) +
+    '" target="_blank" rel="noopener noreferrer">' +
+    esc(trimmed) +
+    " ↗</a>"
+  );
+}
+
+async function loadDataFlow(container, path, isCurrent) {
+  container.innerHTML =
+    '<div class="loading"><div class="spinner"></div>Loading end-to-end data flow…</div>';
+  try {
+    var payload = await loadVizModel(path, _currentRunDirQuery());
+    if (!isCurrent()) {
+      return;
+    }
+    renderDataFlowPayload(container, payload);
+  } catch (err) {
+    if (!isCurrent()) {
+      return;
+    }
+    container.innerHTML = renderVizError(errorPayload(err), errorMessage(err));
+  }
+}
+
+function _scopePrefix(nodeId) {
+  if (typeof nodeId !== "string") {
+    return "";
+  }
+  var idx = nodeId.lastIndexOf("::");
+  return idx >= 0 ? nodeId.slice(0, idx) : "";
+}
+
+function _qualifyStepLabel(nodeId, bareStep) {
+  var prefix = _scopePrefix(nodeId);
+  return prefix ? prefix + "::" + bareStep : bareStep;
+}
+
+function renderDataFlowPayload(container, payload) {
+  var viz = payload.viz || payload;
+  var header = viz.header || {};
+  var nodes = viz.nodes || [];
+  var edges = viz.edges || [];
+  var warnings = payload.validation_warnings || [];
+
+  var sourceNodes = nodes.filter((n) => n.kind === "source" && n.source);
+  var steps = nodes.filter((n) => n.kind === "step" && n.step);
+  var artifactNodes = nodes.filter((n) => n.kind === "artifact" && n.artifact);
+  var joinHubs = steps.filter((n) => n.step.fan_in_count >= 2 || !!n.step.combines);
+  var publicOutputs = artifactNodes.filter((n) => n.artifact.is_public_output);
+
+  // Key every lookup Map by qualified VizNode.id (never plain {} or bare source_id)
+  // so composite child sub-processes never overwrite root metadata and authored IDs
+  // such as "__proto__" or "toString" never collide with Object.prototype.
+  var sourceByNodeId = new Map();
+  for (var si = 0; si < sourceNodes.length; si++) {
+    sourceByNodeId.set(sourceNodes[si].id, sourceNodes[si].source);
+  }
+  var artByNodeId = new Map();
+  for (var ai = 0; ai < artifactNodes.length; ai++) {
+    artByNodeId.set(artifactNodes[ai].id, artifactNodes[ai]);
+  }
+  var stepIncomingSources = new Map();
+  var sourceConsumersByNodeId = new Map();
+  var stepIncomingArts = new Map();
+  var stepOutgoingArts = new Map();
+  var artProducerNodeById = new Map();
+  var artConsumerNodesById = new Map();
+  for (var ei = 0; ei < edges.length; ei++) {
+    var e = edges[ei];
+    if (e.kind === "sources" && sourceByNodeId.has(e.source)) {
+      var inSrcs = stepIncomingSources.get(e.target) || [];
+      inSrcs.push(sourceByNodeId.get(e.source));
+      stepIncomingSources.set(e.target, inSrcs);
+      var sc = sourceConsumersByNodeId.get(e.source) || [];
+      sc.push(e.target);
+      sourceConsumersByNodeId.set(e.source, sc);
+    } else if (e.kind === "consumes" && artByNodeId.has(e.target)) {
+      var artNode = artByNodeId.get(e.target);
+      var inList = stepIncomingArts.get(e.source) || [];
+      inList.push({
+        artNode: artNode,
+        art: artNode.artifact,
+        label: e.label,
+      });
+      stepIncomingArts.set(e.source, inList);
+      var ac = artConsumerNodesById.get(e.target) || [];
+      ac.push(e.source);
+      artConsumerNodesById.set(e.target, ac);
+    } else if (e.kind === "produces" && artByNodeId.has(e.target)) {
+      var prodArtNode = artByNodeId.get(e.target);
+      var outList = stepOutgoingArts.get(e.source) || [];
+      outList.push(prodArtNode.artifact);
+      stepOutgoingArts.set(e.source, outList);
+      artProducerNodeById.set(e.target, e.source);
+    }
+  }
+
+  var sourceRows = sourceNodes
+    .map((sn) => {
+      var s = sn.source;
+      var scopePrefix = _scopePrefix(sn.id);
+      var endpointParts = [];
+      if (s.url) {
+        endpointParts.push("<div>" + _dfLink(s.url) + "</div>");
+      }
+      if (s.docs_url && s.docs_url !== s.url) {
+        endpointParts.push("<div>docs: " + _dfLink(s.docs_url) + "</div>");
+      }
+      if (s.endpoints?.length) {
+        endpointParts.push(
+          '<ul class="dataflow-code-list">' +
+            s.endpoints.map((ep) => "<li>" + _dfLink(ep) + "</li>").join("") +
+            "</ul>",
+        );
+      }
+      var locationHtml = endpointParts.length ? endpointParts.join("") : "—";
+      var fieldsHtml = s.fields?.length
+        ? '<ul class="dataflow-code-list">' +
+          s.fields.map((f) => "<li>" + esc(f) + "</li>").join("") +
+          "</ul>"
+        : "—";
+      var pills = [
+        '<span class="viz-chip viz-chip-source">' + esc(s.source_kind || "api") + "</span>",
+        scopePrefix ? '<span class="viz-chip viz-chip-mode">' + esc(scopePrefix) + "</span>" : "",
+        s.cadence ? '<span class="viz-chip viz-chip-type">' + esc(s.cadence) + "</span>" : "",
+        s.evidence_class
+          ? '<span class="viz-chip viz-chip-role">' + esc(s.evidence_class) + "</span>"
+          : "",
+      ]
+        .filter(Boolean)
+        .join("");
+      var edgeConsumers = sourceConsumersByNodeId.get(sn.id) || [];
+      var consumerLabels = edgeConsumers.length
+        ? edgeConsumers
+        : (s.consumers || []).map((c) => _qualifyStepLabel(sn.id, c));
+      var consumersHtml = consumerLabels.length
+        ? '<div class="dataflow-pills">' +
+          consumerLabels
+            .map((c) => '<span class="viz-chip viz-chip-mode">' + esc(c) + "</span>")
+            .join("") +
+          "</div>"
+        : "—";
+      return (
+        "<tr>" +
+        '<td><div class="dataflow-name">' +
+        esc(s.label) +
+        '</div><div class="dataflow-pills" style="margin-top:4px">' +
+        pills +
+        "</div>" +
+        (s.description ? '<div class="dataflow-desc">' + esc(s.description) + "</div>" : "") +
+        "</td>" +
+        "<td>" +
+        locationHtml +
+        "</td>" +
+        "<td>" +
+        fieldsHtml +
+        "</td>" +
+        "<td>" +
+        consumersHtml +
+        "</td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+
+  var stepRows = steps
+    .map((n) => {
+      var st = n.step;
+      var isHub = st.fan_in_count >= 2 || !!st.combines;
+      var edgeSources = stepIncomingSources.get(n.id) || [];
+      var inSources = edgeSources.length
+        ? edgeSources.map(
+            (s) => '<span class="viz-chip viz-chip-source">' + esc(s.label) + "</span>",
+          )
+        : (st.sources || []).map(
+            (sid) => '<span class="viz-chip viz-chip-source">' + esc(sid) + "</span>",
+          );
+      var inArts = (stepIncomingArts.get(n.id) || []).map(
+        (x) =>
+          '<span class="viz-chip viz-chip-contract">' +
+          esc(_qualifyStepLabel(x.artNode.id, x.art.produced_by) + "." + x.art.artifact_name) +
+          (x.label ? " (" + esc(x.label) + ")" : "") +
+          "</span>",
+      );
+      var outArts = (stepOutgoingArts.get(n.id) || []).map(
+        (a) =>
+          '<span class="viz-chip ' +
+          (a.is_public_output ? "viz-chip-public" : "viz-chip-type") +
+          '">' +
+          esc(a.artifact_name) +
+          (a.contract ? " · " + esc(a.contract.split(":").pop()) : "") +
+          "</span>",
+      );
+      return (
+        '<tr class="' +
+        (isHub ? "is-join-hub" : "") +
+        '">' +
+        '<td><div class="dataflow-name"><code>' +
+        esc(n.id) +
+        '</code></div><div class="dataflow-pills" style="margin-top:4px">' +
+        '<span class="viz-chip viz-chip-mode">' +
+        esc(st.mode) +
+        "</span>" +
+        (isHub
+          ? '<span class="viz-chip viz-chip-combine">combines ' +
+            esc(String(Math.max(st.fan_in_count || 0, inSources.length + inArts.length))) +
+            " streams</span>"
+          : "") +
+        (st.fan_out
+          ? '<span class="viz-chip viz-chip-fan">for_each ' +
+            esc(st.fan_out.over || "items") +
+            (st.fan_out.max_concurrency ? " · ×" + esc(String(st.fan_out.max_concurrency)) : "") +
+            "</span>"
+          : "") +
+        "</div>" +
+        (st.description ? '<div class="dataflow-desc">' + esc(st.description) + "</div>" : "") +
+        (st.combines
+          ? '<div class="dataflow-combine-box"><strong>Combine / Join:</strong> ' +
+            esc(st.combines) +
+            "</div>"
+          : "") +
+        "</td>" +
+        '<td><div class="dataflow-pills">' +
+        (inSources.length || inArts.length ? inSources.concat(inArts).join("") : "—") +
+        "</div></td>" +
+        '<td><div class="dataflow-pills">' +
+        (outArts.length ? outArts.join("") : "—") +
+        "</div></td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+
+  var artifactRows = artifactNodes
+    .map((an) => {
+      var a = an.artifact;
+      var producerLabel = artProducerNodeById.get(an.id) || _qualifyStepLabel(an.id, a.produced_by);
+      var edgeConsumers = artConsumerNodesById.get(an.id) || [];
+      var consumerLabels = edgeConsumers.length
+        ? edgeConsumers
+        : (a.consumers || []).map((c) => _qualifyStepLabel(an.id, c));
+      return (
+        "<tr>" +
+        '<td><div class="dataflow-name">' +
+        esc(a.artifact_name) +
+        "</div>" +
+        (a.is_public_output
+          ? '<span class="viz-chip viz-chip-public" style="margin-top:3px">public output: ' +
+            esc(a.public_output_name || a.artifact_name) +
+            "</span>"
+          : "") +
+        (a.collect_from
+          ? '<span class="viz-chip viz-chip-fan" style="margin-top:3px">collect (' +
+            esc(a.require || "succeeded") +
+            ")</span>"
+          : "") +
+        (a.description ? '<div class="dataflow-desc">' + esc(a.description) + "</div>" : "") +
+        "</td>" +
+        "<td><code>" +
+        esc(producerLabel) +
+        "</code></td>" +
+        "<td>" +
+        (consumerLabels.length
+          ? consumerLabels.map((c) => "<code>" + esc(c) + "</code>").join(", ")
+          : a.is_public_output
+            ? "<em>published output</em>"
+            : "<em>sub-process / terminal</em>") +
+        "</td>" +
+        "<td>" +
+        (a.contract
+          ? '<span class="viz-chip viz-chip-contract">' + esc(a.contract) + "</span>"
+          : esc(a.format || a.kind || "—")) +
+        "</td>" +
+        "<td><code>" +
+        esc(a.path || "—") +
+        "</code></td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+
+  var warningsHtml = warnings.length
+    ? '<div class="viz-warning-banner" role="alert"><div class="viz-warning-content">' +
+      '<div class="viz-warning-title">Rendered with validation warnings (' +
+      warnings.length +
+      ")</div>" +
+      warnings
+        .map((w) => '<pre class="viz-warning-detail">' + esc(warningText(w)) + "</pre>")
+        .join("") +
+      "</div></div>"
+    : "";
+
+  container.innerHTML =
+    '<div class="mb-plugin-metaproc dataflow-view">' +
+    warningsHtml +
+    '<div class="dataflow-header"><div>' +
+    '<h2 class="dataflow-title">' +
+    esc(header.name || "Process") +
+    " — End-to-End Data Sources, Flow & Joins</h2>" +
+    (header.description ? '<p class="dataflow-subtitle">' + esc(header.description) + "</p>" : "") +
+    "</div></div>" +
+    '<div class="dataflow-summary-strip">' +
+    '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
+    sourceNodes.length +
+    '</div><div class="dataflow-kpi-label">Data Sources &amp; Websites</div></div>' +
+    '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
+    steps.length +
+    '</div><div class="dataflow-kpi-label">Process Steps (incl. children)</div></div>' +
+    '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
+    joinHubs.length +
+    '</div><div class="dataflow-kpi-label">Merge / Join Hubs</div></div>' +
+    '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
+    artifactNodes.length +
+    '</div><div class="dataflow-kpi-label">Flowing Artifacts</div></div>' +
+    '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
+    publicOutputs.length +
+    '</div><div class="dataflow-kpi-label">Published Outputs</div></div>' +
+    "</div>" +
+    '<section class="dataflow-section">' +
+    '<h3 class="dataflow-section-title">1. Inputs, Websites, APIs &amp; Data Sources</h3>' +
+    (sourceRows
+      ? '<div class="dataflow-table-wrap"><table class="dataflow-table">' +
+        "<thead><tr><th>Source &amp; Evidence</th><th>Website / Endpoints / Tool</th><th>Fields Extracted</th><th>Ingested By</th></tr></thead>" +
+        "<tbody>" +
+        sourceRows +
+        "</tbody></table></div>"
+      : '<p class="empty">No explicit <code>sources:</code> declared on this process spec.</p>') +
+    "</section>" +
+    '<section class="dataflow-section">' +
+    '<h3 class="dataflow-section-title">2. Stage-by-Stage Flow &amp; Where Data Combines</h3>' +
+    '<div class="dataflow-table-wrap"><table class="dataflow-table">' +
+    "<thead><tr><th>Step &amp; Combination Logic</th><th>Incoming Sources &amp; Artifacts</th><th>Produced Artifacts</th></tr></thead>" +
+    "<tbody>" +
+    stepRows +
+    "</tbody></table></div>" +
+    "</section>" +
+    '<section class="dataflow-section">' +
+    '<h3 class="dataflow-section-title">3. Flowing Artifacts &amp; Final Published Outputs</h3>' +
+    (artifactRows
+      ? '<div class="dataflow-table-wrap"><table class="dataflow-table">' +
+        "<thead><tr><th>Artifact</th><th>Producer</th><th>Consumers</th><th>Contract / Format</th><th>Path</th></tr></thead>" +
+        "<tbody>" +
+        artifactRows +
+        "</tbody></table></div>"
+      : '<p class="empty">No inter-step or public artifacts declared.</p>') +
+    "</section>" +
+    "</div>";
 }
 
 async function renderVizPayload(container, payload) {
@@ -1889,9 +2289,11 @@ window.MetaprocDomainViews = {
   attachVisualResources: attachVisualResources,
   clearPluginDataRequests: clearPluginDataRequests,
   copyResourceTableAs: copyResourceTableAs,
+  currentRunDirQuery: _currentRunDirQuery,
   detachVisualResources: detachVisualResources,
   disposeCharts: disposeCharts,
   loadCharts: loadCharts,
+  loadDataFlow: loadDataFlow,
   loadResourcesForRunDir: loadResourcesForRunDir,
   loadRuntimeProjectionForResource: loadRuntimeProjectionForResource,
   loadStats: loadStats,

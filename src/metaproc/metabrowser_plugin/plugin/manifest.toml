@@ -1,8 +1,11 @@
 [plugin]
 name = "metaproc"
 display_name = "Metaproc views"
-version = "0.0.1"
-sdk_version = "0.5"
+version = "0.0.2"
+sdk_version = "0.9"
+requires = ["markdown", "agents"]
+python_requires = ["pydantic", "starlette"]
+register = "metaproc.metabrowser_plugin"
 
 # Extra scripts load before the plugin entry point. The packaged ELK bundle must load
 # before `viz.js`; `domain_views.js` owns process, resource, chart, and stats views.
@@ -100,12 +103,17 @@ methods = ["GET"]
 # Views are owned by this plugin. Metabrowser core's view registry has no process-spec,
 # resource-report, runpool-log, or process-log entries.
 
-# process-spec: viz DAG + rendered markdown body + source + plugin "Steps"
+# process-spec: viz DAG + data-flow lineage + rendered markdown body + source + plugin "Steps"
 [[view]]
 kind = "process-spec"
 id = "visual"
 label = "Visual"
 default = true
+
+[[view]]
+kind = "process-spec"
+id = "data-flow"
+label = "Data Flow"
 
 [[view]]
 kind = "process-spec"

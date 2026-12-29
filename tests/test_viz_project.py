@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from metaproc.commands.helpers import load_process_spec
+from metaproc.engine.build_plan import build_plan
 from metaproc.io.state_io import write_status_at
 from metaproc.models.authored import (
     ParseConfig,
@@ -40,6 +42,7 @@ from metaproc.models.viz import (
     VizModel,
 )
 from metaproc.viz import build_viz_model
+from metaproc.viz.layout import layout_viz_model
 from metaproc.viz.project import PlanBundle
 from metaproc.viz_loader import load_plan_bundle, scan_bundle_progress
 
@@ -594,3 +597,210 @@ def test_empty_plan_yields_empty_nodes_and_edges(tmp_path: Path) -> None:
     assert viz.nodes[0].id == "process:root"
     assert viz.edges == []
     assert viz.header.name == "empty"
+
+
+def test_sources_artifacts_and_combines_projection(tmp_path: Path) -> None:
+    """Verify sources, flowing artifacts, join fan-in, and public outputs project cleanly."""
+    proc = """\
+---
+process:
+  schema: metaproc:ProcessSpec/0.1
+  name: lineage_demo
+  description: End-to-end lineage projection test.
+  sources:
+    sec_api:
+      label: SEC Filings API
+      kind: api
+      url: https://www.sec.gov/edgar/sec-api-documentation
+      cadence: quarterly
+      evidence_class: reported
+      fields: [revenue, capex]
+    market_prices:
+      label: Market Prices
+      kind: api
+      url: https://example.com/prices
+      cadence: daily
+  steps:
+    - id: stage_data
+      mode: code
+      description: Fetch filings and prices.
+      handler: demo.stage
+      sources: [sec_api, market_prices]
+      outputs:
+        staged_json:
+          path: "{{run.dir}}/staged.json"
+          as: path
+    - id: combine_all
+      mode: code
+      description: Join staged JSON with external prices.
+      handler: demo.combine
+      needs: [stage_data]
+      sources: [market_prices]
+      combines: Merges quarterly SEC filings with daily market closes by ticker.
+      inputs:
+        staged:
+          ref: stage_data.staged_json
+      outputs:
+        snapshot:
+          path: "{{run.dir}}/snapshot.json"
+          as: path
+          contract: avcd:Snapshot/v1
+  outputs:
+    published_snapshot:
+      ref: combine_all.snapshot
+      as: path
+      format: json
+      description: Published snapshot artifact.
+---
+"""
+    process_path = _write(tmp_path, "lineage/demo.process.md", proc)
+    bundle = load_plan_bundle(process_path)
+    viz = build_viz_model(bundle)
+
+    sources = {n.source.source_id: n for n in viz.nodes if n.kind == "source" and n.source}
+    assert set(sources) == {"sec_api", "market_prices"}
+    assert sources["sec_api"].source is not None
+    assert sources["sec_api"].source.url == "https://www.sec.gov/edgar/sec-api-documentation"
+    assert sources["sec_api"].source.consumers == ["stage_data"]
+    assert sources["market_prices"].source is not None
+    assert sources["market_prices"].source.consumers == ["stage_data", "combine_all"]
+
+    artifacts = {n.id: n for n in viz.nodes if n.kind == "artifact" and n.artifact}
+    assert "art:stage_data.staged_json" in artifacts
+    assert "art:combine_all.snapshot" in artifacts
+    snap_art = artifacts["art:combine_all.snapshot"].artifact
+    assert snap_art is not None
+    assert snap_art.is_public_output is True
+    assert snap_art.public_output_name == "published_snapshot"
+    assert snap_art.contract == "avcd:Snapshot/v1"
+    assert snap_art.format == "json"
+
+    combine_step = next(n.step for n in viz.nodes if n.id == "combine_all")
+    assert combine_step is not None
+    assert (
+        combine_step.combines == "Merges quarterly SEC filings with daily market closes by ticker."
+    )
+    assert combine_step.sources == ["market_prices"]
+    assert combine_step.fan_in_count == 2  # 1 source (market_prices) + 1 step input (staged)
+
+    edge_triples = {(e.source, e.target, e.kind) for e in viz.edges}
+    assert (sources["sec_api"].id, "stage_data", "sources") in edge_triples
+    assert (sources["market_prices"].id, "combine_all", "sources") in edge_triples
+    assert ("stage_data", "art:stage_data.staged_json", "produces") in edge_triples
+    assert ("combine_all", "art:stage_data.staged_json", "consumes") in edge_triples
+    assert ("combine_all", "art:combine_all.snapshot", "produces") in edge_triples
+
+    # Static layout places source nodes ahead of step levels (top-down y ordering).
+    laid_out = layout_viz_model(viz)
+    y_by_id = {n.id: n.y for n in laid_out.nodes}
+    assert y_by_id[sources["sec_api"].id] < y_by_id["stage_data"]
+    assert y_by_id[sources["market_prices"].id] < y_by_id["stage_data"]
+
+    # Must survive JSON round-trip.
+    restored = VizModel.model_validate_json(viz.model_dump_json(by_alias=True))
+    assert restored == viz
+
+
+def test_collect_artifact_disjoint_from_same_name_step_output(tmp_path: Path) -> None:
+    """A fan-in collect: input whose name matches an upstream step output must get its
+    own artifact node ID and preserve its manifest path and require policy."""
+    proc = """\
+---
+process:
+  schema: metaproc:ProcessSpec/0.1
+  name: collect_disjoint
+  deps:
+    items:
+      path: "{{run.dir}}/items.md"
+      as: list<string>
+  steps:
+    - id: fan
+      mode: code
+      handler: demo.fan
+      for_each:
+        over: deps.items
+        bind: item
+        bind_fields: [item]
+      outputs:
+        report:
+          path: "{{run.dir}}/{{item}}/report.md"
+          as: path
+          contract: demo:ItemReport/v1
+    - id: consumer_ref
+      mode: code
+      handler: demo.ref_consumer
+      needs: [fan]
+      inputs:
+        item_report:
+          ref: fan.report
+    - id: consumer_collect
+      mode: code
+      handler: demo.collect_consumer
+      needs: [fan]
+      inputs:
+        report:
+          collect: fan
+          path: "{{run.dir}}/fan-outcomes.yaml"
+          require: finished
+---
+"""
+    process_path = _write(tmp_path, "collect/demo.process.md", proc)
+    bundle = load_plan_bundle(process_path)
+    viz = build_viz_model(bundle)
+
+    artifacts = {n.id: n.artifact for n in viz.nodes if n.kind == "artifact" and n.artifact}
+    assert "art:fan.report" in artifacts
+    assert "art:fan.collect:consumer_collect.report" in artifacts
+
+    ref_art = artifacts["art:fan.report"]
+    collect_art = artifacts["art:fan.collect:consumer_collect.report"]
+    assert ref_art is not None and collect_art is not None
+
+    assert ref_art.path == "{{run.dir}}/{{item}}/report.md"
+    assert ref_art.contract == "demo:ItemReport/v1"
+    assert ref_art.collect_from is None
+    assert ref_art.consumers == ["consumer_ref"]
+
+    assert collect_art.path == "{{run.dir}}/fan-outcomes.yaml"
+    assert collect_art.collect_from == "fan"
+    assert collect_art.require == "finished"
+    assert collect_art.consumers == ["consumer_collect"]
+
+
+def test_build_plan_validates_step_sources_and_source_consumed_by(tmp_path: Path) -> None:
+    """Dangling step.sources or process.sources.*.consumed_by IDs fail validation."""
+    bad_step_source = """\
+---
+process:
+  name: bad_step_source
+  sources:
+    sec_api:
+      label: SEC API
+  steps:
+    - id: fetch
+      mode: code
+      handler: demo.fetch
+      sources: [sec_api_typo]
+---
+"""
+    p1 = _write(tmp_path, "bad1/demo.process.md", bad_step_source)
+    with pytest.raises(ValueError, match="undeclared source 'sec_api_typo'"):
+        build_plan(load_process_spec(p1), {}, process_path=p1, validate_spec=True)
+
+    bad_consumed_by = """\
+---
+process:
+  name: bad_consumed_by
+  sources:
+    sec_api:
+      label: SEC API
+      consumed_by: [missing_step]
+  steps:
+    - id: fetch
+      mode: code
+      handler: demo.fetch
+---
+"""
+    p2 = _write(tmp_path, "bad2/demo.process.md", bad_consumed_by)
+    with pytest.raises(ValueError, match="unknown step 'missing_step'"):
+        build_plan(load_process_spec(p2), {}, process_path=p2, validate_spec=True)

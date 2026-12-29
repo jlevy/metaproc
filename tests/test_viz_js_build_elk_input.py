@@ -42,7 +42,8 @@ def _run_node(script: str) -> Any:
         "process.stdout.write(JSON.stringify(window.__OUT__));\n"
     )
     result = subprocess.run(
-        ["node", "-e", bootstrap],
+        ["node"],
+        input=bootstrap,
         capture_output=True,
         text=True,
         check=False,
@@ -608,3 +609,251 @@ def test_render_repeat_chip_tooltip_composite_header_and_side_panel() -> None:
     )
     assert "&lt;external&gt;" in out["xss"]
     assert all(bad not in out["xss"] for bad in ('data-path="<external>"', "<script>", "<img "))
+
+
+def test_safe_external_url_template_rejection_and_is_run_relative() -> None:
+    """URL templates with {placeholder} render as <code> and <external> paths are never clickable."""
+    source_node = {
+        "id": "src:sec",
+        "kind": "source",
+        "label": "SEC Filings",
+        "source": {
+            "source_id": "sec",
+            "label": "SEC Filings",
+            "source_kind": "api",
+            "url": "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json",
+            "docs_url": "https://www.sec.gov/edgar/sec-api-documentation",
+            "endpoints": [
+                "https://api.example.com/v1/{{symbol}}/bars",
+                "https://api.example.com/v1/status",
+            ],
+            "process_schema_token": "metaproc:ProcessSpec/0.1",
+            "source_path": "<external>",
+        },
+    }
+    artifact_node = {
+        "id": "art:s.secret",
+        "kind": "artifact",
+        "label": "secret",
+        "artifact": {
+            "artifact_name": "secret",
+            "path": "<external>",
+            "produced_by": "s",
+            "process_schema_token": "metaproc:ProcessSpec/0.1",
+            "source_path": "<external>",
+        },
+    }
+    out = _run_node(
+        f"const src={json.dumps(source_node)}, art={json.dumps(artifact_node)};\n"
+        "window.__OUT__ = {"
+        "clean: window.MetaprocViz.safeExternalUrl('https://www.sec.gov/edgar'),"
+        "brace: window.MetaprocViz.safeExternalUrl('https://data.sec.gov/CIK{cik}.json'),"
+        "mustache: window.MetaprocViz.safeExternalUrl('https://api.example.com/{{symbol}}/bars'),"
+        "js: window.MetaprocViz.safeExternalUrl('javascript:alert(1)'),"
+        "relOk: window.MetaprocViz.isRunRelative('runs/demo/out.json'),"
+        "relExt: window.MetaprocViz.isRunRelative('<external>'),"
+        "relAbs: window.MetaprocViz.isRunRelative('/etc/passwd'),"
+        "srcPanel: window.MetaprocViz.renderSidePanel(src),"
+        "artPanel: window.MetaprocViz.renderSidePanel(art)};"
+    )
+    assert out["clean"] == "https://www.sec.gov/edgar"
+    assert out["brace"] is None
+    assert out["mustache"] is None
+    assert out["js"] is None
+    assert out["relOk"] is True
+    assert out["relExt"] is False
+    assert out["relAbs"] is False
+    # Template URLs render as <code>, never percent-encoded <a href="...%7Bcik%7D...">
+    assert "%7Bcik%7D" not in out["srcPanel"]
+    assert "%7B%7Bsymbol%7D%7D" not in out["srcPanel"]
+    assert (
+        "<code>https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json</code>" in out["srcPanel"]
+    )
+    assert 'href="https://www.sec.gov/edgar/sec-api-documentation"' in out["srcPanel"]
+    assert 'href="https://api.example.com/v1/status"' in out["srcPanel"]
+    # Redacted <external> paths never emit data-path clickable links
+    assert 'data-path="<external>"' not in out["srcPanel"]
+    assert 'data-path="<external>"' not in out["artPanel"]
+
+
+def test_render_step_panel_isolates_composite_source_ids_and_proto_keys() -> None:
+    """Step panel resolves sources via scoped viz.edges, preventing child source_id overwrites."""
+    viz = {
+        "nodes": [
+            {
+                "id": "src:a",
+                "kind": "source",
+                "label": "Root A",
+                "source": {
+                    "source_id": "a",
+                    "label": "Root A",
+                    "source_kind": "api",
+                    "url": "https://root.example.com/",
+                },
+            },
+            {
+                "id": "sub::src:a",
+                "kind": "source",
+                "label": "Child A",
+                "source": {
+                    "source_id": "a",
+                    "label": "Child A",
+                    "source_kind": "api",
+                    "url": "https://child.example.com/",
+                },
+            },
+            {
+                "id": "root_step",
+                "kind": "step",
+                "label": "root_step",
+                "step": {
+                    "step_id": "root_step",
+                    "mode": "code",
+                    "sources": ["a", "toString"],
+                    "combines": "Combines root source A.",
+                    "inputs": {},
+                    "outputs": {},
+                },
+            },
+        ],
+        "edges": [
+            {"source": "src:a", "target": "root_step", "kind": "sources"},
+            {"source": "sub::src:a", "target": "sub::child_step", "kind": "sources"},
+        ],
+    }
+    out = _run_node(
+        f"const viz={json.dumps(viz)};\n"
+        "window.__OUT__ = window.MetaprocViz.renderSidePanel(viz.nodes[2], viz);"
+    )
+    assert "Root A" in out
+    assert "https://root.example.com/" in out
+    assert "Child A" not in out
+    assert "https://child.example.com/" not in out
+    assert "Combines root source A." in out
+
+
+def test_timeline_panel_composite_scope_edge_cases_and_proto_safety() -> None:
+    """Timeline isolates composite scopes, handles zero-span/midnight/running, and avoids __proto__ pollution."""
+    viz_composite = {
+        "nodes": [
+            {"id": "sub_a", "kind": "step", "label": "sub_a"},
+            {"id": "sub_a::extract", "kind": "step", "label": "extract"},
+            {"id": "sub_b", "kind": "step", "label": "sub_b"},
+            {"id": "sub_b::extract", "kind": "step", "label": "extract"},
+            {"id": "finish", "kind": "step", "label": "finish"},
+            {"id": "live_step", "kind": "step", "label": "live_step"},
+        ],
+        "progress": {"generated_at": "2026-12-29T00:05:00Z"},
+        "task_projection": {
+            "run_dir": "runs/demo",
+            "tasks": [
+                {
+                    "key": {
+                        "step_id": "extract",
+                        "item_key": "NVDA",
+                        "scope_path": ["sub_a", "item1"],
+                    },
+                    "state": "completed",
+                    "started_at": "2026-12-28T23:55:00Z",
+                    "completed_at": "2026-12-28T23:59:00Z",
+                },
+                {
+                    "key": {
+                        "step_id": "extract",
+                        "item_key": "AMD",
+                        "scope_path": ["sub_b", "item2"],
+                    },
+                    "state": "completed",
+                    "started_at": "2026-12-28T23:56:00Z",
+                    "completed_at": "2026-12-29T00:01:00Z",
+                },
+                {
+                    "key": {"step_id": "finish", "item_key": None, "scope_path": []},
+                    "state": "completed",
+                    "started_at": "2026-12-29T00:05:00Z",
+                    "completed_at": "2026-12-29T00:05:00Z",
+                },
+                {
+                    "key": {"step_id": "live_step", "item_key": None, "scope_path": []},
+                    "state": "running",
+                    "started_at": "2026-12-29T00:02:00Z",
+                    "completed_at": None,
+                },
+                {
+                    "key": {"step_id": "__proto__", "item_key": None, "scope_path": []},
+                    "state": "failed",
+                    "started_at": "2026-12-28T23:58:00Z",
+                    "completed_at": "2026-12-28T23:59:00Z",
+                },
+            ],
+        },
+    }
+    viz_zero_span = {
+        "nodes": [{"id": "instant", "kind": "step", "label": "instant"}],
+        "task_projection": {
+            "run_dir": "runs/fast",
+            "tasks": [
+                {
+                    "key": {"step_id": "instant", "item_key": None, "scope_path": []},
+                    "state": "completed",
+                    "started_at": "2026-12-29T01:00:00Z",
+                    "completed_at": "2026-12-29T01:00:00Z",
+                }
+            ],
+        },
+    }
+    out = _run_node(
+        "globalThis.document = { createElement: () => ({ className: '', innerHTML: '', addEventListener: () => {} }) };\n"
+        f"const vc={json.dumps(viz_composite)}, vz={json.dumps(viz_zero_span)};\n"
+        "const elC = window.MetaprocViz.buildTimelinePanel(vc, () => {});\n"
+        "const elZ = window.MetaprocViz.buildTimelinePanel(vz, () => {});\n"
+        "window.__OUT__ = {"
+        "htmlC: elC ? elC.innerHTML : null,"
+        "htmlZ: elZ ? elZ.innerHTML : null,"
+        "protoPolluted: Object.prototype.hasOwnProperty.call(Object.prototype, 'count') || "
+        "Object.prototype.hasOwnProperty.call(Object.prototype, 'failed')"
+        "};"
+    )
+    assert out["protoPolluted"] is False
+    html_c = out["htmlC"]
+    assert isinstance(html_c, str)
+    # Composite scopes stay separate and emit accessible <button type="button"> rows
+    assert '<button type="button" class="viz-timeline-row" data-step-id="sub_a::extract">' in html_c
+    assert '<button type="button" class="viz-timeline-row" data-step-id="sub_b::extract">' in html_c
+    # Cross-midnight header preserves full end date
+    assert "2026-12-28 23:55:00Z → 2026-12-29 00:05:00Z" in html_c
+    # Final zero-duration task at maxMs is clamped inside track (left:98.80%, not 100.00%)
+    assert 'data-step-id="finish"' in html_c
+    assert "left:98.80%;width:1.20%" in html_c
+    assert "left:100.00%" not in html_c
+    # Running task gets provisional bar with .is-running class
+    assert 'data-step-id="live_step"' in html_c
+    assert "viz-timeline-bar is-running" in html_c
+    # Same-timestamp run renders instead of returning null
+    html_z = out["htmlZ"]
+    assert isinstance(html_z, str)
+    assert 'data-step-id="instant"' in html_z
+    assert "left:0.00%;width:100.00%" in html_z
+
+
+def test_filter_viz_by_planes_handles_sources_plane() -> None:
+    """Sources plane defaults ON when omitted and hides source nodes/edges when set false."""
+    viz = {
+        "nodes": [
+            {"id": "process:root", "kind": "process", "label": "root", "parent": None},
+            {"id": "src:s1", "kind": "source", "label": "S1", "parent": "process:root"},
+            {"id": "step1", "kind": "step", "label": "step1", "parent": "process:root"},
+        ],
+        "edges": [{"source": "src:s1", "target": "step1", "kind": "sources"}],
+    }
+    out = _run_node(
+        f"const viz={json.dumps(viz)};\n"
+        "window.__OUT__ = {"
+        "defaultOn: window.MetaprocViz.filterVizByPlanes(viz, { steps: true, artifacts: false }),"
+        "turnedOff: window.MetaprocViz.filterVizByPlanes(viz, { steps: true, sources: false, artifacts: false })"
+        "};"
+    )
+    assert [n["id"] for n in out["defaultOn"]["nodes"]] == ["process:root", "src:s1", "step1"]
+    assert len(out["defaultOn"]["edges"]) == 1
+    assert [n["id"] for n in out["turnedOff"]["nodes"]] == ["process:root", "step1"]
+    assert out["turnedOff"]["edges"] == []
