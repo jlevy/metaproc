@@ -5,12 +5,12 @@ title: Agent-step tests write a literal {{run.dir}}/.logs tree into the working 
 kind: bug
 status: open
 priority: 3
-version: 1
+version: 2
 labels: []
 dependencies: []
-parent_id: is-01m76a30djgz1eds7sfd07wq3b
+parent_id: null
 created_at: 2026-11-12T00:33:55.591Z
-updated_at: 2026-11-12T00:33:55.591Z
+updated_at: 2026-12-29T20:19:10.684Z
 ---
 Found while addressing PR #121: running the test suite from a checkout leaves an untracked
 `{{run.dir}}/.logs/tasks/<step>/` tree in the working directory, ignored by `**/.logs/` in

@@ -3,14 +3,19 @@ type: is
 id: is-01m76jt5bwfqa7zkze6vva62tj
 title: Design exact_inputs reuse that binds the bytes that run
 kind: feature
-status: open
+status: closed
 priority: 2
-version: 1
+version: 2
 labels: []
 dependencies: []
 parent_id: is-01m76a30djgz1eds7sfd07wq3b
+review: null
 created_at: 2026-11-12T00:34:06.330Z
-updated_at: 2026-11-12T00:34:06.330Z
+updated_at: 2026-12-29T20:19:11.517Z
+closed_at: 2026-12-29T20:19:11.517Z
+close_reason: "Retired exact_inputs from ReusePolicy: content-aware reuse lives under validated_outputs (including automatic scalar and mapped mode:code item_inputs digests) while always-run steps use reuse_policy: never; design rationale tracked in docs/project/design/reuse-policy.md."
+resolution: null
+duplicate_of: null
 ---
 `reuse_policy: exact_inputs` is listed in `metaproc help design` §10.2 for deterministic
 code steps, but no release has implemented it. PR #121 first added it as content digests

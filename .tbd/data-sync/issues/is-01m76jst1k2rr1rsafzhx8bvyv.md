@@ -5,14 +5,12 @@ title: Mapped-step reuse is decided by one arbitrary item's result record
 kind: bug
 status: open
 priority: 1
-version: 2
+version: 4
 labels: []
-dependencies:
-  - type: blocks
-    target: is-01m76jt5bwfqa7zkze6vva62tj
-parent_id: is-01m76a30djgz1eds7sfd07wq3b
+dependencies: []
+parent_id: null
 created_at: 2026-11-12T00:33:54.725Z
-updated_at: 2026-11-12T00:34:06.330Z
+updated_at: 2026-12-29T20:19:11.134Z
 ---
 Found by review B of PR #121 (finding B1, High):
 https://github.com/jlevy/metaproc/pull/121#pullrequestreview-5867092636
