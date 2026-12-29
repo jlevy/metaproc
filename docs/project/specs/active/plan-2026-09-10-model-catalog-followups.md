@@ -8,11 +8,12 @@ tracking_bead: mp-qmr0
 ---
 # Plan: Model Catalog Compatibility Follow-Ups
 
-**Date:** 2026-09-10 (last updated 2026-11-18)
+**Date:** 2026-09-10 (last updated 2026-12-29)
 
 **Status:** Catalog consolidation is merged.
-The November refresh (`mp-5212`) resolves the client and retirement follow-ups; route
-and pricing verification remains open.
+The November refresh (`mp-5212`) and December refresh (`mp-5113`, `mp-qshs`, `mp-mpkf`)
+resolved the client, retirement, expired promotional pricing, and Argon redirect
+follow-ups; remaining route and MaaS verification stays open under `mp-jnws`.
 
 ## Overview
 
@@ -40,11 +41,12 @@ triggers; the configured Codex follow-up performs a read-only review.
   The six Vertex MaaS IDs retired on 2026-10-21 were removed and replaced by
   `zai-org/glm-5.2-maas` and `deepseek-ai/deepseek-v4.1-flash-maas`; the `pi-glm5`
   profile became `pi-glm52`. The Vertex MaaS route itself is unprobed.
-- [ ] **Uncertain routes and pricing — `mp-jnws`:** establish the exact retained Kimi
-  K2.6 ID and Vertex custom-tools availability from primary evidence and bounded account
-  probes. Verify model identity and tool calls for new Pi Responses and native Vertex
-  routes. Source prices independently, recording currency, units, route, and review date.
-  Preserve uncertainty labels until evidence supports changing them.
+- [ ] **Uncertain routes and pricing — `mp-jnws`:** verify remaining unprobed live
+  provider routes (Vertex MaaS, Pi `openai`/`moonshot`/`deepseek`, and refreshed
+  Anthropic OAuth turns for Opus/Sonnet 5.6) and Vertex custom-tools availability from
+  primary evidence and bounded account probes (`kimi-k2.6` was tombstoned in the
+  December refresh). Source prices independently, recording currency, units, route, and
+  review date. Preserve uncertainty labels until evidence supports changing them.
 
 ## Validation and Closure
 
