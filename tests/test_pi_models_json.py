@@ -277,8 +277,8 @@ def test_build_falls_back_to_packaged_default(tmp_path: Path) -> None:
         flash = models[model_id]
         assert (flash["contextWindow"], flash["maxTokens"]) == (1048576, 1048576)
         assert flash["reasoning"] is True
+        assert flash["input"] == ["text", "image"]
     snapshot = models["deepseek-ai/deepseek-v4.1-flash-1017-maas"]
-    assert snapshot["input"] == ["text", "image"]
     assert snapshot["cost"] == {"input": 0.3, "output": 1.2, "cacheRead": 0.006, "cacheWrite": 0}
 
 
@@ -309,33 +309,33 @@ def test_packaged_default_includes_google_vertex_provider(tmp_path: Path) -> Non
     # stays templated (project is not part of the URL for the native SDK).
     assert gv["baseUrl"] == "https://{location}-aiplatform.googleapis.com"
 
-    # Native Vertex uses unprefixed publisher model names. Pi 1.5.2 ships the
-    # other accepted Gemini models, including gemini-3.1-pro-preview-customtools
-    # with its 1,048,576-token context. Only Carbon, Hydrogen, and Neon need
-    # packaged entries.
+    # Native Vertex uses unprefixed publisher model names. Pi 1.12.0 ships all
+    # four Gemini 4 models and the Gemini 3 Flash/Pro variants natively on
+    # google-vertex (already at post-2026-11-30 standard rates); only
+    # gemini-helium needs a packaged google-vertex entry.
+    assert "modelOverrides" not in gv
+    assert "google" not in providers
     models = {m["id"]: m for m in gv["models"]}
-    assert set(models) == {"gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"}
-    for model in models.values():
-        assert model["contextWindow"] == 1048576
-        assert model["maxTokens"] == 65536
-        assert model["reasoning"] is True
-        # Pi's Google thinking map covers low through high; minimal and off are
-        # rejected by Gemini 4 and must clamp rather than reach the API.
-        levels = model["thinkingLevelMap"]
-        assert levels["minimal"] is None
-        assert levels["off"] is None
-        assert {levels[level] for level in ("low", "medium", "high")} == {
-            "low",
-            "medium",
-            "high",
-        }
-        assert model["cost"]["input"] > 0
-    assert models["gemini-4-neon"]["cost"] == {
-        "input": 3,
-        "output": 15,
-        "cacheRead": 0.15,
-        "cacheWrite": 0,
+    assert set(models) == {"gemini-helium"}
+    helium = models["gemini-helium"]
+    assert helium["contextWindow"] == 1048576
+    assert helium["maxTokens"] == 65536
+    assert helium["reasoning"] is True
+    assert helium["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": None,
     }
+    assert helium["compat"] == {
+        "thinkingConfig": "level",
+        "requiresToolCallId": True,
+        "supportsStrictMode": True,
+    }
+    assert helium["cost"] == {"input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0}
 
 
 def test_packaged_default_includes_openai_provider(tmp_path: Path) -> None:
@@ -351,28 +351,41 @@ def test_packaged_default_includes_openai_provider(tmp_path: Path) -> None:
 
     overrides = oa["modelOverrides"]
     for model_id in (
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
         "gpt-6.1-sol",
         "gpt-6.1-terra",
         "gpt-6-astra",
         "gpt-6-sol",
         "gpt-6-luna",
-        "gpt-5.6-sol",
         "gpt-5.6-terra",
         "gpt-5.6-luna",
     ):
         assert overrides[model_id] == {"contextWindow": 1050000}
+    assert overrides["gpt-5.6-sol"] == {
+        "contextWindow": 1050000,
+        "cost": {
+            "input": 5,
+            "output": 30,
+            "cacheRead": 0.5,
+            "cacheWrite": 6.25,
+            "tiers": [
+                {
+                    "inputTokensAbove": 272000,
+                    "input": 10,
+                    "output": 45,
+                    "cacheRead": 1,
+                    "cacheWrite": 12.5,
+                }
+            ],
+        },
+    }
     assert overrides["gpt-5.5"] == {"contextWindow": 1000000}
 
-    models = {m["id"]: m for m in oa["models"]}
-    # GPT-6.2 postdates Pi 1.5.2's built-in catalog.
-    assert set(models) == {"gpt-6.2-astra", "gpt-6.2-sol"}
-    for model in models.values():
-        assert model["api"] == "openai-responses"
-        assert model["contextWindow"] == 1050000
-        assert model["maxTokens"] == 128000
-        # The GPT-6.2 API rejects reasoning effort `none`.
-        assert model["thinkingLevelMap"]["off"] is None
-        assert model["cost"]["input"] > 0
+    # Pi 1.12.0 ships GPT-6.3 Astra and GPT-6.2 Astra/Sol natively; no custom
+    # OpenAI models[] entries remain.
+    assert "models" not in oa
 
 
 def test_packaged_default_turns_off_anthropic_message_threads(tmp_path: Path) -> None:
@@ -386,17 +399,21 @@ def test_packaged_default_turns_off_anthropic_message_threads(tmp_path: Path) ->
 
 
 def test_packaged_default_moonshot_models(tmp_path: Path) -> None:
-    """The moonshot route lists current Kimi models plus the closing kimi-k2.6."""
+    """The moonshot route lists current K3-series Kimi models (kimi-k2.6 removed)."""
     with patch.dict("os.environ", {"HOME": str(tmp_path)}, clear=False):
         out = json.loads(build_pi_models_json("exampletool"))
 
     moonshot = out["providers"]["moonshot"]
     assert moonshot["baseUrl"] == "https://api.moonshot.ai/v1"
     models = {m["id"]: m for m in moonshot["models"]}
-    assert set(models) == {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.6"}
+    assert set(models) == {
+        "kimi-k3.2-flash",
+        "kimi-k3.1-pro",
+        "kimi-k3.1-pro-highspeed",
+        "kimi-k3",
+    }
     for model in models.values():
-        # Copied from Pi's built-in moonshotai entries, including the wire format.
-        assert model["compat"]["thinkingFormat"] in {"openai", "deepseek"}
+        assert model["compat"]["thinkingFormat"] == "openai"
         assert model["cost"]["input"] > 0
     assert "deepseek" not in out["providers"], "DeepSeek models are Pi built-ins"
 
@@ -413,6 +430,7 @@ def test_moonshot_highspeed_uses_k31_pro_capabilities() -> None:
 @pytest.mark.parametrize(
     ("model_id", "expected"),
     [
+        ("kimi-k3.2-flash", (0.3, 1.2, 0.006, 0.3)),
         ("kimi-k3.1-pro", (2, 10, 0.2, 2)),
         ("kimi-k3.1-pro-highspeed", (4, 20, 0.2, 4)),
         ("kimi-k3", (3, 15, 0.3, 3)),
@@ -423,6 +441,31 @@ def test_moonshot_k3_rates_include_five_minute_cache_writes(
 ) -> None:
     models = _packaged_doc()["providers"]["moonshot"]["models"]
     cost = next(model["cost"] for model in models if model["id"] == model_id)
+    assert tuple(cost[key] for key in ("input", "output", "cacheRead", "cacheWrite")) == expected
+    rates = load_pricing()[model_id]["actual_price"]
+    keys = ("input_per_1m", "output_per_1m", "cache_read_per_1m", "cache_write_per_1m")
+    assert tuple(rates[key] for key in keys) == expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_id", "section", "expected"),
+    [
+        ("google-vertex", "gemini-helium", "models", (1.5, 7.5, 0.075, 0)),
+        ("openai", "gpt-5.6-sol", "modelOverrides", (5, 30, 0.5, 6.25)),
+    ],
+)
+def test_packaged_pi_rates_match_pricing_md(
+    provider: str,
+    model_id: str,
+    section: str,
+    expected: tuple[float, float, float, float],
+) -> None:
+    """Packaged Pi rates and overrides stay in sync with pricing.md."""
+    provider_doc = _packaged_doc()["providers"][provider]
+    if section == "models":
+        cost = next(m["cost"] for m in provider_doc["models"] if m["id"] == model_id)
+    else:
+        cost = provider_doc["modelOverrides"][model_id]["cost"]
     assert tuple(cost[key] for key in ("input", "output", "cacheRead", "cacheWrite")) == expected
     rates = load_pricing()[model_id]["actual_price"]
     keys = ("input_per_1m", "output_per_1m", "cache_read_per_1m", "cache_write_per_1m")
@@ -468,7 +511,7 @@ def test_packaged_models_do_not_duplicate_accepted_native_models() -> None:
             assert model_id in native, (name, model_id)
 
 
-# Field names from Pi 1.5.2's schemas/models.schema.json (also published at
+# Field names from Pi 1.12.0's schemas/models.schema.json (also published at
 # https://pi.dev/schemas/models.schema.json). Keys starting with `_` are notes.
 _PI_PROVIDER_KEYS = frozenset(
     {
@@ -476,8 +519,10 @@ _PI_PROVIDER_KEYS = frozenset(
         "apiKey",
         "authHeader",
         "baseUrl",
+        "classifierModelOverrides",
         "compat",
         "headers",
+        "imageModelOverrides",
         "modelOverrides",
         "models",
         "name",
@@ -502,9 +547,14 @@ _PI_MODEL_KEYS = frozenset(
         "samplingParams",
         "samplingParamsByThinkingLevel",
         "thinkingLevelMap",
+        "type",
     }
 )
-_PI_OVERRIDE_KEYS = _PI_MODEL_KEYS - {"api", "baseUrl", "id"}
+_PI_OVERRIDE_KEYS = _PI_MODEL_KEYS - {"api", "baseUrl", "id", "type"}
+_PI_COST_KEYS = frozenset({"input", "output", "cacheRead", "cacheWrite", "imageOutput", "tiers"})
+_PI_TIER_REQUIRED_KEYS = frozenset(
+    {"inputTokensAbove", "input", "output", "cacheRead", "cacheWrite"}
+)
 
 
 def test_packaged_default_uses_only_pi_schema_fields() -> None:
@@ -512,11 +562,18 @@ def test_packaged_default_uses_only_pi_schema_fields() -> None:
         assert set(provider) - _PI_PROVIDER_KEYS <= {"_note"}, name
         for model in provider.get("models", []):
             assert set(model) <= _PI_MODEL_KEYS, (name, model["id"])
-            for key in ("input", "output", "cacheRead", "cacheWrite"):
-                if "cost" in model:
+            if "cost" in model:
+                assert set(model["cost"]) <= _PI_COST_KEYS, (name, model["id"])
+                for key in ("input", "output", "cacheRead", "cacheWrite"):
                     assert key in model["cost"], (name, model["id"], key)
+                for tier in model["cost"].get("tiers", []):
+                    assert set(tier) == _PI_TIER_REQUIRED_KEYS, (name, model["id"], tier)
         for model_id, override in provider.get("modelOverrides", {}).items():
             assert set(override) <= _PI_OVERRIDE_KEYS, (name, model_id)
+            if "cost" in override:
+                assert set(override["cost"]) <= _PI_COST_KEYS, (name, model_id)
+                for tier in override["cost"].get("tiers", []):
+                    assert set(tier) == _PI_TIER_REQUIRED_KEYS, (name, model_id, tier)
 
 
 def test_merge_only_local_adds_new_provider() -> None:

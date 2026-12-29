@@ -176,11 +176,13 @@ def test_built_in_registry_contains_gemini_profiles() -> None:
     expected = {
         "gemini-flash-38": ("gemini-cli", "gemini-3.8-flash"),
         "gemini-flash-36": ("gemini-cli", "gemini-3.6-flash"),
+        "gemini-helium": ("gemini-cli", "gemini-helium"),
         "gemini-hydrogen": ("gemini-cli", "gemini-4-hydrogen"),
         "gemini-argon": ("gemini-cli", "gemini-4-argon"),
         "gemini-carbon": ("gemini-cli", "gemini-4-carbon"),
         "gemini-neon": ("gemini-cli", "gemini-4-neon"),
         "gemini-pro": ("gemini-cli", "gemini-3.1-pro-preview"),
+        "pi-gemini-helium": ("pi-cli", "gemini-helium"),
         "pi-gemini-hydrogen": ("pi-cli", "gemini-4-hydrogen"),
         "pi-gemini-flash": ("pi-cli", "gemini-3.5-flash"),
         "pi-gemini-pro": ("pi-cli", "gemini-3.1-pro-preview"),
@@ -188,6 +190,13 @@ def test_built_in_registry_contains_gemini_profiles() -> None:
     for name, (adapter, model) in expected.items():
         resolved = registry.resolve(name)
         assert (resolved.profile.adapter, resolved.profile.model) == (adapter, model)
+
+    gpt63 = registry.resolve("codex-gpt63")
+    assert (gpt63.profile.adapter, gpt63.profile.model, gpt63.profile.status) == (
+        "codex-cli",
+        "gpt-6.3-astra",
+        "experimental",
+    )
 
 
 @pytest.mark.parametrize("name", ["gemini-flash", "pi-glm5"])

@@ -45,7 +45,7 @@ def _unknown_model_reason(adapter: str, value: object) -> str:
     return f"unknown {adapter} model {value!r}" + (f"; {note}" if note else "")
 
 
-PINNED_PI_CODING_AGENT_VERSION = "1.5.2"
+PINNED_PI_CODING_AGENT_VERSION = "1.12.0"
 # Pi ships no shrinkwrap since 1.0.2, so its third-party dependencies float. The
 # release-age gate keeps the 14-day cool-off for them; only the exact-pinned
 # first-party `@earendil-works` packages are exempt (see SUPPLY-CHAIN-SECURITY.md).
@@ -194,7 +194,7 @@ def _build_pi_flags(
     # intent. Pi's pi-ai provider library supports the option, but the pinned
     # `pi` binary exposes no --tool-choice flag, environment variable, setting,
     # or models.json field that routes it into stream options. Checked at Pi
-    # 1.5.2: `toolChoice` appears only in the provider stream code. The `pi` bin
+    # 1.12.0: `toolChoice` appears only in the provider stream code. The `pi` bin
     # is `dist/bundle/cli.js`, which inlines pi-ai; audit `dist/bundle/chunks/`
     # or the source at the release tag, not the library modules in `dist/core/`.
     # We record the declaration and a warning; when Pi adds the flag upstream,
@@ -336,9 +336,10 @@ class PiCliAdapter:
         env = dict(env)
         # Skip version check to avoid startup delays
         env["PI_SKIP_VERSION_CHECK"] = "1"
-        # Pin install telemetry and provider attribution headers off instead of
-        # inheriting the operator's `enableInstallTelemetry` setting. `PI_OFFLINE`
-        # is deliberately not set: it would also stop Pi from fetching the `fd` and
+        # Pi 1.7.0 removed install telemetry and the `PI_TELEMETRY` switch, so
+        # this is a harmless no-op on the pinned 1.12.0 binary and keeps older
+        # installed Pi binaries from sending install telemetry. `PI_OFFLINE` is
+        # deliberately not set: it would also stop Pi from fetching the `fd` and
         # `rg` binaries its find and grep tools need on hosts that lack them.
         env["PI_TELEMETRY"] = "0"
         api_key = merged_config.get("api_key")

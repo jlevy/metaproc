@@ -54,11 +54,12 @@ CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
 #   2. install the matching version locally (`claude` self-updates; verify
 #      `claude --version` matches)
 #   3. rebuild any deployment images and run an adapter smoke test
-# 2.1.325 is the first release with Claude Fable 5.2 (2.1.321+), the
-# `--no-session-persistence` tool-result cleanup fix (2.1.323), and the
-# zstd response-decoding security fix (2.1.325). It was adopted inside the
-# 14-day cool-off under the reviewed exception in SUPPLY-CHAIN-SECURITY.md.
-PINNED_CLAUDE_CODE_CLI_VERSION = "2.1.325"
+# 2.1.358 carries Claude Opus 5.6 and Sonnet 5.6 (2.1.354+), headless
+# `claude -p` fixes (`--json-schema` content-filter status, `--no-session-persistence`
+# temp cleanup, `mcp_tool` hook session expiry), and subsequent reliability fixes
+# (2.1.355-2.1.358). It was adopted inside the 14-day cool-off under the reviewed
+# exception in SUPPLY-CHAIN-SECURITY.md.
+PINNED_CLAUDE_CODE_CLI_VERSION = "2.1.358"
 CLAUDE_CODE_INSTALL_HINT = (
     f"Install: npm install -g @anthropic-ai/claude-code@{PINNED_CLAUDE_CODE_CLI_VERSION}"
 )
@@ -775,8 +776,9 @@ class ClaudeCodeCliAdapter:
         filter, so those logs were unfiltered too. The ``--debug=api`` form does
         bind a filter, and it matches none of the lines above: the ``[ERROR]``
         lines carry no category and the API ones are ``API:auth``,
-        ``API REQUEST``, and so on. Checked against Claude Code 2.1.325, where
-        a ``--debug=api`` run that got an API 404 wrote no debug file.
+        ``API REQUEST``, and so on. Checked against Claude Code 2.1.325 and
+        still applicable at 2.1.358, where a ``--debug=api`` run that got an
+        API 404 wrote no debug file.
 
         The filename is reported by :meth:`diagnostic_filenames` so the
         orchestrator preserves it next to the session log on teardown.

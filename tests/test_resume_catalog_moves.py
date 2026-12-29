@@ -428,8 +428,8 @@ def test_an_unchanged_default_model_records_nothing(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("adapter", "alias", "prior_target", "current_target"),
     [
-        ("claude-code-cli", "opus", "claude-opus-5", "claude-opus-5-5"),
-        ("pi-cli", "sonnet", "claude-sonnet-5", "claude-sonnet-5-5"),
+        ("claude-code-cli", "opus", "claude-opus-5", "claude-opus-5-6"),
+        ("pi-cli", "sonnet", "claude-sonnet-5", "claude-sonnet-5-6"),
     ],
 )
 def test_resume_warns_when_an_implicit_default_alias_moves(
@@ -458,6 +458,38 @@ def test_resume_warns_when_an_implicit_default_alias_moves(
     assert f"steps this resume runs use {current_target}" in resumed.output
     assert _config(run_dir)["default_models"] == {adapter: current_target}
     assert _config(run_dir)["namespace_default_models"] == config["namespace_default_models"]
+
+
+@pytest.mark.parametrize(
+    ("adapter", "recorded_v070_target", "current_target"),
+    [
+        ("claude-code-cli", "claude-opus-5-5", "claude-opus-5-6"),
+        ("pi-cli", "claude-sonnet-5-5", "claude-sonnet-5-6"),
+    ],
+)
+def test_resume_warns_when_recorded_v070_alias_target_moves_to_5_6(
+    tmp_path: Path, adapter: str, recorded_v070_target: str, current_target: str
+) -> None:
+    process_path = tmp_path / "default-models.process.md"
+    process_path.write_text(
+        _AGENT_PROCESS.replace("type: codex-cli", f"type: {adapter}", 1), encoding="utf-8"
+    )
+    runs_dir = tmp_path / "runs"
+    run_id = "moved-v070-target"
+    skip_agents = ("--skip", "draft", "--skip", "judge")
+    initial = _run(process_path, runs_dir, run_id, *skip_agents)
+    assert initial.exit_code == 0, _message(initial)
+    run_dir = runs_dir / run_id
+    config = _config(run_dir)
+    config["default_models"] = {adapter: recorded_v070_target}
+    atomic_write_text(_config_path(run_dir), to_yaml_string(config))
+
+    resumed = _run(process_path, runs_dir, run_id, *skip_agents)
+
+    assert resumed.exit_code == 0, _message(resumed)
+    assert recorded_v070_target in resumed.output
+    assert f"steps this resume runs use {current_target}" in resumed.output
+    assert _config(run_dir)["default_models"] == {adapter: current_target}
 
 
 # ── H2: a removed built-in execution profile ──────────────────────
@@ -797,7 +829,7 @@ def test_pi_vertex_model_route_survives_planning_and_historical_inspection(
             assert launch.steps[1].adapter.config == plan.steps[1].adapter.config
 
 
-@pytest.mark.parametrize("configured_model", ["gemini-4-neon", "{{MODEL}}"])
+@pytest.mark.parametrize("configured_model", ["gemini-4-argon", "gemini-4-neon", "{{MODEL}}"])
 def test_pi_vertex_model_checks_templated_route_after_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured_model: str
 ) -> None:
@@ -816,8 +848,9 @@ def test_pi_vertex_model_checks_templated_route_after_binding(
     assert planned == {"model": configured_model, "provider": "{{ROUTE}}"}
     adapter = ADAPTER_REGISTRY["pi-cli"]
     prompt = tmp_path / "prompt.md"
+    bound_model = "gemini-4-neon" if configured_model == "{{MODEL}}" else configured_model
     for route in ("google-vertex", "google"):
-        bindings = {"MODEL": "gemini-4-neon", "ROUTE": route}
+        bindings = {"MODEL": bound_model, "ROUTE": route}
         bound = cast("dict[str, object]", resolve_runtime_config(planned, bindings))
         if route == "google":
             with pytest.raises(ValueError, match="requires provider 'google-vertex'"):
@@ -825,30 +858,31 @@ def test_pi_vertex_model_checks_templated_route_after_binding(
         else:
             command = adapter.build_command(prompt, bound, bindings)
             assert command[command.index("--provider") + 1] == route
-            assert command[command.index("--model") + 1] == "gemini-4-neon"
+            assert command[command.index("--model") + 1] == bound_model
 
 
 @pytest.mark.parametrize(
-    ("adapter", "model", "replacement"),
+    ("adapter", "model", "removed_on", "replacement"),
     [
-        ("gemini-cli", "gemini-3.5-flash", "gemini-4-hydrogen"),
-        ("gemini-cli", "gemini-3.7-flash", "gemini-3.8-flash or gemini-4-hydrogen"),
-        ("gemini-cli", "auto-gemini-3", "auto"),
-        ("codex-cli", "gpt-5.4", "gpt-6.1-sol"),
-        ("codex-cli", "gpt-5.4-mini", "gpt-6-luna"),
-        ("pi-cli", "deepseek-v4-flash", "deepseek-flash"),
-        ("pi-cli", "zai-org/glm-5-maas", "zai-org/glm-5.2-maas"),
-        ("pi-cli", "glm-5-maas", "glm-5.2-maas"),
-        ("pi-cli", "deepseek-v3.2-maas", "deepseek-v4.1-flash-maas"),
+        ("gemini-cli", "gemini-3.5-flash", "2026-11-18", "gemini-4-hydrogen"),
+        ("gemini-cli", "gemini-3.7-flash", "2026-11-18", "gemini-3.8-flash or gemini-4-hydrogen"),
+        ("gemini-cli", "auto-gemini-3", "2026-11-18", "auto"),
+        ("codex-cli", "gpt-5.4", "2026-11-18", "gpt-6.1-sol"),
+        ("codex-cli", "gpt-5.4-mini", "2026-11-18", "gpt-6-luna"),
+        ("pi-cli", "deepseek-v4-flash", "2026-11-18", "deepseek-flash"),
+        ("pi-cli", "kimi-k2.6", "2026-12-28", "kimi-k3.1-pro or kimi-k3.2-flash"),
+        ("pi-cli", "zai-org/glm-5-maas", "2026-11-18", "zai-org/glm-5.2-maas"),
+        ("pi-cli", "glm-5-maas", "2026-11-18", "glm-5.2-maas"),
+        ("pi-cli", "deepseek-v3.2-maas", "2026-11-18", "deepseek-v4.1-flash-maas"),
     ],
 )
 def test_a_removed_model_is_refused_with_its_retirement_and_replacement(
-    adapter: str, model: str, replacement: str
+    adapter: str, model: str, removed_on: str, replacement: str
 ) -> None:
     with pytest.raises(ValueError, match=f"^unknown {adapter} model '{model}'; ") as excinfo:
         resolve_model(adapter, model)
     message = str(excinfo.value)
-    assert "removed from Metaproc's model catalog on 2026-11-18" in message
+    assert f"removed from Metaproc's model catalog on {removed_on}" in message
     assert f"use {replacement}." in message
     assert "An explicit model is never replaced by the default." in message
 

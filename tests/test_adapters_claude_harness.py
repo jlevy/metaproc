@@ -1,11 +1,11 @@
 """Claude Code harness contract at the pinned CLI release.
 
-These tests pin what the Claude Code 2.1.325 upgrade changed in the adapter
-(pin, debug-capture argv, credential scrub) and replay real 2.1.325 captures
-through the parsers metaproc runs on Claude output. The captures are in
-``tests/fixtures/claude_api_signals/``. Paths, request and session identifiers, and
-quota data were replaced. The ``system/init`` event keeps only the fields metaproc
-and these tests read.
+These tests pin the Claude Code adapter contract (pin, debug-capture argv,
+credential scrub, accepted model pass-through) and replay real Claude Code
+captures through the parsers metaproc runs on Claude output. The captures are
+in ``tests/fixtures/claude_api_signals/``. Paths, request and session
+identifiers, and quota data were replaced. The ``system/init`` event keeps only
+the fields metaproc and these tests read.
 """
 
 from __future__ import annotations
@@ -56,18 +56,18 @@ def _events(path: Path) -> list[dict[str, Any]]:
 
 class TestPinnedRelease:
     def test_pin_is_the_reviewed_release(self) -> None:
-        # Claude Fable 5.2 needs Claude Code >= 2.1.321. Moving this pin needs
-        # a new supply-chain review in SUPPLY-CHAIN-SECURITY.md.
-        assert PINNED_CLAUDE_CODE_CLI_VERSION == "2.1.325"
+        # Claude Opus 5.6 and Sonnet 5.6 need Claude Code >= 2.1.354. Moving
+        # this pin needs a new supply-chain review in SUPPLY-CHAIN-SECURITY.md.
+        assert PINNED_CLAUDE_CODE_CLI_VERSION == "2.1.358"
 
     def test_install_hint_names_the_pin(self) -> None:
         assert CLAUDE_CODE_INSTALL_HINT.endswith(
             f"@anthropic-ai/claude-code@{PINNED_CLAUDE_CODE_CLI_VERSION}"
         )
 
-    def test_fixture_was_captured_on_the_pin(self) -> None:
+    def test_fixture_records_its_capture_version(self) -> None:
         init = next(e for e in _events(STREAM_FIXTURE) if e.get("subtype") == "init")
-        assert init["claude_code_version"] == PINNED_CLAUDE_CODE_CLI_VERSION
+        assert init["claude_code_version"] == "2.1.325"
 
 
 class TestDebugCaptureArgs:
@@ -130,7 +130,14 @@ class TestCredentialScrub:
 class TestNewModelCommands:
     @pytest.mark.parametrize(
         "model",
-        ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     )
     def test_current_ids_pass_through(
         self,

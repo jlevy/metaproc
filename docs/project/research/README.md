@@ -26,6 +26,10 @@ tasks, and raw operational artifacts remain with the consumer that owns them.
 
 ## Models and Agent CLIs
 
+- [Model Catalog and Agent CLI Refresh (2026-12-28)](research-2026-12-28-model-and-harness-refresh.md):
+  Claude 5.6, GPT-6.3 Astra, Gemini Helium, and Kimi K3.2 Flash evidence, December 2026
+  retirements and Developer API redirects, the four agent CLI pin audits, and bounded
+  live smoke probe outcomes
 - [Model Catalog and Agent CLI Refresh](research-2026-11-18-model-and-harness-refresh.md):
   Gemini 4, GPT-6.x and Claude 5.5 lifecycle evidence, the four agent CLI pin reviews,
   the Gemini CLI model-resolution and thinking-override findings, and the live probe

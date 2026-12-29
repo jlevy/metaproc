@@ -372,7 +372,7 @@ def sum_claude_usage(
 def sum_codex_usage(turn_completed_event: dict[str, Any]) -> UsageStats:
     """Extract per-turn usage from a ``codex exec --json`` ``turn.completed`` event.
 
-    codex-cli (0.124.0 through the pinned 0.166.0) reports thread-total usage
+    codex-cli (0.124.0 through the pinned 0.177.4) reports thread-total usage
     inline on the terminal ``turn.completed`` event as ``usage.{input_tokens,
     cached_input_tokens, cache_write_input_tokens, output_tokens,
     reasoning_output_tokens}``. ``output_tokens`` already includes

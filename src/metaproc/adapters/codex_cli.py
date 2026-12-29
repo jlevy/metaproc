@@ -62,7 +62,7 @@ def _unknown_model_reason(adapter: str, value: object) -> str:
     return f"unknown {adapter} model {value!r}" + (f"; {note}" if note else "")
 
 
-PINNED_CODEX_CLI_VERSION = "0.166.0"
+PINNED_CODEX_CLI_VERSION = "0.177.4"
 CODEX_CLI_INSTALL_HINT = f"Install: npm install -g @openai/codex@{PINNED_CODEX_CLI_VERSION}"
 # Keep a broken launcher from blocking agent dispatch indefinitely.
 _CODEX_VERSION_CHECK_TIMEOUT_SECONDS = 10
@@ -141,8 +141,8 @@ def codex_auth_json_mode(payload: dict[str, Any]) -> str | None:
     """Return the login mode Codex resolves for a parsed ``auth.json`` object.
 
     Codex writes ``auth_mode`` at the top level of ``auth.json``
-    (``codex-rs/login/src/auth/storage.rs`` ``AuthDotJson``, 0.147.0 and
-    0.166.0); its ``tokens`` block has no such field. Earlier Metaproc releases
+    (``codex-rs/login/src/auth/storage.rs`` ``AuthDotJson``, 0.147.0 through
+    0.177.4); its ``tokens`` block has no such field. Earlier Metaproc releases
     read and documented ``tokens.auth_mode`` instead, so that nested spelling is
     still honored when the top-level field is absent. A file with neither follows
     Codex's own ``AuthDotJson::resolved_mode`` fallback: a stored API key means
@@ -248,7 +248,7 @@ def resolve_codex_home(env: Mapping[str, str] | None = None) -> Path:
 # carries it must not outrank a real login: Codex gives the env key precedence.
 _CODEX_API_KEY_PLACEHOLDER = f"REPLACE_WITH_{MetaprocEnv.CODEX_API_KEY.name}"
 
-# A personal access token or agent-identity JWT. Codex 0.166.0 uses it ahead of
+# A personal access token or agent-identity JWT. Codex 0.177.4 uses it ahead of
 # any stored login, and only CODEX_API_KEY outranks it (`load_auth` in
 # codex-rs/login/src/auth/manager.rs).
 _CODEX_ACCESS_TOKEN_ENV = MetaprocEnv.CODEX_ACCESS_TOKEN.name
@@ -292,7 +292,7 @@ def _codex_system_dir() -> Path:
 def _credential_store_files(codex_home: Path, cwd: Path) -> list[Path]:
     """Return the TOML files that can set Codex's `cli_auth_credentials_store`.
 
-    Codex 0.166.0 layers, besides `$CODEX_HOME/config.toml`, the system
+    Codex 0.177.4 layers, besides `$CODEX_HOME/config.toml`, the system
     `requirements.toml` and `config.toml`, the legacy `managed_config.toml`
     (Unix), and `.codex/config.toml` in the working directory and its parents up
     to the project root (`load_config_layers_state` in
@@ -402,7 +402,7 @@ def _bridged_codex_api_key(
 ) -> str | None:
     """Return the ``OPENAI_API_KEY`` value to hand ``codex exec`` as ``CODEX_API_KEY``, or None.
 
-    ``codex exec`` (0.147.0 and 0.166.0) reads only ``CODEX_API_KEY`` from the
+    ``codex exec`` (0.147.0 through 0.177.4) reads only ``CODEX_API_KEY`` from the
     environment; it ignores ``OPENAI_API_KEY``, which Metaproc documents as the
     Codex API-key vehicle. Codex gives that env key precedence over every other
     credential, so it is passed only when nothing else can log in: no
@@ -846,7 +846,7 @@ class CodexCliAdapter:
         return Path(str(value)) if value else None
 
     def parse_result_event(self, line: str) -> dict[str, object] | None:
-        # `codex exec --json` (0.124.0 through the pinned 0.166.0) uses flat
+        # `codex exec --json` (0.124.0 through the pinned 0.177.4) uses flat
         # top-level `type` keys (no msg.type nesting). Both terminal events
         # signal end-of-stream: turn.completed (success, carries `usage`
         # inline) and turn.failed (failure, carries error.message). Intermediate `error` events are codex-internal
@@ -1379,7 +1379,7 @@ def codex_rollout_model(codex_home: Path, thread_id: str) -> str | None:
     which Codex may later store compressed as ``.jsonl.zst``; both are read. Its
     ``turn_context`` record carries the model Codex sent the request for after
     its own config and profile resolution. That is the *requested* model:
-    ``codex exec`` (0.166.0) reports no model the provider served, in the event
+    ``codex exec`` (0.177.4) reports no model the provider served, in the event
     stream or the rollout. Returns None when no readable rollout for the thread
     exists or it names no model.
     """

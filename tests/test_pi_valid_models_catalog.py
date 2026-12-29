@@ -33,15 +33,24 @@ def test_pi_valid_models_covers_packaged_catalog() -> None:
 @pytest.mark.parametrize(
     "model",
     [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gemini-helium",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-3.6-flash",
         "glm-5.2-maas",
         "deepseek-v4.1-flash-maas",
         "deepseek-v4.1-flash-1017-maas",
         "deepseek-flash",
         "deepseek-v4-pro",
+        "kimi-k3.2-flash",
         "kimi-k3.1-pro",
         "kimi-k3",
-        "gpt-6.2-sol",
-        "gemini-3.6-flash",
         "fable",
     ],
 )
@@ -62,8 +71,9 @@ def test_pi_accepts_current_models(model: str) -> None:
         "deepseek-v3.2-maas",
         "qwen/qwen3-235b-a22b-instruct-2507-maas",
         "qwen3-coder-480b-a35b-instruct-maas",
-        # DeepSeek's retired Flash alias and a superseded OpenAI ID.
+        # DeepSeek's retired Flash alias, closing Moonshot K2, and a superseded OpenAI ID.
         "deepseek-v4-flash",
+        "kimi-k2.6",
         "gpt-5.4-nano",
         # Pi has no gpt-5.6 model; its fuzzy lookup would pick GPT-5.6 Terra, not Sol.
         "gpt-5.6",

@@ -133,7 +133,9 @@ CODEX_VALID_APPROVAL_POLICIES: set[str] = {
 }
 
 # `-c model_reasoning_effort=<EFFORT>` — codex-cli config-path override.
-# Named reasoning levels in the pinned 0.166.0 parser. Availability is model-specific;
+# Named reasoning levels in the pinned 0.177.4 `ReasoningEffort` enum.
+# Availability is model-specific (for example, `persistent` is listed in
+# `gpt-6.3-astra`'s preset and rejected by earlier models such as `gpt-6.1-sol`);
 # accepting the syntax does not mean every model supports every effort.
 CODEX_VALID_EFFORTS: set[str] = {
     "none",
@@ -144,6 +146,7 @@ CODEX_VALID_EFFORTS: set[str] = {
     "xhigh",
     "max",
     "ultra",
+    "persistent",
 }
 
 # ── Pi ───────────────────────────────────────────────────────────
@@ -179,7 +182,7 @@ PI_VALID_PROVIDERS: set[str] = set(_pi_valid_provider_names())
 # `cleanupExpiredSessions()` early-exits on a falsy
 # `general.sessionRetention.enabled` *before* enumerating, so this setting
 # prevents the scan rather than merely bounding it. Verified in 0.55.1
-# (upstream 41327e407) and again in the pinned 0.66.0, whose
+# (upstream 41327e407), 0.66.0, and again in the pinned 0.73.0, whose
 # `getAllSessionFiles` still loads every session file through one unbounded
 # `Promise.all` -- upgrading does not fix it.
 #
@@ -199,12 +202,13 @@ GEMINI_SESSION_RETENTION_SETTINGS: dict[str, object] = {
 # Metaproc keeps gemini-cli on its static model-resolution path. Through 0.60 that
 # path answered any id ending in "flash" with the CLI's own flash default, which is
 # why Metaproc once turned `experimental.dynamicModelConfiguration` on. 0.61.0
-# replaced that test with an exact list, and in the pinned 0.66.0 the static path
+# replaced that test with an exact list, and in the pinned 0.73.0 the static path
 # sends every concrete catalog id unchanged. The dynamic path now does the opposite
 # of what it was enabled for: its `modelIdResolutions` table rewrites an explicit
 # gemini-3.1-pro-preview to gemini-3.1-pro-preview-customtools under API-key auth
 # (observed live on 2026-11-18), and it judges preview status and multimodal tool
-# output from model definitions that 3.6 Flash and Gemini 4 do not have. The flag
+# output from model definitions that 3.6 Flash, Gemini 4 and Gemini Helium do not
+# have. The flag
 # does not change thought-signature handling, which tests the id's name on both
 # paths; Gemini 4 tool calls round-tripped with either setting. Both paths still
 # send gemini-3.5-flash and gemini-3-flash as gemini-3.8-flash, and
@@ -218,7 +222,7 @@ GEMINI_DYNAMIC_MODEL_SETTINGS: dict[str, object] = {
     },
 }
 
-# Model-config aliases gemini-cli 0.66.0 ships that extend `chat-base-3`, which sets
+# Model-config aliases gemini-cli 0.73.0 ships that extend `chat-base-3`, which sets
 # `thinkingLevel: HIGH`. A chat model without its own alias falls back to
 # `chat-base`, which sets no thinking level, so the model runs at its server
 # default: medium for 3.6 Flash, Gemini 4 Argon and Gemini 4 Carbon.

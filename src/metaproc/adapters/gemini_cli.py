@@ -45,13 +45,13 @@ def _unknown_model_reason(adapter: str, value: object) -> str:
     return f"unknown {adapter} model {value!r}" + (f"; {note}" if note else "")
 
 
-PINNED_GEMINI_CLI_VERSION = "0.66.0"
+PINNED_GEMINI_CLI_VERSION = "0.73.0"
 # The auth hint and the version refusal quote one command, so a pin bump moves both.
 GEMINI_CLI_INSTALL_COMMAND = f"npm install -g @google/gemini-cli@{PINNED_GEMINI_CLI_VERSION}"
 GEMINI_CLI_INSTALL_HINT = f"Install: {GEMINI_CLI_INSTALL_COMMAND}"
 
 
-# Where gemini-cli 0.66.0 sends each moving alias under the auth types Metaproc
+# Where gemini-cli 0.73.0 sends each moving alias under the auth types Metaproc
 # documents (Gemini API key, Vertex AI, gateway). `flash` and `flash-lite` resolve to
 # one model there (`hasLatestFlashGAAccess` is true for all three). `pro` resolves to
 # gemini-3.1-pro-preview through the default router; the routing strategies `auto`
