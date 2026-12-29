@@ -7,6 +7,8 @@ development series.
 
 ## [Unreleased][unreleased]
 
+## [0.8.0][] - 2026-12-29
+
 ### Added
 
 - **Workflow feature guide in README and CLI help.** Added
@@ -50,28 +52,34 @@ development series.
   [supply-chain security](SUPPLY-CHAIN-SECURITY.md#audited-third-party-cool-off-exceptions).
   Rebuild any image that installs these CLIs.
 - **Model catalog, pricing, Pi overlay, and execution profiles refreshed (2026-12-28).**
-  Added `claude-opus-5-6`, `claude-sonnet-5-6`, `gpt-6.3-astra`, `gemini-helium`, and
-  `kimi-k3.2-flash`; accepted Codex `persistent` reasoning effort (listed by
-  `gpt-6.3-astra` in Codex 0.177.4); moved Gemini 4 Carbon/Hydrogen/Neon and GPT-6.2/6.3
-  into Pi 1.12.0 native models while packaging `gemini-helium` for `google-vertex`;
-  restricted `gemini-4-argon` in Pi to `google-vertex` after the 2026-12-15 Developer
-  API redirect to Carbon; tombstoned `kimi-k2.6` ahead of Moonshot’s end-of-December K2
-  shutdown; moved expired 2026-11-30 promotional rates for Gemini 4 Argon/Carbon and
-  GPT-5.6 Sol to standard rates; added experimental profiles `gemini-helium`,
-  `pi-gemini-helium`, and `codex-gpt63`; and recorded moving alias targets (`opus` →
-  `claude-opus-5-6`, `sonnet` → `claude-sonnet-5-6`) for resume warnings.
+  Added `claude-opus-5-6`, `claude-sonnet-5-6`, `gpt-6.3-astra` (with Codex `persistent`
+  reasoning effort and Pi 1.12.0 native support), `gemini-helium`, and
+  `kimi-k3.2-flash`; moved Gemini 4 Carbon/Hydrogen/Neon and GPT-6.2 Astra/Sol into Pi
+  1.12.0 native models while packaging `gemini-helium` for `google-vertex`; restricted
+  `gemini-4-argon` in Pi to `google-vertex` after the 2026-12-15 Developer API redirect
+  to Carbon; tombstoned `kimi-k2.6` ahead of Moonshot’s end-of-December K2 shutdown
+  (migrate to `kimi-k3.1-pro` or `kimi-k3.2-flash`); recorded the 2026-12-23 Codex
+  ChatGPT sign-in retirement of `gpt-5.6-sol`, `gpt-5.6`, and `gpt-5.6-terra` (still
+  active on the OpenAI API); moved expired 2026-11-30 promotional rates for Gemini 4
+  Argon/Carbon and GPT-5.6 Sol to standard rates; added experimental profiles
+  `gemini-helium`, `pi-gemini-helium`, and `codex-gpt63`; and recorded moving alias
+  targets (`opus` → `claude-opus-5-6`, `sonnet` → `claude-sonnet-5-6`) for resume
+  warnings (`claude-opus-5-6` enforces 30-day API retention by default and returns HTTP
+  400 for unconfirmed Zero Data Retention organizations — select `claude-opus-5-5`
+  explicitly if needed).
   See
   [December refresh record](docs/project/research/research-2026-12-28-model-and-harness-refresh.md).
 - **Shared-filesystem directory locks now use `xflock` (v0.2.0).** All lock sites
-  (orchestrator lease mutations, local credential pool, Vehicle B slot locks, step item
-  claims, operator overrides, resume daemon, and Gemini workspace settings) replaced the
-  internal `metaproc.io.mkdir_lock` helper with `xflock`. Dead local holders are
-  reclaimed automatically via `owner-<token>.json` metadata and sibling `.locktmp/`
-  staging sidecars (`.<name>.locktmp/`, or `<name>.locktmp/` for dotfile locks); remote
-  holders are never evicted by age alone and can be inspected or released by token with
-  the bundled `xflock inspect` and `xflock release` CLI. Upgrading from v0.7.0 is
-  non-rolling — stop active runs before upgrading so older and newer processes do not
-  share a lock directory.
+  (orchestrator lease mutations, RunPool host admission slots, dispatch manifests, local
+  credential pool, Vehicle B slot locks, step item claims, operator overrides, resume
+  daemon, and Gemini workspace settings) replaced the internal `metaproc.io.mkdir_lock`
+  helper with `xflock`. Dead local holders are reclaimed automatically via
+  `owner-<token>.json` metadata and sibling `.locktmp/` staging sidecars
+  (`.<name>.locktmp/`, or `<name>.locktmp/` for dotfile locks); remote holders are never
+  evicted by age alone and can be inspected or released by token with the bundled
+  `xflock inspect` and `xflock release` CLI. Upgrading from v0.7.0 is non-rolling: stop
+  active runs before upgrading so older and newer processes do not share a lock
+  directory or host-admission slot format.
 
 ### Fixed
 
@@ -83,10 +91,12 @@ development series.
   tokens; `is_pool_alive` fails closed on `AccessDenied`; and `host_admission.py`
   serializes all slot mutations under one `xflock` (`slots.lock`) with atomic
   `slots.json` writes instead of per-slot `rmtree` reclamation.
-- **Concurrent writes to `overrides.yaml`, the local credential pool, and JSONL event
-  loggers are serialized.** Operator overrides now lock `.overrides.lock`, the local
-  credential backend computes a single-open content etag and ensures a `0o700` parent
-  directory, and JSONL event loggers guard stream writes with a thread lock.
+- **Concurrent writes to `dispatch-manifest.yaml`, `overrides.yaml`, the local
+  credential pool, and JSONL event loggers are serialized.** Dispatch manifest writes
+  and appends now lock `.dispatch-manifest.lock`, operator overrides now lock
+  `.overrides.lock`, the local credential backend computes a single-open content etag
+  and ensures a `0o700` parent directory, and JSONL event loggers guard stream writes
+  with a thread lock.
 - **A declared `for_each.retry` now retries transient code-handler failures.** A mapped
   code item whose handler raised, or whose command failed, with a rate limit, a
   per-minute quota refusal, a 5xx, a timeout, or a connection reset is re-attempted
@@ -1707,7 +1717,8 @@ These documentation changes altered no runtime behavior, artifact shape, or CLI 
   implicitly. Schemas consumed through Metaproc must be self-contained: use local `$defs`
   references or a registered Pydantic model instead of network-resolved references.
 
-[unreleased]: https://github.com/jlevy/metaproc/compare/v0.7.0...HEAD
+[unreleased]: https://github.com/jlevy/metaproc/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/jlevy/metaproc/releases/tag/v0.8.0
 [0.7.0]: https://github.com/jlevy/metaproc/releases/tag/v0.7.0
 [0.6.1]: https://github.com/jlevy/metaproc/releases/tag/v0.6.1
 [0.6.0]: https://github.com/jlevy/metaproc/releases/tag/v0.6.0
