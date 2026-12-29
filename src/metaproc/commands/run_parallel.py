@@ -778,7 +778,7 @@ def run_parallel(
                     step_def,
                     output_paths=effective_outputs or None,
                     params=variables,
-                    reuse_policy=target.reuse_policy,
+                    validate_outputs=True,
                     run_dir=run_dir,
                     expected_run_id=run_id,
                 )
@@ -841,7 +841,7 @@ def run_parallel(
                     step_def,
                     output_paths=effective_outputs or None,
                     params=variables,
-                    reuse_policy=target.reuse_policy,
+                    validate_outputs=True,
                     run_dir=run_dir,
                     expected_run_id=run_id,
                 )

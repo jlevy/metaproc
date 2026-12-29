@@ -626,6 +626,23 @@ def read_manual_ack_at(state_dir: Path) -> ManualAckRecord | None:
     return ManualAckRecord.model_validate(raw)
 
 
+def invalidate_manual_ack_at(state_dir: Path) -> bool:
+    """Rotate an existing ``manual-ack.yaml`` aside to ``manual-ack.yaml.stale``.
+
+    Used when a completed ``reuse_policy: never`` manual step re-runs on resume so
+    the approval gate genuinely waits for a fresh operator acknowledgment.
+    """
+    ack_path = state_dir / MANUAL_ACK_FILE
+    if ack_path.is_dir() and not ack_path.is_symlink():
+        raise IsADirectoryError(f"expected file at {ack_path}, found directory")
+    stale_path = ack_path.with_suffix(".yaml.stale")
+    try:
+        ack_path.replace(stale_path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 # ── Harness transition helpers ───────────────────────────────────
 
 

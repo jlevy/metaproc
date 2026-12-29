@@ -1277,7 +1277,7 @@ def build_plan(
                     step,
                     output_paths=resolved_outputs or None,
                     params=params,
-                    reuse_policy=step.reuse_policy or spec.defaults.reuse_policy,
+                    validate_outputs=True,
                 )
                 items = discovery.actionable_contexts
                 filtered_count = len(discovery.filtered_items)

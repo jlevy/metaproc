@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import typer
+from ruamel.yaml import YAMLError
 from strif import atomic_write_text
 
 from metaproc.cli import app, get_output
@@ -18,7 +19,7 @@ from metaproc.commands.helpers import (
 from metaproc.engine.build_plan import build_plan
 from metaproc.engine.launch_validation import collect_launch_errors, format_launch_errors
 from metaproc.engine.process_scope import expand_process_vars
-from metaproc.errors import ValidationError
+from metaproc.errors import CLIError, ValidationError
 from metaproc.io import to_yaml_string
 from metaproc.plugins.discovery import get_plugin_registry
 from metaproc.viz import build_viz_model, render_html, render_svg
@@ -71,7 +72,10 @@ def plan(
 
     if output_format in {"svg", "html"}:
         variables = seed_runtime_vars(parse_var_args(var))
-        bundle = load_plan_bundle(process_path, params=variables)
+        try:
+            bundle = load_plan_bundle(process_path, params=variables)
+        except (OSError, TypeError, ValueError, YAMLError, CLIError) as exc:
+            raise ValidationError(str(exc)) from exc
         viz = build_viz_model(bundle)
         decorators = get_plugin_registry().viz_decorators
         rendered = (

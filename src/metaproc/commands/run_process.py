@@ -22,13 +22,14 @@ import textwrap
 import threading
 import time
 import traceback
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import typer
 from prettyfmt import fmt_timedelta
@@ -231,6 +232,7 @@ from metaproc.engine.validation import (
     repair_declared_outputs,
     validate_item_outputs,
     validate_item_outputs_detailed,
+    validate_mapped_composite_reuse_policies,
 )
 from metaproc.engine.write_boundary import (
     WriteTarget,
@@ -258,6 +260,7 @@ from metaproc.io.overrides import (
 from metaproc.io.state_io import (
     compute_item_dir,
     end_status_attempt_at,
+    invalidate_manual_ack_at,
     mark_completed_at,
     mark_deferred_at,
     mark_failed_at,
@@ -329,7 +332,11 @@ from metaproc.runpool.scalar_admission import (
 )
 from metaproc.settings import POOL_MAX_CONCURRENCY
 from metaproc.utils.log_config import configure_logging
-from metaproc.viz_loader import PlanBundleLaunch, load_plan_bundle
+from metaproc.viz_loader import (
+    PlanBundleLaunch,
+    load_plan_bundle,
+    validate_static_composite_specs,
+)
 
 log = logging.getLogger(__name__)
 
@@ -512,6 +519,22 @@ class RunPoolOwner:
             await self.pool.shutdown(timeout_s=0.0 if immediate else None)
 
 
+_ACTIVE_COMPOSITE_PATHS: ContextVar[tuple[Path, ...]] = ContextVar(
+    "_ACTIVE_COMPOSITE_PATHS", default=()
+)
+
+
+@contextmanager
+def _track_composite_path(process_path: Path) -> Generator[None]:
+    """Push *process_path* onto the task-local active composite ancestor stack."""
+    canonical = process_path.resolve()
+    token = _ACTIVE_COMPOSITE_PATHS.set((*_ACTIVE_COMPOSITE_PATHS.get(), canonical))
+    try:
+        yield
+    finally:
+        _ACTIVE_COMPOSITE_PATHS.reset(token)
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _PlanningProfiles:
     """Child planning also runs before an executor exists, to check omitted ancestors."""
@@ -522,6 +545,7 @@ class _PlanningProfiles:
     )
     namespace_default_models: Mapping[str, str] | None = None
     profile_model_overrides: Mapping[str, str] = dataclasses.field(default_factory=dict[str, str])
+    mapped_composite_ancestor: tuple[Literal["mapped", "repeated"], str, str] | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -555,6 +579,7 @@ class RunExecutionContext(_PlanningProfiles):
     run_pool_owner: RunPoolOwner | None
     spend_ledger: SpendLedger | None = None
     finish_pass_only: bool = False
+    collected_input_paths: frozenset[str] = frozenset()
     lease_lost_event: threading.Event = dataclasses.field(default_factory=threading.Event)
 
     @classmethod
@@ -2689,14 +2714,29 @@ def _invalidate_downstream(
                     fan_out_status = sub / STATUS_FILE
                     if fan_out_status.exists():
                         status_paths.append(fan_out_status)
+        child_scope_root = run_dir / step_id
         if invalidate_root_children and root_is_composite and step_id == root_step_id:
-            status_paths.extend(_child_scope_progress_paths(run_dir / step_id))
+            status_paths.extend(_child_scope_progress_paths(child_scope_root))
 
         step_invalidated = False
         repeat_file = step_state / paths_mod.REPEAT_FILE
         if repeat_file.exists():
             status_paths.append(repeat_file)
         for status_path in status_paths:
+            if status_path.name == STATUS_FILE:
+                is_never_manual = (
+                    step is not None and step.mode == "manual" and step.reuse_policy == "never"
+                )
+                is_root_child = (
+                    invalidate_root_children
+                    and root_is_composite
+                    and step_id == root_step_id
+                    and status_path.is_relative_to(child_scope_root)
+                )
+                if is_never_manual or is_root_child:
+                    prior_status = read_status_at(status_path.parent)
+                    if prior_status is not None and prior_status.state == "completed":
+                        invalidate_manual_ack_at(status_path.parent)
             stale_path = status_path.with_suffix(".yaml.stale")
             status_path.rename(stale_path)
             step_invalidated = True
@@ -2872,10 +2912,14 @@ async def _execute_code_step(
     step_hash = fingerprint_step(target)
     try:
         validate_step_inputs_exist(target.inputs, variables, context=f"step '{step_id}'")
-        # Digest what this item reads before it runs, so the record names the inputs the
-        # attempt saw rather than whatever they hold once it has finished.
-        item_inputs = (
-            fingerprint_item_inputs(target, variables) if target.fan_out is not None else None
+        # Digest what this code task reads before it runs, so the record names the
+        # inputs the attempt saw rather than whatever they hold once it has finished.
+        item_inputs = fingerprint_item_inputs(
+            target,
+            variables,
+            extra_excluded_paths=(
+                execution_context.collected_input_paths if execution_context is not None else ()
+            ),
         )
     except ValueError as exc:
         raise CLIError(str(exc)) from exc
@@ -3170,6 +3214,7 @@ def _item_task_is_done(
     item_vars: dict[str, str],
     run_dir: Path,
     run_id: str,
+    extra_excluded_paths: frozenset[str] = frozenset(),
     out: Any = None,
 ) -> bool:
     """Whether one fan-out item of one step is already satisfied.
@@ -3201,7 +3246,12 @@ def _item_task_is_done(
         output_errors = validate_item_outputs(artifact_dir, outputs, variables=item_vars)
         if output_errors:
             return False
-    changed = _changed_item_inputs(target=target, state_dir=state_dir, item_vars=item_vars)
+    changed = _changed_item_inputs(
+        target=target,
+        state_dir=state_dir,
+        item_vars=item_vars,
+        extra_excluded_paths=extra_excluded_paths,
+    )
     if changed:
         message = (
             f"  Step '{target.step_id}' item '{state_dir.name}': "
@@ -3215,24 +3265,30 @@ def _item_task_is_done(
 
 
 def _changed_item_inputs(
-    *, target: ResolvedStep, state_dir: Path, item_vars: dict[str, str]
+    *,
+    target: ResolvedStep,
+    state_dir: Path,
+    item_vars: dict[str, str],
+    extra_excluded_paths: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """What changed in a completed item's inputs since its result recorded them.
+    """What changed in a completed ``mode: code`` task's inputs since its result recorded them.
 
     Empty when nothing changed or a valid legacy result predates input digests.
     A malformed result cannot establish unchanged inputs and forces another attempt.
     """
-    if target.fan_out is None or target.mode != "code":
+    if target.mode != "code":
         return []
     try:
         result = read_result_at(state_dir)
-    except ValueError, TypeError, YAMLError:
+    except ValueError, TypeError, YAMLError, OSError:
         log.warning("cannot validate completed item result in %s; re-running item", state_dir)
         return ["unverifiable input digests"]
     if result is None or result.item_inputs is None:
         return []
     try:
-        current = fingerprint_item_inputs(target, item_vars)
+        current = fingerprint_item_inputs(
+            target, item_vars, extra_excluded_paths=extra_excluded_paths
+        )
     except ValueError as exc:
         raise CLIError(str(exc)) from exc
     return changed_item_inputs(result.item_inputs, current)
@@ -3262,7 +3318,7 @@ def _discover_chain_items(
             step_def,
             output_paths=None,
             params=variables,
-            reuse_policy="trust_state",
+            validate_outputs=False,
             run_dir=run_dir,
             expected_run_id=run_id,
         )
@@ -3366,6 +3422,11 @@ async def _execute_code_fan_out_step(
             item_vars={**variables, **item_context},
             run_dir=run_dir,
             run_id=run_id,
+            extra_excluded_paths=(
+                execution_context.collected_input_paths
+                if execution_context is not None
+                else frozenset()
+            ),
             out=out,
         )
     ]
@@ -3483,6 +3544,7 @@ async def _execute_item_aligned_chain(
             item_vars=item_vars,
             run_dir=run_dir,
             run_id=run_id,
+            extra_excluded_paths=execution_context.collected_input_paths,
             out=out,
         )
 
@@ -4558,11 +4620,34 @@ def _prepare_composite_scope(
     if not child_spec_path.exists():
         raise CLIError(f"step '{step_id}': child spec not found: {child_spec_path}")
 
+    canonical_child_path = child_spec_path.resolve()
+    active_paths = _ACTIVE_COMPOSITE_PATHS.get()
+    if canonical_child_path in active_paths:
+        chain = " -> ".join(path.name for path in (*active_paths, canonical_child_path))
+        raise ValidationError(f"composite process cycle detected: {chain}")
+
     if announce:
         out.progress(f"  Step '{step_id}': loading child spec from {child_spec_path}")
 
     child_spec = load_process_spec(child_spec_path)
     child_process_dir = child_spec_path.parent
+
+    mapped_ancestor = execution_context.mapped_composite_ancestor
+    if mapped_ancestor is None:
+        root_step_id = scope_path[0] if scope_path else step_id
+        if step_def.for_each is not None:
+            mapped_ancestor = ("mapped", step_id, root_step_id)
+        elif step_def.repeat is not None:
+            mapped_ancestor = ("repeated", step_id, root_step_id)
+    if mapped_ancestor is not None:
+        reuse_errors = validate_mapped_composite_reuse_policies(
+            child_spec,
+            enclosing_kind=mapped_ancestor[0],
+            enclosing_composite=mapped_ancestor[1],
+            root_step_id=mapped_ancestor[2],
+        )
+        if reuse_errors:
+            raise ValidationError("invalid reuse policies:\n  " + "\n  ".join(reuse_errors))
 
     # Build child variables: start with parent variables, overlay with_ mappings.
     child_vars = dict(variables)
@@ -4693,6 +4778,18 @@ async def _execute_composite_step(
     # scope per item, while every child still shares the parent's execution context.
     prepared.identity.run_dir.mkdir(parents=True, exist_ok=True)
     child_context = execution_context
+    if child_context.mapped_composite_ancestor is None:
+        root_step_id = scope_path[0] if scope_path else step_id
+        if step_def.for_each is not None:
+            child_context = dataclasses.replace(
+                child_context,
+                mapped_composite_ancestor=("mapped", step_id, root_step_id),
+            )
+        elif step_def.repeat is not None:
+            child_context = dataclasses.replace(
+                child_context,
+                mapped_composite_ancestor=("repeated", step_id, root_step_id),
+            )
     selection = execution_context.only_scope_step
     child_path = prepared.identity.scope_path
     if (
@@ -4704,7 +4801,7 @@ async def _execute_composite_step(
         # toward it. The parent already selected this branch; force its child
         # descendants without applying the path selector inside that child.
         child_context = dataclasses.replace(
-            execution_context,
+            child_context,
             only_scope_step=None,
             force=not execution_context.scope_through_target,
         )
@@ -4741,7 +4838,10 @@ async def _run_child_scope(
 ) -> bool:
     child_path = prepared.identity.scope_path
     try:
-        with ProcessEventLogger(paths_mod.process_events_log(prepared.identity.run_dir)) as events:
+        with (
+            _track_composite_path(prepared.process_path),
+            ProcessEventLogger(paths_mod.process_events_log(prepared.identity.run_dir)) as events,
+        ):
             await _orchestrate(
                 spec=prepared.spec,
                 plan=prepared.plan,
@@ -4991,7 +5091,7 @@ async def _execute_composite_fan_out_step(
             step_def,
             output_paths=target.outputs or None,
             params=variables,
-            reuse_policy=target.reuse_policy,
+            validate_outputs=True,
             run_dir=run_dir,
             expected_run_id=run_id,
         )
@@ -5521,7 +5621,7 @@ async def _execute_fan_out_step(
         step_def,
         output_paths=effective_outputs or None,
         params=step_vars,
-        reuse_policy=target.reuse_policy,
+        validate_outputs=True,
         run_dir=run_dir,
         expected_run_id=run_id,
     )
@@ -5945,7 +6045,22 @@ async def _execute_manual_step(
     running_record = (
         current_status if current_status and current_status.state == "running" else None
     )
-    if running_record is None and (current_status is None or current_status.state != "completed"):
+    if (
+        target.reuse_policy == "never"
+        and current_status is not None
+        and current_status.state == "completed"
+    ):
+        # A completed ``never`` manual gate must ask the operator again rather than
+        # silently passing on the previous launch's acknowledgment.
+        invalidate_manual_ack_at(state_dir)
+        running_record = mark_running_at(
+            state_dir,
+            run_id=run_id,
+            step_id=step_id,
+            item=item_record,
+            item_key=item_key,
+        )
+    elif running_record is None and (current_status is None or current_status.state != "completed"):
         running_record = mark_running_at(
             state_dir,
             run_id=run_id,
@@ -6043,6 +6158,64 @@ def _cascade_invalidation(
         invalidate_root_children=True,
         keep_downstream_mapped_items=True,
     )
+
+
+def _maybe_cascade_for_code_inputs(
+    run_dir: Path,
+    plan: Plan,
+    step: ResolvedStep,
+    *,
+    run_id: str,
+    variables: dict[str, str],
+    extra_excluded_paths: frozenset[str] = frozenset(),
+    out: Any,
+) -> list[str]:
+    """Invalidate a completed scalar ``mode: code`` step when its declared input files changed.
+
+    Mirrors the per-item ``item_inputs`` check for mapped code steps: legacy completions
+    that predate ``item_inputs`` stay reused, while completions whose declared regular-file
+    inputs changed are invalidated along with downstream steps (keeping downstream mapped
+    non-composite item records intact so mapped steps only re-run affected items).
+    """
+    if step.mode != "code" or step.fan_out is not None or step.reuse_policy == "never":
+        return []
+    state_dir = paths_mod.step_task_state_dir(run_dir, step.step_id)
+    record = read_status_at(state_dir)
+    if record is None or record.state != "completed":
+        return []
+    validate_task_status_identity_at(
+        state_dir,
+        record,
+        run_id=run_id,
+        step_id=step.step_id,
+        item_key=None,
+    )
+    check_vars = variables
+    if step.repeat is not None:
+        checkpoint = read_repeat_at(state_dir)
+        if checkpoint is not None and checkpoint.completed > 0:
+            check_vars = {**variables, "step.iteration": str(checkpoint.completed)}
+    changed = _changed_item_inputs(
+        target=step,
+        state_dir=state_dir,
+        item_vars=check_vars,
+        extra_excluded_paths=extra_excluded_paths,
+    )
+    if not changed:
+        return []
+    invalidated = _invalidate_downstream(
+        run_dir,
+        step.step_id,
+        plan,
+        variables=variables,
+        keep_downstream_mapped_items=True,
+    )
+    suffix = f" — invalidated: {', '.join(invalidated)}" if invalidated else ""
+    out.progress(
+        f"  Step '{step.step_id}': {', '.join(changed)} changed since it completed; "
+        f"re-running{suffix}"
+    )
+    return invalidated
 
 
 def _maybe_cascade_for_collected_inputs(
@@ -6171,6 +6344,12 @@ async def _execute_step(
         )
     if collected:
         record_collected_inputs(run_dir, run_id=run_id, step_id=step_id, documents=collected)
+        collected_paths = execution_context.collected_input_paths | frozenset(
+            paths_mod.normalize_path_key(str(document.path)) for document in collected
+        )
+        execution_context = dataclasses.replace(
+            execution_context, collected_input_paths=collected_paths
+        )
 
     if target.mode == "composite":
         if target.fan_out is not None:
@@ -6854,12 +7033,21 @@ async def _orchestrate(
                     variables=variables,
                     out=out,
                 )
+                _maybe_cascade_for_code_inputs(
+                    run_dir,
+                    plan,
+                    target,
+                    run_id=run_id,
+                    variables=variables,
+                    extra_excluded_paths=execution_context.collected_input_paths,
+                    out=out,
+                )
             # The level walk reaches an item-aligned chain only through its head. Even
             # when the head is complete, the chain may contain incomplete tasks; the
             # chain executor's per-task checks decide what resume reuses.
             # A mapped composite likewise re-enters item discovery so child-process
             # outputs, not only the parent's published subset, are revalidated.
-            if (
+            step_completed = (
                 not step_force
                 and step_id not in _chain_head_of
                 and not (target.mode == "composite" and target.fan_out is not None)
@@ -6873,7 +7061,13 @@ async def _orchestrate(
                     expected_run_id=run_id,
                     child_current=child_current,
                 )
-            ):
+            )
+            if step_completed and target.reuse_policy == "never":
+                out.progress(
+                    f"  Step '{step_id}': completed earlier; reuse_policy never — running again"
+                )
+                step_completed = False
+            if step_completed:
                 completed_entry: dict[str, Any] = {
                     "state": "completed",
                     "note": "previously completed",
@@ -7511,6 +7705,11 @@ def run_process_command(
                 ]
             )
 
+        try:
+            validate_static_composite_specs(process_path, params=variables)
+        except (OSError, TypeError, ValueError, YAMLError, CLIError) as exc:
+            raise ValidationError(str(exc)) from exc
+
         from metaproc.engine.preflight import (  # noqa: PLC0415 -- pre-existing local import; needs review
             run_cloud_preflight,
         )
@@ -7697,6 +7896,23 @@ def run_process_command(
     if not dry_run:
         _validate_execution_lanes([lane.lane_id for lane in plan.execution_lanes])
 
+    # Validate static composite child specs (cycles, readability, and mapped-composite
+    # reuse_policy rules) before --dry-run or run_dir creation. Children produced mid-run
+    # (dep.produced_by) are skipped here and validated at runtime scope entry.
+    snapshot_launch = PlanBundleLaunch(
+        adapter_override=variant or None,
+        profile_files=tuple(profile_files),
+        recorded_profiles=resume_record.recorded_profiles,
+        profile_model_overrides=profile_model_overrides,
+        namespace_default_models=resume_record.namespace_default_models,
+    )
+    try:
+        validated_bundle = load_plan_bundle(
+            process_path, params=variables, resolved_root=(spec, plan), launch=snapshot_launch
+        )
+    except (OSError, TypeError, ValueError, YAMLError, CLIError) as exc:
+        raise ValidationError(str(exc)) from exc
+
     # Dry-run output
     if dry_run:
         out.data(f"Process: {spec.name}")
@@ -7729,6 +7945,8 @@ def run_process_command(
                         mode = f"agent, fan-out: {len(items)} items"
                 if target.repeat is not None:
                     mode = f"{mode}, repeat: {format_repeat_summary(target.repeat)}"
+                if target.reuse_policy == "never":
+                    mode = f"{mode}, reuse: never"
                 if step_id in skip_set:
                     mode = f"{mode} [SKIP]"
                 step_descs.append(f"{step_id} ({mode})")
@@ -7774,29 +7992,12 @@ def run_process_command(
     )
     snapshot_bundle = None
     resource_snapshot = None
-    snapshot_launch = PlanBundleLaunch(
-        adapter_override=variant or None,
-        profile_files=tuple(profile_files),
-        recorded_profiles=resume_record.recorded_profiles,
-        profile_model_overrides=profile_model_overrides,
-        namespace_default_models=resume_record.namespace_default_models,
-    )
     if not paths_mod.run_config_file(run_dir).exists():
-        snapshot_bundle = load_plan_bundle(
-            process_path, resolved_root=(spec, plan), launch=snapshot_launch
-        )
+        snapshot_bundle = validated_bundle
         resource_snapshot = build_resource_run_snapshot(snapshot_bundle, run_id=run_id)
     elif not resume_record.has_resource_snapshot:
         # Older runs have no hierarchy snapshot for terminal resource reporting.
-        try:
-            snapshot_bundle = load_plan_bundle(
-                process_path,
-                resolved_root=(spec, plan),
-                validate_spec=False,
-                launch=snapshot_launch,
-            )
-        except (CLIError, OSError, TypeError, ValueError) as exc:
-            log.warning("Could not rebuild the legacy resource hierarchy for %s: %s", run_dir, exc)
+        snapshot_bundle = validated_bundle
     # The launch config this launch runs with: a new run records it, and a resume
     # records how it differs from the record once it holds the orchestrator lease below.
     launch_config = _LaunchConfig(
@@ -8163,22 +8364,23 @@ def run_process_command(
                 heartbeat.start()
                 try:
                     try:
-                        orchestrate_task = asyncio.create_task(
-                            _orchestrate(
-                                spec=spec,
-                                plan=active_plan,
-                                collection_plan=plan,
-                                variables=variables,
-                                process_path=process_path,
-                                process_dir=process_dir,
-                                run_dir=run_dir,
-                                run_id=run_id,
-                                execution_context=execution_context,
-                                scope_execution_profile=variant or None,
-                                out=out,
-                                events=events,
+                        with _track_composite_path(process_path):
+                            orchestrate_task = asyncio.create_task(
+                                _orchestrate(
+                                    spec=spec,
+                                    plan=active_plan,
+                                    collection_plan=plan,
+                                    variables=variables,
+                                    process_path=process_path,
+                                    process_dir=process_dir,
+                                    run_dir=run_dir,
+                                    run_id=run_id,
+                                    execution_context=execution_context,
+                                    scope_execution_profile=variant or None,
+                                    out=out,
+                                    events=events,
+                                )
                             )
-                        )
                         await orchestrate_task
                     except BaseException as exc:
                         primary_error = exc

@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import stat as stat_mod
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -159,22 +159,28 @@ def fingerprint_step(step: ResolvedStep) -> str:
     return hasher.hexdigest()[:16]
 
 
-def fingerprint_item_inputs(step: ResolvedStep, variables: Mapping[str, str]) -> ItemInputDigests:
-    """Return the digests of what one fan-out item of *step* reads.
+def fingerprint_item_inputs(
+    step: ResolvedStep,
+    variables: Mapping[str, str],
+    *,
+    extra_excluded_paths: Collection[str] = (),
+) -> ItemInputDigests:
+    """Return the digests of what a ``mode: code`` task reads.
 
-    Two parts, recorded separately so a resume can say which one changed:
+    Two parts, recorded separately in ``result.yaml`` so a resume can say what changed:
 
-    - the item's bound roster fields (``for_each.bind`` and ``bind_fields``), with
-      paths inside the step's checkout made relative to it as ``fingerprint_step``
-      does, so a resume from another checkout of the same revision reuses the item;
-    - the content SHA-256 of each declared input file, resolved for this item.
+    - for mapped steps, the item's bound roster fields (``for_each.bind`` and
+      ``bind_fields``), with paths inside the step's checkout made relative to it as
+      ``fingerprint_step`` does, so a resume from another checkout of the same revision
+      reuses the item (for scalar steps this hashes an empty mapping);
+    - the content SHA-256 of each declared regular-file input, resolved for this task.
 
-    Left out: the fan-out source, since the item's own row already stands for it and
-    a new roster row must not re-run every existing item; the step's own declared
-    outputs, which a handler that updates a file in place both reads and writes;
-    ``collect:`` inputs, which the collected-input rule owns; and streams. A directory
+    Left out: the fan-out source (since the item's own row already stands for it and
+    a new roster row must not re-run every existing item); the step's own declared
+    outputs (which a handler that updates a file in place both reads and writes);
+    ``collect:`` inputs (which the collected-input rule owns); and streams. A directory
     input is recorded by kind only, because hashing a tree on every resume could cost
-    more than the item, and a tree the step writes into would never compare equal.
+    more than the task, and a tree the step writes into would never compare equal.
     """
     fan_out = step.fan_out
     fields = list(dict.fromkeys([fan_out.bind, *fan_out.bind_fields])) if fan_out else []
@@ -187,6 +193,7 @@ def fingerprint_item_inputs(step: ResolvedStep, variables: Mapping[str, str]) ->
     ).hexdigest()
 
     excluded = {normalize_path_key(fan_out.source)} if fan_out and fan_out.source else set()
+    excluded.update(normalize_path_key(path) for path in extra_excluded_paths)
     for spec in step.outputs.values():
         if spec.path:
             excluded.add(normalize_path_key(resolve_templates(spec.path, variables)))

@@ -809,7 +809,7 @@ fan-out dispatch.
 | `env` | agent, code | environment variables injected into the subprocess |
 | `max_budget_usd` | agent | per-step spending cap (passed to CLI as `--max-budget-usd`) |
 | `token_budget` | agent | per-step token budget (`.process.md` config field, no CLI flag equivalent) |
-| `reuse_policy` | all | `validated_outputs`, `exact_inputs`, or `never` |
+| `reuse_policy` | all | `validated_outputs` (default) or `never` (scalar `agent`, `code`, and `manual` steps only, outside mapped or repeated composites; `defaults.reuse_policy` accepts only `validated_outputs`) |
 
 ### Sequential iterations
 
@@ -1530,15 +1530,52 @@ The design uses `reuse_policy` rather than a bare `cache` field.
 
 Values:
 
-- `validated_outputs`
-- `exact_inputs`
-- `never`
+- `validated_outputs` (default): reuse a completed step while its outputs validate, its
+  step fingerprint matches, its collected fan-in outcomes match, and—for `mode: code`
+  steps—its declared input file digests (and bound fields, for mapped items) still
+  match.
+- `never`: do not reuse a prior completion on resume; always execute the step again.
 
-Semantics:
+Scope rules:
 
-- `validated_outputs` for most agent and manual steps
-- `exact_inputs` for deterministic code steps
-- `never` for always-run steps
+- `defaults.reuse_policy` accepts only `validated_outputs`. Setting `never` at process
+  defaults would disable resume across an entire workflow; declare `never` explicitly on
+  the individual steps that need it.
+- `reuse_policy: never` is valid only on scalar leaf steps (`mode: code`, `agent`, or
+  `manual`, including repeated scalar steps) that are not inside a mapped or repeated
+  composite’s child tree.
+  It is rejected at schema validation on `for_each` steps and `composite` steps, and
+  rejected statically (before dry-run, cloud preflight, or run-directory creation) and
+  at runtime scope entry on steps inside a mapped or repeated composite.
+  Use `--from <step> --force` to re-run a mapped step or composite intentionally.
+
+Runtime semantics of `reuse_policy: never`:
+
+- **Scalar `code` and `agent` steps:** when a prior run completed the step, resume logs
+  that it is running again and opens a fresh attempt instead of skipping.
+- **Scalar `manual` steps:** when a prior run completed the step—including when an
+  upstream cascade or `--force` invalidates it—re-entry atomically rotates
+  `.state/tasks/<step>/manual-ack.yaml` to `manual-ack.yaml.stale` and opens a fresh
+  `running` attempt so the step pauses for a new acknowledgment.
+  If the previous attempt failed or was interrupted before completing, an existing
+  `manual-ack.yaml` is preserved so the operator’s acknowledgment still completes it.
+- **Repeated scalar steps (`repeat`):** an incomplete loop resumes from its saved
+  iteration in `repeat.yaml`; once the loop has reached a terminal completion, the next
+  resume clears the prior terminal state, invalidates downstream steps as a replacement
+  loop, and runs a fresh loop from iteration 1.
+- **Overrides and `--from`:** an active `metaproc override --satisfied` record still
+  satisfies the step without executing it.
+  When `--from <downstream>` verifies ancestors, a previously completed upstream `never`
+  step still counts as a satisfied ancestor so operators can resume downstream without
+  re-running it.
+- **Downstream cascade behavior:** re-running a non-repeated `never` step does not
+  unconditionally invalidate downstream tasks.
+  Downstream `mode: code` steps automatically re-run when their declared input file
+  digests change (see §10.3); downstream `agent` and `manual` steps stay reused unless
+  their own fingerprint or collected inputs change or the operator passes
+  `--from <step> --force`. Restarting a completed `repeat` step with
+  `reuse_policy: never` replaces the loop result and therefore invalidates its
+  downstream steps, matching any other replacement loop.
 
 ## 10.3 Reuse Key Inputs
 
@@ -1601,6 +1638,31 @@ other way, toward changed: absent means a run that predates the record, while un
 means the step ran over outcomes this process cannot compare, and re-running one
 consumer is cheaper than reusing output computed over outcomes that no longer hold.
 
+Declared input-file digests are a third execution-time invalidation signal, recorded for
+every `mode: code` step (both scalar and mapped) under `validated_outputs`. At
+completion, each `mode: code` task records an `item_inputs` block in its `result.yaml`:
+`inputs`, mapping each resolved declared input name to the SHA-256 digest of its file
+bytes (or `"absent"` when missing, `"directory"` for directories without recursing into
+their contents), plus `item_sha256` over bound fields for mapped items.
+The digest excludes the fan-out roster file, the step’s own declared output paths (so
+in-place transforms remain idempotent), `collect:` manifests—including
+composite-delivered `collect:` manifests forwarded to child steps through `with:`, which
+remain owned by `collected-inputs.yaml`—stream inputs, and inputs without a resolved
+path. On resume:
+
+- For a **mapped** `mode: code` step, each completed item compares its recorded
+  `item_inputs` against current bound fields and input files; only items whose digests
+  differ re-run.
+- For a **scalar** `mode: code` step, `_maybe_cascade_for_code_inputs` checks the
+  recorded `item_inputs` before the completion gate; when a declared input file changed,
+  the step and its descendants are invalidated through
+  `_invalidate_downstream(..., keep_downstream_mapped_items=True)`.
+- A completion record without `item_inputs` is treated as a legacy completion and keeps
+  prior reuse behavior until it runs again.
+- `mode: agent` and `mode: manual` steps do not record `item_inputs` automatically so a
+  timestamp or minor file edit does not unexpectedly trigger paid agent calls or new
+  human approvals on resume.
+
 `_invalidate_downstream` renames `status.yaml` to `status.yaml.stale` for each affected
 parent-level task. A composite invalidated that way is re-entered and reuses its
 completed child steps, so a downstream mapped composite re-does no work for an item
@@ -1637,9 +1699,16 @@ not a pending one, and the step reads by its new completion.
 
 Recovery semantics are explicit:
 
-- `completed` with validated outputs, a matching fingerprint, and unchanged collected
-  outcomes -> skip
+- `completed` with `reuse_policy: never` -> rerun this step (non-repeated steps do not
+  blindly cascade downstream; a completed `repeat` loop invalidates downstream as a
+  replacement loop and restarts from iteration 1 while an incomplete loop resumes; a
+  completed `manual` step rotates `manual-ack.yaml` to `manual-ack.yaml.stale` and waits
+  for a new acknowledgment)
+- `completed` with validated outputs, a matching fingerprint, unchanged collected
+  outcomes, and (for `mode: code`) unchanged `item_inputs` digests -> skip
 - `completed` with a fingerprint mismatch -> rerun this step and downstream
+- `mode: code` task whose declared input files (or, for mapped items, bound fields)
+  changed -> rerun the changed item or rerun the scalar step and downstream
 - collected fan-in document reports outcomes other than those last delivered -> rerun
   this step and downstream
 - `failed` -> retry (with retry policy if configured)

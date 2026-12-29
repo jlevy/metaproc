@@ -56,6 +56,10 @@ consumer that owns them.
 
 ## Design Records
 
+- [Reuse policy and code input digests](design/reuse-policy.md): first-principles
+  rationale for the two-value `reuse_policy` (`validated_outputs` and `never`),
+  execution-time `item_inputs` digests for scalar and mapped `mode: code` steps, and why
+  `exact_inputs` was retired.
 - [Contract failure primitives](design/contract-failure-primitives.md): the implemented
   foundation and compatibility rationale; remaining work is in the execution plan.
 - [Artifact compression](design/artifact-compression.md): the codec model for gzip and

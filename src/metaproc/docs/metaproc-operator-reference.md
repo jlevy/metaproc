@@ -684,8 +684,8 @@ renaming it would re-fetch every finished item on every backfill.
 Either way the step is re-entered and does work only for the items its new roster adds.
 The trade is that an agent or manual item that keeps its key while the content behind it
 changes is reused; `--from <step> --force` re-does those.
-A mapped code item whose own bound fields or input files changed re-runs by the rule in
-[the next section](#when-a-mapped-code-items-inputs-change).
+A code step or mapped code item whose own bound fields or declared input files changed
+re-runs by the rule in [the next section](#when-a-code-steps-inputs-change).
 A downstream step that itself collects a changed document is judged by its own digest
 comparison when the walk reaches it.
 An invalidated task stays invalidated until it runs again, including across an
@@ -703,34 +703,76 @@ items whose content changed under the same key, and the downstream of a composit
 own child collector re-ran.
 Use `--from <step> --force` for those.
 
-### When a mapped code item’s inputs change
+### When a code step’s inputs change
 
-A step fingerprint covers the step’s contract, not the items it maps over, so an item
-whose roster row or input file changes while its key stays the same would otherwise be
-reused. A mapped `mode: code` step therefore records, in each completed item’s
-`result.yaml`, an `item_inputs` block: `item_sha256`, a SHA-256 digest of the item’s
-bound fields (`bind` plus `bind_fields`), and `inputs`, a SHA-256 digest of each
-declared input file the item reads.
-On a resume, a completed item is reused only while both still match.
-An item whose fields or files differ re-runs, and the resume prints
-`Step '<step>' item '<key>': <what changed> changed since it completed; re-running`; the
-other items are reused.
+A step fingerprint covers the step’s contract, not the bytes of upstream artifact files
+or individual mapped roster rows.
+Under the default `reuse_policy: validated_outputs`, every `mode: code` step—both scalar
+and mapped—records an `item_inputs` block in its completed `result.yaml`: `inputs`, a
+SHA-256 digest of each declared input file the step reads, plus (for mapped items)
+`item_sha256`, a SHA-256 digest of the item’s bound fields (`bind` plus `bind_fields`).
+On a resume, a completed `mode: code` task is reused only while those digests still
+match:
 
-The digests cover what an item reads itself.
-They leave out the roster file the step maps over, so adding a row does not re-run the
-other items; the step’s own declared outputs, which a handler that edits a file in place
-both reads and writes; `collect:` documents, judged by the rule above; streams; and an
-input that declares no path or whose path does not resolve for the item.
-A missing input file is recorded as absent, so its appearance re-runs the item.
+- For a **scalar** `mode: code` step, a changed declared input file invalidates the step
+  and its descendants (keeping completed items of downstream mapped non-composite steps,
+  just like a collected-input cascade) and prints
+  `Step '<step>': input '<input>' changed since it completed; re-running — invalidated: <steps>`.
+- For a **mapped** `mode: code` step, an item whose bound fields or input files differ
+  re-runs and prints
+  `Step '<step>' item '<key>': <what changed> changed since it completed; re-running`;
+  the other items are reused.
+
+The digests cover what the step reads itself.
+They leave out the roster file a mapped step iterates over, so adding a row does not
+re-run the other items; the step’s own declared outputs, which a handler that edits a
+file in place both reads and writes; `collect:` documents—including composite-delivered
+`collect:` manifests passed through `with:`—which remain judged by the rule above;
+streams; and an input that declares no path or whose path does not resolve.
+A missing input file is recorded as absent, so its appearance re-runs the step or item.
 A directory input is recorded as a directory, not hashed, so a change inside it does not
-re-run the item.
-A bound field that names a path inside the checkout is recorded relative
-to it, so a resume from a fresh checkout at another path still reuses unchanged items.
-An item completed by a release before this rule has no `item_inputs` and keeps key-based
-reuse until it runs again.
-Agent and manual mapped steps do not record item digests.
+re-run the step or item.
+A bound field that names a path inside the checkout is recorded relative to it, so a
+resume from a fresh checkout at another path still reuses unchanged items.
+A step or item completed before this rule has no `item_inputs` and keeps its prior reuse
+behavior until it runs again.
+Agent and manual steps do not record `item_inputs` digests.
 `metaproc status --steps` does not predict these re-runs, because the orchestrator
-decides them at resume from per-item state.
+decides them at resume from execution-time state.
+
+### Always-run steps (`reuse_policy: never`)
+
+Set `reuse_policy: never` on a scalar leaf step (`mode: code`, `agent`, or `manual`)
+when that step should execute on every launch against the same `RUN_ID` instead of being
+reused—for example, polling a live external source, refreshing a dynamic snapshot, or
+requiring a fresh human approval gate on each launch.
+`run-process --dry-run` marks these steps with `reuse: never`.
+
+Key rules:
+
+- **Per-step only:** `defaults.reuse_policy` accepts only `validated_outputs`.
+  `reuse_policy: never` is rejected on `for_each` steps, `composite` steps, and steps
+  inside a mapped or repeated composite’s child tree (use `--from <step> --force` to
+  re-run those).
+- **Manual steps rotate prior acknowledgments:** re-entering or invalidating a completed
+  `manual` step with `reuse_policy: never` rotates `.state/tasks/<step>/manual-ack.yaml`
+  to `manual-ack.yaml.stale` and pauses for a fresh
+  `metaproc run-step <spec> --step <step> --operator "$USER"` acknowledgment.
+  If the step previously failed or was interrupted before completing, an existing
+  `manual-ack.yaml` is kept so you do not lose an acknowledgment written during
+  recovery.
+- **Repeated steps (`repeat`):** an incomplete loop resumes from its saved iteration; a
+  completed loop invalidates its downstream steps as a replacement loop and restarts
+  cleanly from iteration 1 on the next launch.
+- **Overrides and `--from`:** `metaproc override --satisfied` still bypasses a `never`
+  step, and `--from <downstream>` still accepts a previously completed upstream `never`
+  step as satisfied.
+- **Downstream behavior:** re-running a non-repeated `never` step does not blindly
+  invalidate downstream tasks.
+  Downstream `mode: code` steps automatically re-run when their declared input file
+  bytes change (by the rule above); downstream `agent` and `manual` steps stay reused
+  unless you pass `--from <step> --force`. Restarting a completed `repeat` step with
+  `reuse_policy: never` replaces the loop result and invalidates its downstream steps.
 
 ### When to reach for a flag
 
@@ -743,11 +785,13 @@ decision:
 | --- | --- |
 | Pure runbook / prompt edit | none — rerun with same `RUN_ID` |
 | Failed mapped items finished, feeding a `collect:` consumer | none — rerun with same `RUN_ID` |
+| Declared input file of a `mode: code` step changed (including from an upstream `reuse_policy: never` step) | none — rerun with same `RUN_ID` |
 | Edited a `mode: code` handler (fingerprint-blind) | `--from <step> --force` |
 | Want to rerun only one step in isolation, ignore the cascade | `--only <step> --force` |
 | Skip a step you know is fine, override caching | `--skip <step>` |
 | Force a rerun the fingerprint thinks is unnecessary | `--force` |
 | Re-do a downstream mapped step’s completed items after a collected input changed | `--from <step> --force` |
+| Re-do a downstream `agent` or `manual` step after an upstream `reuse_policy: never` step produced new content | `--from <step> --force` |
 | Re-do a step that reads a changed variable at runtime or through `with:` | `--from <step> --force` |
 
 Use `run-process --dry-run` or `metaproc deps <run>` to preview the cascade if you are
