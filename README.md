@@ -11,7 +11,7 @@ prompts, handlers, and policies to downstream packages.
 ## Features
 
 - Markdown process specs with YAML frontmatter, typed inputs, dependencies, steps,
-  outputs, fan-out, and composite processes
+  outputs, fan-out, bounded sequential `repeat` loops, and composite processes
 - Local Python and shell handlers plus Claude Code, Codex, Gemini, and pi CLI adapters
 - Resumable DAG execution with fingerprints, completion validation, overrides, and
   structured `.state` and `.logs` artifacts
@@ -22,6 +22,9 @@ prompts, handlers, and policies to downstream packages.
   reports
 - Self-documenting: bundled manuals via `metaproc help` and a generated portable Agent
   Skill installed by `metaproc skill`
+
+See the [feature guide](src/metaproc/docs/features.md) (`metaproc help features`) for a
+task-by-task table mapping common workflow jobs to built-in features and manuals.
 
 ## Installation
 
@@ -87,12 +90,16 @@ see [Project Docs](#project-docs).
 
 ### Essential Docs
 
-Read these in order:
+Start with the quick lookup, then read the core manuals in order:
+
+- **[Metaproc Feature Guide](src/metaproc/docs/features.md)**
+  (`metaproc help features`): task-by-task lookup mapping common workflow jobs to
+  built-in features and manuals.
 
 1. **[Metaproc Concepts](src/metaproc/docs/metaproc-concepts.md)**
    (`metaproc help concepts`): the vocabulary, the ownership boundaries, the four step
    modes, and the optimization loops.
-   Every other document assumes this one.
+   Every other manual assumes this one.
 2. **[Metaproc Design](src/metaproc/docs/metaproc-design.md)** (`metaproc help design`):
    how the system is built, covering the spec format, resolved plans, runtime artifacts,
    resumability, the adapter contract, and the robustness subsystems.

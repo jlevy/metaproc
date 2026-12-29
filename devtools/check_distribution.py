@@ -93,6 +93,7 @@ def _inspect_wheel(wheel: Path) -> None:
             "metaproc/data/pi-models.default.json",
             "metaproc/docs/metaproc-operator-reference.md",
             "metaproc/docs/metaproc-design.md",
+            "metaproc/docs/features.md",
             "metaproc/docs/process-framework-theory.md",
             "metaproc/docs/conventions.md",
             "metaproc/docs/artifact-catalog.md",
@@ -143,6 +144,7 @@ def _inspect_sdist(sdist: Path) -> None:
             "src/metaproc/data/execution-profiles.default.yaml",
             "src/metaproc/docs/metaproc-operator-reference.md",
             "src/metaproc/docs/metaproc-design.md",
+            "src/metaproc/docs/features.md",
             "src/metaproc/docs/process-framework-theory.md",
             "src/metaproc/docs/conventions.md",
             "src/metaproc/docs/artifact-catalog.md",
@@ -242,6 +244,7 @@ def _smoke_install(wheel: Path) -> None:
         )
     subprocess.run([*cli_command, "env", "--template"], cwd=ROOT, env=env, check=True)
     subprocess.run([*cli_command, "help"], cwd=ROOT, env=env, check=True)
+    subprocess.run([*cli_command, "help", "features", "--raw"], cwd=ROOT, env=env, check=True)
     skill_result = subprocess.run(
         [*cli_command, "skill", "metaproc"],
         cwd=ROOT,
