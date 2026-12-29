@@ -11,6 +11,7 @@ import pytest
 from devtools.check_supply_chain import (
     ROOT,
     _check_uv,
+    _check_workflows,
     _satisfies,
     _version_key,
     verify_supply_chain,
@@ -118,3 +119,129 @@ def test_ensure_toolchain_uv_version_gate(
     )
     assert result.returncode == 0
     assert curl_log.exists() is (not should_accept)
+
+
+def _write_publish_workflow(tmp_path: Path, body: str) -> list[str]:
+    workflows = tmp_path / ".github" / "workflows"
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / "publish.yml").write_text(body, encoding="utf-8")
+    errors: list[str] = []
+    _check_workflows(tmp_path, errors)
+    return errors
+
+
+_VALID_TWO_JOB_PUBLISH = """\
+name: Publish to PyPI
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          enable-cache: false
+      - run: make verify
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: dist/
+  publish:
+    needs: build-and-verify
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          enable-cache: false
+      - run: uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz
+"""
+
+
+def test_publish_workflow_accepts_isolated_two_job_topology(tmp_path: Path) -> None:
+    assert _write_publish_workflow(tmp_path, _VALID_TWO_JOB_PUBLISH) == []
+
+
+def test_publish_workflow_rejects_single_job_verify_and_publish(tmp_path: Path) -> None:
+    combined = """\
+name: Publish to PyPI
+on:
+  release:
+    types: [published]
+permissions: {}
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: make verify
+      - run: uv publish --trusted-publishing always
+"""
+    errors = _write_publish_workflow(tmp_path, combined)
+    assert any("must grant only id-token: write" in err for err in errors)
+    assert any("must not check out the repository" in err for err in errors)
+    assert any("must not run verify, test, or build commands" in err for err in errors)
+    assert any("must declare needs" in err for err in errors)
+
+
+def test_publish_workflow_rejects_oidc_or_environment_on_verify_job(tmp_path: Path) -> None:
+    leaked = _VALID_TWO_JOB_PUBLISH.replace(
+        "    permissions:\n      contents: read\n",
+        "    environment: pypi\n    permissions:\n      contents: read\n      id-token: write\n",
+        1,
+    )
+    errors = _write_publish_workflow(tmp_path, leaked)
+    assert any("must not grant id-token permission" in err for err in errors)
+    assert any("must not bind an environment" in err for err in errors)
+
+
+def test_publish_workflow_rejects_missing_needs(tmp_path: Path) -> None:
+    missing_needs = _VALID_TWO_JOB_PUBLISH.replace("    needs: build-and-verify\n", "")
+    errors = _write_publish_workflow(tmp_path, missing_needs)
+    assert any("must declare needs" in err for err in errors)
+
+
+def test_publish_workflow_rejects_unrestricted_dispatch_publish(tmp_path: Path) -> None:
+    bad_if = _VALID_TWO_JOB_PUBLISH.replace(
+        "if: github.event_name == 'release' && github.event.action == 'published'",
+        "if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'",
+    )
+    errors = _write_publish_workflow(tmp_path, bad_if)
+    assert any("published release events only" in err for err in errors)
+
+
+def test_publish_workflow_rejects_unpinned_action_sha(tmp_path: Path) -> None:
+    unpinned = _VALID_TWO_JOB_PUBLISH.replace(
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "actions/upload-artifact@v7.0.2",
+    )
+    errors = _write_publish_workflow(tmp_path, unpinned)
+    assert any("full commit SHAs" in err for err in errors)
+
+
+def test_publish_workflow_rejects_nonempty_top_level_permissions(tmp_path: Path) -> None:
+    nonempty = _VALID_TWO_JOB_PUBLISH.replace("permissions: {}", "permissions:\n  contents: read")
+    errors = _write_publish_workflow(tmp_path, nonempty)
+    assert any("top-level permissions: {}" in err for err in errors)

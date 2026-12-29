@@ -3,33 +3,84 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  # Allow read-only rehearsal of build-and-verify (typically against main) before
+  # tagging. The publish job is gated exclusively to published GitHub Releases.
+  workflow_dispatch:
 
-env:
-  # Use only the checked-in resolution policy so ambient runner configuration cannot
-  # make uv.lock appear stale or alter dependency selection.
-  UV_CONFIG_FILE: uv.toml
-  # Supply-chain cool-off: only consider releases older than this, so the publish
-  # build never resolves packages too new to have been vetted. The uv 0.13 line
-  # required by uv.toml and pinned below accepts a relative duration directly. See
-  # SUPPLY-CHAIN-SECURITY.md.
-  UV_EXCLUDE_NEWER: "14 days"
+# Deny all default permissions; grant each job only the minimum scopes it needs.
+permissions: {}
+
+# Serialize publish runs per ref without cancelling an in-flight release.
+concurrency:
+  group: publish-yml-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-publish:
+  build-and-verify:
     runs-on: ubuntu-latest
-    environment: pypi
+    timeout-minutes: 25
     permissions:
-      id-token: write
       contents: read
+    env:
+      # Scoped to build-and-verify because the checkout-free publish job does not
+      # check out the repository. Use only the checked-in resolution policy so ambient
+      # runner configuration cannot make uv.lock appear stale or alter dependency
+      # selection.
+      UV_CONFIG_FILE: uv.toml
+      # Supply-chain cool-off: only consider releases older than this, so the publish
+      # build never resolves packages too new to have been vetted. The uv 0.13 line
+      # required by uv.toml and pinned below accepts a relative duration directly. See
+      # SUPPLY-CHAIN-SECURITY.md.
+      UV_EXCLUDE_NEWER: "14 days"
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.verify-dist.outputs.version }}
+      wheel-name: ${{ steps.verify-dist.outputs.wheel-name }}
+      wheel-sha256: ${{ steps.verify-dist.outputs.wheel-sha256 }}
+      sdist-name: ${{ steps.verify-dist.outputs.sdist-name }}
+      sdist-sha256: ${{ steps.verify-dist.outputs.sdist-sha256 }}
     steps:
-      - name: Checkout release tag
+      - name: Checkout
         # Pinned to a full commit SHA (see SUPPLY-CHAIN-SECURITY.md); bump
         # deliberately when updating.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || github.ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Verify release tag, main ancestry, and release docs
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Refusing to publish non-release tag: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          expected="${RELEASE_TAG#v}"
+          checked_out="$(git rev-parse HEAD)"
+          event_commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          if [ "$checked_out" != "$event_commit" ]; then
+            printf 'Checked-out tag commit %s does not match event commit %s\n' \
+              "$checked_out" "$event_commit" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$event_commit" refs/remotes/origin/main; then
+            printf 'Refusing to publish tag %s (%s): not an ancestor of origin/main\n' \
+              "$RELEASE_TAG" "$event_commit" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^## \[${expected//./\\.}\]" CHANGELOG.md; then
+            printf 'CHANGELOG.md is missing a "## [%s]" section\n' "$expected" >&2
+            exit 1
+          fi
+          release_notes="docs/project/releases/v${expected}.md"
+          if [ ! -s "$release_notes" ]; then
+            printf 'Missing or empty release notes: %s\n' "$release_notes" >&2
+            exit 1
+          fi
 
       - name: Install uv
         # Pinned to a full commit SHA (see note in ci.yml).
@@ -39,7 +90,7 @@ jobs:
           # uv-x86_64-unknown-linux-gnu.
           checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           # Release workflows do not restore or save shared caches, reducing
-          # cache-poisoning exposure in this privileged OIDC job.
+          # cache-poisoning exposure before publication.
           enable-cache: false
           python-version: "3.14"
 
@@ -54,21 +105,146 @@ jobs:
       - name: Run the complete release gate
         run: make verify
 
-      - name: Verify release tag and package version
+      - name: Verify distributions and record digests
+        id: verify-dist
         env:
+          EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          actual="$(uv --config-file uv.toml run --frozen python -c 'from importlib.metadata import version; print(version("metaproc"))')"
+          if [ "$EVENT_NAME" = "release" ]; then
+            expected="${RELEASE_TAG#v}"
+            if [ "$actual" != "$expected" ]; then
+              printf 'Release version mismatch: expected %s from tag %s, got %s\n' \
+                "$expected" "$RELEASE_TAG" "$actual" >&2
+              exit 1
+            fi
+          fi
+          rm -f dist/.gitignore
+          test "$(find dist -mindepth 1 | wc -l)" -eq 2
+          test "$(find dist -mindepth 1 -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
+          test "$(find dist -mindepth 1 -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
+          wheels=(dist/metaproc-"${actual}"-*.whl)
+          sdists=(dist/metaproc-"${actual}".tar.gz)
+          if [ "${#wheels[@]}" -ne 1 ] || [ ! -f "${wheels[0]}" ]; then
+            printf 'Expected one wheel matching dist/metaproc-%s-*.whl\n' "$actual" >&2
+            exit 1
+          fi
+          if [ "${#sdists[@]}" -ne 1 ] || [ ! -f "${sdists[0]}" ]; then
+            printf 'Expected one sdist matching dist/metaproc-%s.tar.gz\n' "$actual" >&2
+            exit 1
+          fi
+          wheel="${wheels[0]}"
+          sdist="${sdists[0]}"
+          wheel_sha256="$(sha256sum "$wheel" | awk '{print $1}')"
+          sdist_sha256="$(sha256sum "$sdist" | awk '{print $1}')"
+          sha256sum "$wheel" "$sdist"
+          {
+            printf 'version=%s\n' "$actual"
+            printf 'wheel-name=%s\n' "$(basename "$wheel")"
+            printf 'wheel-sha256=%s\n' "$wheel_sha256"
+            printf 'sdist-name=%s\n' "$(basename "$sdist")"
+            printf 'sdist-sha256=%s\n' "$sdist_sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified distributions
+        id: upload
+        # Retain for 7 days so a transient PyPI failure can be recovered via
+        # `gh run rerun <run-id> --failed` against these exact verified artifacts.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # Isolate the PyPI OIDC credential in a checkout-free job with no repository
+    # permissions. Only published GitHub Releases execute this job.
+    needs: build-and-verify
+    if: github.event_name == 'release' && github.event.action == 'published'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    env:
+      # No checkout exists in this job, so ignore any ambient runner uv config.
+      UV_NO_CONFIG: "1"
+    steps:
+      - name: Verify build outputs
+        env:
+          ARTIFACT_ID: ${{ needs.build-and-verify.outputs.artifact-id }}
+          EXPECTED_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          WHEEL_NAME: ${{ needs.build-and-verify.outputs.wheel-name }}
+          WHEEL_SHA256: ${{ needs.build-and-verify.outputs.wheel-sha256 }}
+          SDIST_NAME: ${{ needs.build-and-verify.outputs.sdist-name }}
+          SDIST_SHA256: ${{ needs.build-and-verify.outputs.sdist-sha256 }}
+        run: |
+          set -euo pipefail
+          test -n "$ARTIFACT_ID"
+          test -n "$EXPECTED_VERSION"
+          test -n "$WHEEL_NAME"
+          test -n "$WHEEL_SHA256"
+          test -n "$SDIST_NAME"
+          test -n "$SDIST_SHA256"
+
+      - name: Download verified distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-and-verify.outputs.artifact-id }}
+          path: dist
+
+      - name: Verify downloaded distributions
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          EXPECTED_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          WHEEL_NAME: ${{ needs.build-and-verify.outputs.wheel-name }}
+          WHEEL_SHA256: ${{ needs.build-and-verify.outputs.wheel-sha256 }}
+          SDIST_NAME: ${{ needs.build-and-verify.outputs.sdist-name }}
+          SDIST_SHA256: ${{ needs.build-and-verify.outputs.sdist-sha256 }}
+        run: |
+          set -euo pipefail
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             printf 'Refusing to publish non-release tag: %s\n' "$RELEASE_TAG" >&2
             exit 1
           fi
           expected="${RELEASE_TAG#v}"
-          actual="$(uv --config-file uv.toml run --frozen python -c 'from importlib.metadata import version; print(version("metaproc"))')"
-          if [ "$actual" != "$expected" ]; then
-            printf 'Release version mismatch: expected %s from tag %s, got %s\n' \
-              "$expected" "$RELEASE_TAG" "$actual" >&2
+          if [ "$EXPECTED_VERSION" != "$expected" ]; then
+            printf 'Build output version mismatch: expected %s from tag %s, got %s\n' \
+              "$expected" "$RELEASE_TAG" "$EXPECTED_VERSION" >&2
             exit 1
           fi
+          if [[ ! "$WHEEL_NAME" =~ ^metaproc-${expected//./\\.}-[A-Za-z0-9._-]+\.whl$ ]]; then
+            printf 'Unexpected wheel filename: %s\n' "$WHEEL_NAME" >&2
+            exit 1
+          fi
+          if [ "$SDIST_NAME" != "metaproc-${expected}.tar.gz" ]; then
+            printf 'Unexpected sdist filename: %s\n' "$SDIST_NAME" >&2
+            exit 1
+          fi
+          if [[ ! "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ ]] || [[ ! "$SDIST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'Invalid SHA-256 digest in build outputs\n' >&2
+            exit 1
+          fi
+          test "$(find dist -mindepth 1 | wc -l)" -eq 2
+          test "$(find dist -mindepth 1 -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 1
+          test "$(find dist -mindepth 1 -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq 1
+          printf '%s  dist/%s\n%s  dist/%s\n' \
+            "$WHEEL_SHA256" "$WHEEL_NAME" \
+            "$SDIST_SHA256" "$SDIST_NAME" | sha256sum -c -
+          sha256sum "dist/$WHEEL_NAME" "dist/$SDIST_NAME"
+
+      - name: Install uv
+        # Pinned to a full commit SHA (see note in ci.yml).
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.10"
+          # uv-x86_64-unknown-linux-gnu.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          enable-cache: false
 
       - name: Publish to PyPI
-        run: uv --config-file uv.toml publish --trusted-publishing always
+        run: uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz

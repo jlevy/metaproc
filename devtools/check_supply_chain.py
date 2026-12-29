@@ -8,6 +8,8 @@ import tomllib
 from pathlib import Path
 from typing import cast
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_NPMRC_SETTINGS = {
     "engine-strict=true",
@@ -26,6 +28,14 @@ SPECIFIER_CLAUSE = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9]+(?:\.[0-9]+)*)$")
 NPM_REGISTRY_PREFIX = "https://registry.npmjs.org/"
 SHA512_PREFIX = "sha512-"
 UV_COOL_OFF = "14 days"
+PUBLISH_ALLOWED_TRIGGERS = frozenset({"release", "workflow_dispatch"})
+BUILD_OR_VERIFY_COMMAND = re.compile(
+    r"\b(?:make\s+(?:verify|test|build)|pytest|uv\b[^\n]*\bbuild)\b"
+)
+RELEASE_PUBLISHED_EVENT = re.compile(r"github\.event_name\s*==\s*['\"]release['\"]")
+RELEASE_PUBLISHED_ACTION = re.compile(r"github\.event\.action\s*==\s*['\"]published['\"]")
+UV_PUBLISH_COMMAND = re.compile(r"\buv\b[^\n]*\bpublish\b")
+TRUSTED_PUBLISH_FLAG = re.compile(r"--trusted-publishing(?:=|\s+)always\b")
 TOOLCHAIN_SCRIPT = "devtools/ensure-toolchain.sh"
 AGENT_HOOK_CONFIGS = (".claude/settings.json", ".codex/hooks.json")
 # tbd generates each of these hook scripts once per agent, writing byte-identical
@@ -256,6 +266,198 @@ def _session_start_commands(path: Path) -> list[str]:
     return commands
 
 
+def _as_mapping(raw: object) -> dict[object, object] | None:
+    return cast(dict[object, object], raw) if isinstance(raw, dict) else None
+
+
+def _job_needs(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, list) and all(isinstance(item, str) for item in raw):
+        return cast(list[str], raw)
+    return []
+
+
+def _job_steps(job: dict[object, object]) -> list[dict[object, object]]:
+    raw = job.get("steps")
+    return (
+        [m for item in raw if (m := _as_mapping(item)) is not None] if isinstance(raw, list) else []
+    )
+
+
+def _environment_name(raw: object) -> str:
+    if isinstance(raw, str):
+        return raw.strip()
+    if (mapping := _as_mapping(raw)) is not None and isinstance(mapping.get("name"), str):
+        return str(mapping["name"]).strip()
+    return ""
+
+
+def _has_action(steps: list[dict[object, object]], prefix: str) -> bool:
+    return any(isinstance(u := s.get("uses"), str) and u.startswith(prefix) for s in steps)
+
+
+def _has_run(steps: list[dict[object, object]], pattern: re.Pattern[str]) -> bool:
+    return any(isinstance(r := s.get("run"), str) and pattern.search(r) is not None for s in steps)
+
+
+def _check_publish_workflow(path: Path, text: str, errors: list[str]) -> None:
+    """Enforce isolated two-job OIDC publishing invariants on publish.yml."""
+    workflow = _as_mapping(yaml.safe_load(text))
+    if workflow is None:
+        errors.append(f"{path.name}: publish workflow must parse to a YAML mapping")
+        return
+
+    top_perms = _as_mapping(workflow.get("permissions"))
+    if top_perms is None or len(top_perms) != 0:
+        errors.append(f"{path.name}: publish workflow must set top-level permissions: {{}}")
+
+    # PyYAML parses unquoted YAML 1.1 `on:` as boolean True.
+    triggers = _as_mapping(workflow.get("on") if "on" in workflow else workflow.get(True))
+    if triggers is None:
+        errors.append(f"{path.name}: publish workflow triggers must be a mapping")
+    else:
+        unexpected = sorted({str(k) for k in triggers} - PUBLISH_ALLOWED_TRIGGERS)
+        if unexpected:
+            errors.append(f"{path.name}: publish workflow allows unexpected triggers: {unexpected}")
+        release_cfg = _as_mapping(triggers.get("release"))
+        if release_cfg is None or release_cfg.get("types") != ["published"]:
+            errors.append(f"{path.name}: trusted publishing must run only for published releases")
+
+    raw_jobs = _as_mapping(workflow.get("jobs"))
+    if not raw_jobs:
+        errors.append(f"{path.name}: publish workflow must define jobs")
+        return
+
+    jobs: dict[str, dict[object, object]] = {}
+    publish_jobs: list[str] = []
+    for name, raw_job in raw_jobs.items():
+        job = _as_mapping(raw_job)
+        if not isinstance(name, str) or job is None:
+            errors.append(f"{path.name}: workflow jobs must map string names to mappings")
+            continue
+        jobs[name] = job
+        timeout = job.get("timeout-minutes")
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+            errors.append(f"{path.name}: job '{name}' must set a positive timeout-minutes")
+
+        for step in _job_steps(job):
+            uses, with_map = step.get("uses"), _as_mapping(step.get("with")) or {}
+            if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+                if with_map.get("persist-credentials") is not False:
+                    errors.append(
+                        f"{path.name}: job '{name}' actions/checkout must set "
+                        f"persist-credentials: false"
+                    )
+            if isinstance(uses, str) and uses.startswith("astral-sh/setup-uv@"):
+                if with_map.get("enable-cache") is not False:
+                    errors.append(
+                        f"{path.name}: job '{name}' setup-uv must set enable-cache: false"
+                    )
+            run_cmd = step.get("run")
+            if isinstance(run_cmd, str) and UV_PUBLISH_COMMAND.search(run_cmd):
+                if TRUSTED_PUBLISH_FLAG.search(run_cmd):
+                    if name not in publish_jobs:
+                        publish_jobs.append(name)
+                else:
+                    errors.append(
+                        f"{path.name}: job '{name}' uv publish must set --trusted-publishing always"
+                    )
+
+    if len(publish_jobs) != 1:
+        msg = (
+            f"{path.name}: publish workflow requires uv trusted publishing"
+            if not publish_jobs
+            else f"{path.name}: publish workflow must have exactly one publish job, "
+            f"found {sorted(publish_jobs)}"
+        )
+        errors.append(msg)
+        return
+
+    pub_name = publish_jobs[0]
+    pub_job = jobs[pub_name]
+    pub_steps = _job_steps(pub_job)
+
+    for name, job in sorted(jobs.items()):
+        if name == pub_name:
+            continue
+        perms = _as_mapping(job.get("permissions"))
+        if perms is None:
+            errors.append(f"{path.name}: job '{name}' must declare an explicit permissions map")
+        elif perms.get("id-token") not in (None, "none"):
+            errors.append(
+                f"{path.name}: job '{name}' must not grant id-token permission outside "
+                f"the publish job"
+            )
+        if _environment_name(job.get("environment")):
+            errors.append(
+                f"{path.name}: job '{name}' must not bind an environment outside the publish job"
+            )
+
+    pub_perms = _as_mapping(pub_job.get("permissions"))
+    if pub_perms is None or pub_perms.get("id-token") != "write":
+        errors.append(f"{path.name}: trusted publishing requires id-token: write on '{pub_name}'")
+    elif set(pub_perms) != {"id-token"}:
+        errors.append(f"{path.name}: publish job '{pub_name}' must grant only id-token: write")
+    if _environment_name(pub_job.get("environment")) != "pypi":
+        errors.append(f"{path.name}: publish job '{pub_name}' must bind environment: pypi")
+
+    pub_if = pub_job.get("if")
+    forbidden_if = ("workflow_dispatch", "||", "always(", "failure(", "cancelled(")
+    if (
+        not isinstance(pub_if, str)
+        or RELEASE_PUBLISHED_EVENT.search(pub_if) is None
+        or RELEASE_PUBLISHED_ACTION.search(pub_if) is None
+        or any(tok in pub_if for tok in forbidden_if)
+    ):
+        errors.append(
+            f"{path.name}: publish job '{pub_name}' must gate execution to published release "
+            f"events only"
+        )
+
+    if _has_action(pub_steps, "actions/checkout@"):
+        errors.append(f"{path.name}: publish job '{pub_name}' must not check out the repository")
+    if _has_run(pub_steps, BUILD_OR_VERIFY_COMMAND):
+        errors.append(
+            f"{path.name}: publish job '{pub_name}' must not run verify, test, or build commands"
+        )
+    if not _has_action(pub_steps, "actions/download-artifact@"):
+        errors.append(
+            f"{path.name}: publish job '{pub_name}' must download verified artifacts via "
+            f"actions/download-artifact"
+        )
+
+    upstream_names = _job_needs(pub_job.get("needs"))
+    if not upstream_names:
+        errors.append(f"{path.name}: publish job '{pub_name}' must declare needs on a verify job")
+        return
+
+    has_verified_upstream = False
+    for upstream in upstream_names:
+        if upstream == pub_name or upstream not in jobs:
+            errors.append(
+                f"{path.name}: publish job '{pub_name}' needs unknown or invalid job '{upstream}'"
+            )
+            continue
+        up_job = jobs[upstream]
+        if up_job.get("permissions") != {"contents": "read"}:
+            errors.append(
+                f"{path.name}: upstream job '{upstream}' must have read-only permissions "
+                f"({{'contents': 'read'}})"
+            )
+        up_steps = _job_steps(up_job)
+        if _has_run(up_steps, BUILD_OR_VERIFY_COMMAND) and _has_action(
+            up_steps, "actions/upload-artifact@"
+        ):
+            has_verified_upstream = True
+
+    if not has_verified_upstream:
+        errors.append(
+            f"{path.name}: publish job '{pub_name}' must depend on a read-only verify/build job "
+            f"that uploads distributions via actions/upload-artifact"
+        )
+
+
 def _check_workflows(root: Path, errors: list[str]) -> None:
     for path in sorted((root / ".github" / "workflows").glob("*.y*ml")):
         text = path.read_text(encoding="utf-8")
@@ -274,16 +476,7 @@ def _check_workflows(root: Path, errors: list[str]) -> None:
             errors.append(f"{path.name}: GitHub Actions must use full commit SHAs: {mutable}")
         if path.name not in {"publish.yml", "publish.yaml"}:
             continue
-        if "publish --trusted-publishing" not in text:
-            errors.append(f"{path.name}: publish workflow requires uv trusted publishing")
-        if re.search(r"^\s*workflow_dispatch\s*:", text, re.MULTILINE) is not None:
-            errors.append(f"{path.name}: publish workflow must not allow workflow_dispatch")
-        if re.search(r"types:\s*\[\s*published\s*\]", text) is None:
-            errors.append(f"{path.name}: trusted publishing must run only for published releases")
-        if re.search(r"^\s*id-token:\s*write\s*(?:#.*)?$", text, re.MULTILINE) is None:
-            errors.append(f"{path.name}: trusted publishing requires id-token: write")
-        if re.search(r"^\s*environment:\s*\S+", text, re.MULTILINE) is None:
-            errors.append(f"{path.name}: trusted publishing requires an environment")
+        _check_publish_workflow(path, text, errors)
 
 
 def verify_supply_chain(root: Path = ROOT) -> None:
