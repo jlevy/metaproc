@@ -42,7 +42,8 @@ def _run_node(script: str) -> Any:
         "process.stdout.write(JSON.stringify(window.__OUT__));\n"
     )
     result = subprocess.run(
-        ["node", "-e", bootstrap],
+        ["node"],
+        input=bootstrap,
         capture_output=True,
         text=True,
         check=False,
