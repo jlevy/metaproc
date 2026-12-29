@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from xflock import LockTimeoutError, xflock
 
 from metaproc.cloud.gcp.worker_dispatch import (
     WorkerDispatchConfig,
@@ -19,6 +21,7 @@ from metaproc.errors import CLIError
 from metaproc.io import read_yaml_file
 from metaproc.io.claimed_items import claim_item, collect_claimed_items
 from metaproc.io.dispatch_manifest import (
+    DISPATCH_MANIFEST_LOCK_DIR,
     append_dispatch_manifest,
     read_dispatch_manifest,
     write_dispatch_manifest,
@@ -132,6 +135,114 @@ class TestAppendDispatchManifest:
         assert len(workers) == 2
         assert workers[1]["job_id"] == "j1"  # pyright: ignore[reportIndexIssue]
         assert data["num_workers"] == 2
+
+    def test_creates_manifest_when_missing(self, tmp_path: Path) -> None:
+        append_dispatch_manifest(
+            tmp_path,
+            "generate-record",
+            worker_jobs=[
+                {
+                    "worker_id": "0",
+                    "job_name": "projects/p/locations/r/jobs/j0",
+                    "job_id": "j0",
+                    "items_count": "1",
+                    "items": ["AAPL"],
+                }
+            ],
+        )
+
+        data = read_dispatch_manifest(tmp_path, "generate-record")
+        assert data is not None
+        assert data["num_items"] == 0
+        assert data["num_workers"] == 1
+        assert not (
+            step_state_dir(tmp_path, "generate-record") / DISPATCH_MANIFEST_LOCK_DIR
+        ).exists()
+
+    def test_concurrent_appends_preserve_all_workers(self, tmp_path: Path) -> None:
+        step = "generate-record"
+        write_dispatch_manifest(
+            tmp_path,
+            step,
+            worker_jobs=[
+                {
+                    "worker_id": "0",
+                    "job_name": "projects/p/locations/r/jobs/j0",
+                    "job_id": "j0",
+                    "items_count": "1",
+                    "items": ["SEED"],
+                }
+            ],
+            num_items=9,
+            variant="pi-glm-5",
+        )
+
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        errors: list[Exception] = []
+
+        def writer(idx: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                append_dispatch_manifest(
+                    tmp_path,
+                    step,
+                    worker_jobs=[
+                        {
+                            "worker_id": str(idx),
+                            "job_name": f"projects/p/locations/r/jobs/j{idx}",
+                            "job_id": f"j{idx}",
+                            "items_count": "1",
+                            "items": [f"ITEM-{idx}"],
+                        }
+                    ],
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(1, n_threads + 1)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15.0)
+            assert not thread.is_alive()
+
+        assert not errors
+        data = read_dispatch_manifest(tmp_path, step)
+        assert data is not None
+        workers = data["workers"]
+        assert isinstance(workers, list)
+        assert data["num_workers"] == n_threads + 1
+        assert len(workers) == n_threads + 1
+        job_ids = {w["job_id"] for w in workers if isinstance(w, dict)}
+        assert job_ids == {f"j{i}" for i in range(n_threads + 1)}
+        assert not (step_state_dir(tmp_path, step) / DISPATCH_MANIFEST_LOCK_DIR).exists()
+
+    def test_held_lock_blocks_write_and_append(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        step = "generate-record"
+        monkeypatch.setattr("metaproc.io.dispatch_manifest.DISPATCH_MANIFEST_LOCK_TIMEOUT_S", 0.1)
+        monkeypatch.setattr("metaproc.io.dispatch_manifest.DISPATCH_MANIFEST_LOCK_POLL_S", 0.01)
+        lock_path = step_state_dir(tmp_path, step) / DISPATCH_MANIFEST_LOCK_DIR
+        worker_job = [
+            {
+                "worker_id": "0",
+                "job_name": "projects/p/locations/r/jobs/j0",
+                "job_id": "j0",
+                "items_count": "1",
+            }
+        ]
+
+        with xflock(lock_path, timeout=1.0, make_parents=True):
+            with pytest.raises(LockTimeoutError):
+                write_dispatch_manifest(tmp_path, step, worker_jobs=worker_job, num_items=1)
+            with pytest.raises(LockTimeoutError):
+                append_dispatch_manifest(tmp_path, step, worker_jobs=worker_job)
+
+        assert not lock_path.exists()
+        write_dispatch_manifest(tmp_path, step, worker_jobs=worker_job, num_items=1)
+        assert not lock_path.exists()
 
 
 class TestInspectWorkerJobs:
