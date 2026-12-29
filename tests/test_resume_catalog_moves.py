@@ -428,8 +428,8 @@ def test_an_unchanged_default_model_records_nothing(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("adapter", "alias", "prior_target", "current_target"),
     [
-        ("claude-code-cli", "opus", "claude-opus-5-5", "claude-opus-5-6"),
-        ("pi-cli", "sonnet", "claude-sonnet-5-5", "claude-sonnet-5-6"),
+        ("claude-code-cli", "opus", "claude-opus-5", "claude-opus-5-6"),
+        ("pi-cli", "sonnet", "claude-sonnet-5", "claude-sonnet-5-6"),
     ],
 )
 def test_resume_warns_when_an_implicit_default_alias_moves(
@@ -458,6 +458,38 @@ def test_resume_warns_when_an_implicit_default_alias_moves(
     assert f"steps this resume runs use {current_target}" in resumed.output
     assert _config(run_dir)["default_models"] == {adapter: current_target}
     assert _config(run_dir)["namespace_default_models"] == config["namespace_default_models"]
+
+
+@pytest.mark.parametrize(
+    ("adapter", "recorded_v070_target", "current_target"),
+    [
+        ("claude-code-cli", "claude-opus-5-5", "claude-opus-5-6"),
+        ("pi-cli", "claude-sonnet-5-5", "claude-sonnet-5-6"),
+    ],
+)
+def test_resume_warns_when_recorded_v070_alias_target_moves_to_5_6(
+    tmp_path: Path, adapter: str, recorded_v070_target: str, current_target: str
+) -> None:
+    process_path = tmp_path / "default-models.process.md"
+    process_path.write_text(
+        _AGENT_PROCESS.replace("type: codex-cli", f"type: {adapter}", 1), encoding="utf-8"
+    )
+    runs_dir = tmp_path / "runs"
+    run_id = "moved-v070-target"
+    skip_agents = ("--skip", "draft", "--skip", "judge")
+    initial = _run(process_path, runs_dir, run_id, *skip_agents)
+    assert initial.exit_code == 0, _message(initial)
+    run_dir = runs_dir / run_id
+    config = _config(run_dir)
+    config["default_models"] = {adapter: recorded_v070_target}
+    atomic_write_text(_config_path(run_dir), to_yaml_string(config))
+
+    resumed = _run(process_path, runs_dir, run_id, *skip_agents)
+
+    assert resumed.exit_code == 0, _message(resumed)
+    assert recorded_v070_target in resumed.output
+    assert f"steps this resume runs use {current_target}" in resumed.output
+    assert _config(run_dir)["default_models"] == {adapter: current_target}
 
 
 # ── H2: a removed built-in execution profile ──────────────────────

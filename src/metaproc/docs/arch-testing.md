@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: Testing
 
-**Date:** 2026-04-24 (last updated 2026-12-28) **Status:** Approved
+**Date:** 2026-04-24 (last updated 2026-12-29) **Status:** Approved
 
 Testing is organized into tiers by cost and scope.
 Each tier is a named process spec you run via `metaproc run-process`; the table below
@@ -216,3 +216,7 @@ Add `-k <pattern>` to run a subset.
   [`smoke-adapters-negative-control.process.md`](https://github.com/jlevy/metaproc/blob/main/process/self-test/smoke-adapters-negative-control.process.md).
 - `--max-concurrency` is not yet honored for sibling code-mode steps.
   Composite children already parallelize, so this only affects code-mode aggregators.
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

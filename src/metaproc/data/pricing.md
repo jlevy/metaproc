@@ -605,7 +605,7 @@ providers:
         cost_source: computed
         source_url: 'https://cloud.google.com/model-garden/partner-models/pricing'
         last_reviewed: '2026-11-18'
-        notes: "Reviewed 2026-11-18 against Google's partner and open model pricing page. Pi reports the org-prefixed ID deepseek-ai/deepseek-v4.1-flash-maas. Preview on the global endpoint, replacing the retired DeepSeek V3.2 MaaS model; Google charged nothing until 2026-10-16. No DeepSeek direct list_price is stored: the direct API serves a different snapshot (V4.1-Flash-1017) with time-of-day pricing."
+        notes: "Reviewed 2026-11-18 against Google's partner and open model pricing page. Pi reports the org-prefixed ID deepseek-ai/deepseek-v4.1-flash-maas. Preview on the global endpoint, replacing the retired DeepSeek V3.2 MaaS model; Google charged nothing until 2026-10-16. No DeepSeek direct list_price is stored: the direct API serves a different snapshot (V4.1-Flash-1214) with time-of-day pricing."
       deepseek-v4.1-flash-1017-maas:
         actual_price:
           input_per_1m: 0.30
@@ -1001,7 +1001,7 @@ point while that model served.
 Where we have a separate, independently verifiable direct-vendor public rate, that rate
 is stored in `list_price`. Where we do not, `list_cost` falls back to `actual_price`.
 GLM-5.2 and the two DeepSeek Flash rows use the Vertex rate as their list-cost fallback.
-The direct DeepSeek API serves the 1017 snapshot at the same peak rate with an off-peak
+The direct DeepSeek API serves the 1214 snapshot at the same peak rate with an off-peak
 discount. The historical rows keep the `list_price` blocks from their last reviews,
 frozen and not re-verified.
 

@@ -1884,9 +1884,11 @@ def _recorded_default_models(raw: Mapping[object, object]) -> dict[str, str] | N
 
 # The alias tokens still drive dispatch and namespace derivation. Record the targets
 # served by the pinned clients so a release that moves an alias can report the change.
+# move[1] is the pre-v0.7.0 baseline (used only when an older config wrote the raw alias
+# or omitted default_models); v0.7.0+ configs record the concrete prior target directly.
 _DEFAULT_MODEL_ALIAS_MOVES = {
-    "claude-code-cli": ("opus", "claude-opus-5-5", "claude-opus-5-6"),
-    "pi-cli": ("sonnet", "claude-sonnet-5-5", "claude-sonnet-5-6"),
+    "claude-code-cli": ("opus", "claude-opus-5", "claude-opus-5-6"),
+    "pi-cli": ("sonnet", "claude-sonnet-5", "claude-sonnet-5-6"),
 }
 
 
