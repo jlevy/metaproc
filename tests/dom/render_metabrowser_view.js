@@ -16,7 +16,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadPluginScripts, loadShell } = require("./plugin_test_utils.js");
+const { loadPluginScripts, loadShell, lookupManifestContract } = require("./plugin_test_utils.js");
 
 /** @returns {never} */
 function fail(msg) {
@@ -44,12 +44,11 @@ if (!metabrowserRoot || !metaprocPluginRoot || !contractsJson || !kind || !viewI
 const manifestContracts = JSON.parse(contractsJson);
 
 function manifestContract(pluginRoot) {
-  const resolved = path.resolve(pluginRoot);
-  const contract = manifestContracts[resolved];
-  if (!contract) {
-    fail(`manifest contract missing for ${resolved}`);
+  try {
+    return lookupManifestContract(manifestContracts, pluginRoot);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
   }
-  return contract;
 }
 
 let payload;

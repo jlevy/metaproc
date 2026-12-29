@@ -211,3 +211,128 @@ def test_extra_plugins_dir_is_loaded() -> None:
     assert "sample_plugin" in payload["plugins"], (
         f"sample_plugin fixture should load via extra-dir; got {payload['plugins']!r}"
     )
+
+
+def test_symlinked_plugin_roots_and_extra_dirs_load(tmp_path: Path) -> None:
+    """Symlinked plugin roots and extra_dirs resolve via fs.realpathSync to match
+    Python's Path.resolve() manifest-contract keys."""
+    if not _has_node():
+        pytest.skip("node not available")
+    sym_metabrowser = tmp_path / "sym_metabrowser"
+    sym_metabrowser.symlink_to(METABROWSER_PACKAGE_ROOT, target_is_directory=True)
+    sym_metaproc = tmp_path / "sym_metaproc"
+    sym_metaproc.symlink_to(METAPROC_PLUGIN_ROOT, target_is_directory=True)
+
+    real_extra = tmp_path / "real_extra"
+    plugin = real_extra / "sym_extra_plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "manifest.toml").write_text(
+        '[plugin]\nname = "sym_extra_plugin"\nextra_scripts = ["helper.js"]\n'
+        '[[kind]]\nid = "sym-extra"\nmatch = { ext = ".symextra" }\n'
+        '[[view]]\nkind = "sym-extra"\nid = "v"\nlabel = "V"\n'
+    )
+    (plugin / "helper.js").write_text("window.__symExtraHelperLoaded = true;\n")
+    (plugin / "index.js").write_text(
+        "(function() {\n"
+        "  if (!window.__symExtraHelperLoaded) { throw new Error('helper missing'); }\n"
+        "  window.metabrowser.registerView('sym-extra', 'v', { render: function () {} });\n"
+        "})();\n"
+    )
+
+    elsewhere_plugin = tmp_path / "elsewhere_plugin"
+    elsewhere_plugin.mkdir()
+    (elsewhere_plugin / "manifest.toml").write_text(
+        '[plugin]\nname = "linked_plugin"\n'
+        '[[kind]]\nid = "linked-kind"\nmatch = { ext = ".linked" }\n'
+        '[[view]]\nkind = "linked-kind"\nid = "v"\nlabel = "V"\n'
+    )
+    (elsewhere_plugin / "index.js").write_text(
+        "(function() {\n"
+        "  window.metabrowser.registerView('linked-kind', 'v', { render: function () {} });\n"
+        "})();\n"
+    )
+    (real_extra / "linked_plugin").symlink_to(elsewhere_plugin, target_is_directory=True)
+
+    sym_extra = tmp_path / "sym_extra"
+    sym_extra.symlink_to(real_extra, target_is_directory=True)
+
+    result = subprocess.run(
+        [
+            "node",
+            "--experimental-vm-modules",
+            str(LOADER_JS),
+            str(sym_metabrowser),
+            str(sym_metaproc),
+            manifest_contracts_json(
+                sym_metabrowser,
+                sym_metaproc,
+                extra_dirs=(sym_extra,),
+            ),
+            str(sym_extra),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=NODE_SUBPROCESS_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert result.returncode == 0, f"shim failed: {result.stderr!r}"
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert payload["errors"] == []
+    assert "metaproc" in payload["plugins"]
+    assert "sym_extra_plugin" in payload["plugins"]
+    assert "linked_plugin" in payload["plugins"]
+    assert all(r["registered"] for r in payload["registrations"])
+
+
+@pytest.mark.parametrize("escape_mode", ["extra_script", "index", "esm_import"])
+def test_symlink_escaping_plugin_root_is_rejected(tmp_path: Path, escape_mode: str) -> None:
+    """A script or ES-module import symlink escaping outside its resolved plugin root
+    is rejected before execution."""
+    if not _has_node():
+        pytest.skip("node not available")
+    outside = tmp_path / "outside.js"
+    outside.write_text('console.error("ESCAPED_SENTINEL");\n')
+
+    extra_dir = tmp_path / "extra"
+    plugin = extra_dir / "escape_plugin"
+    plugin.mkdir(parents=True)
+
+    extra_scripts_toml = 'extra_scripts = ["escape.js"]\n' if escape_mode == "extra_script" else ""
+    (plugin / "manifest.toml").write_text(
+        f'[plugin]\nname = "escape_plugin"\n{extra_scripts_toml}'
+        '[[kind]]\nid = "esc"\nmatch = { ext = ".esc" }\n'
+        '[[view]]\nkind = "esc"\nid = "v"\nlabel = "V"\n'
+    )
+    if escape_mode == "extra_script":
+        (plugin / "escape.js").symlink_to(outside)
+        (plugin / "index.js").write_text(
+            "window.metabrowser.registerView('esc', 'v', { render: function () {} });\n"
+        )
+    elif escape_mode == "index":
+        (plugin / "index.js").symlink_to(outside)
+    else:
+        (plugin / "escape.js").symlink_to(outside)
+        (plugin / "index.js").write_text('import "./escape.js";\n')
+
+    result = subprocess.run(
+        [
+            "node",
+            "--experimental-vm-modules",
+            str(LOADER_JS),
+            str(METABROWSER_PACKAGE_ROOT),
+            str(METAPROC_PLUGIN_ROOT),
+            manifest_contracts_json(
+                METABROWSER_PACKAGE_ROOT,
+                METAPROC_PLUGIN_ROOT,
+                extra_dirs=(extra_dir,),
+            ),
+            str(extra_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=NODE_SUBPROCESS_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert result.returncode != 0, f"expected escape rejection; stdout={result.stdout!r}"
+    assert "escapes plugin root" in result.stderr
+    assert "ESCAPED_SENTINEL" not in result.stderr

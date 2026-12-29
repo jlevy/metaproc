@@ -350,3 +350,39 @@ def test_structure_report_artifacts_renders_table() -> None:
     assert "example:Prediction/v1" in html
     assert "validated_frontmatter" in html
     assert "qa" in html
+
+
+def test_render_shim_resolves_symlinked_plugin_roots(tmp_path: Path) -> None:
+    """Symlinked metabrowser and metaproc plugin roots resolve via fs.realpathSync."""
+    if not _has_node():
+        pytest.skip("node not available")
+    sym_metabrowser = tmp_path / "sym_metabrowser"
+    sym_metabrowser.symlink_to(METABROWSER_PACKAGE_ROOT, target_is_directory=True)
+    sym_metaproc = tmp_path / "sym_metaproc"
+    sym_metaproc.symlink_to(METAPROC_PLUGIN_ROOT, target_is_directory=True)
+
+    payload = {
+        "kind": "resource-report",
+        "path": "resources.json",
+        "ext": ".json",
+        "content": '{"ok": true}',
+    }
+    result = subprocess.run(
+        [
+            "node",
+            "--experimental-vm-modules",
+            str(SHIM),
+            str(sym_metabrowser),
+            str(sym_metaproc),
+            manifest_contracts_json(sym_metabrowser, sym_metaproc),
+            "resource-report",
+            "raw",
+            json.dumps(payload),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=NODE_SUBPROCESS_TIMEOUT_SECONDS,
+        check=False,
+    )
+    assert result.returncode == 0, f"shim failed: stderr={result.stderr!r}"
+    assert "&quot;ok&quot;: true" in result.stdout

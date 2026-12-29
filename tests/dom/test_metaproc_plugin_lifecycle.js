@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadPluginScripts, loadShell } = require("./plugin_test_utils.js");
+const { loadPluginScripts, loadShell, lookupManifestContract } = require("./plugin_test_utils.js");
 
 const args = process.argv.slice(2);
 if (args.length !== 3) {
@@ -19,10 +19,7 @@ if (!metabrowserRootArg || !metaprocPluginRootArg || !manifestContractsArg) {
 const metabrowserRoot = path.resolve(metabrowserRootArg);
 const metaprocPluginRoot = path.resolve(metaprocPluginRootArg);
 const manifestContracts = JSON.parse(manifestContractsArg);
-const metaprocContract = manifestContracts[metaprocPluginRoot];
-if (!metaprocContract) {
-  throw new Error(`manifest contract missing for ${metaprocPluginRoot}`);
-}
+const metaprocContract = lookupManifestContract(manifestContracts, metaprocPluginRoot);
 const pending = [];
 const requestCounts = new Map();
 const chartLifecycle = {
