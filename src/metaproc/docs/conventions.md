@@ -430,7 +430,7 @@ is three words, each scoped to one axis:
 | Field | Scope | Example values |
 | --- | --- | --- |
 | `mode` | `ProcessStep`: how does this step execute? | `agent`, `code`, `composite`, `manual` |
-| `kind` | Polymorphic discriminator on many classes: what subtype of *this* class is this? | `ValueType.kind`: `string \| path \| list \| map`. `IOSpec.kind`: `file \| directory \| stream`. `VizNode.kind`: `step \| dep \| process \| file`. `VizEdge.kind`: `needs \| produces \| consumes`. `EnvMeta.kind`: `REAL \| TUNABLE \| SECRET \| OPTIONAL`. `LogEvent.kind`: agent-log event types. |
+| `kind` | Polymorphic discriminator on many classes: what subtype of *this* class is this? | `ValueType.kind`: `string \| path \| list \| map`. `IOSpec.kind`: `file \| directory \| stream`. `VizNode.kind`: `step \| dep \| process \| file \| source \| artifact`. `VizEdge.kind`: `needs \| produces \| consumes \| sources`. `EnvMeta.kind`: `REAL \| TUNABLE \| SECRET \| OPTIONAL`. `LogEvent.kind`: agent-log event types. |
 | `format` | Wire format / schema for a file | `frontmatter-md`, `yaml`, `json`, `jsonl` |
 
 `kind` is always scoped by its owning class; the class context disambiguates values that

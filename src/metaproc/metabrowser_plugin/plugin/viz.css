@@ -550,12 +550,13 @@
   border-color: var(--viz-accent-file-border);
 }
 .viz-node-source {
-  background: var(--viz-chip-adapter-bg);
+  background: var(--viz-surface-raised);
   border-color: var(--viz-chip-adapter-border);
+  border-left-width: 3px;
 }
 .viz-node-artifact {
-  background: var(--viz-accent-file-bg);
-  border-color: var(--viz-accent-file-border);
+  background: var(--viz-surface-raised);
+  border-color: var(--viz-border-strong);
   border-style: dashed;
 }
 
@@ -966,8 +967,9 @@
   font-size: 11px;
   line-height: 1.45;
   color: var(--viz-text);
-  background: var(--viz-chip-fan-bg);
-  border: 1px solid var(--viz-chip-fan-border);
+  background: var(--viz-surface-raised);
+  border: 1px solid var(--viz-border);
+  border-left: 3px solid var(--viz-chip-fan-border);
   border-radius: 3px;
   padding: 6px 8px;
 }
@@ -1008,16 +1010,24 @@
 
 .viz-timeline-row {
   display: grid;
+  width: 100%;
   grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) minmax(80px, 120px);
   align-items: center;
   gap: 8px;
   padding: 3px 4px;
+  border: 0;
   border-radius: 2px;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  color: inherit;
   cursor: pointer;
 }
 
-.viz-timeline-row:hover {
+.viz-timeline-row:hover,
+.viz-timeline-row:focus-visible {
   background: var(--viz-surface-hover);
+  outline: 1px solid var(--viz-border-strong);
 }
 
 .viz-timeline-label {
@@ -1030,6 +1040,7 @@
 }
 
 .viz-timeline-track {
+  display: block;
   position: relative;
   height: 10px;
   background: var(--viz-surface-sunken);
@@ -1039,6 +1050,7 @@
 }
 
 .viz-timeline-bar {
+  display: block;
   position: absolute;
   top: 0;
   bottom: 0;
@@ -1048,6 +1060,10 @@
 
 .viz-timeline-bar.is-failed {
   background: var(--viz-error-title);
+}
+
+.viz-timeline-bar.is-running {
+  background: var(--viz-chip-fan-border);
 }
 
 .viz-chip-progress-failed {

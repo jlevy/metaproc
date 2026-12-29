@@ -17,7 +17,7 @@ type MetabrowserRenderer = (
 type MetabrowserNavigationTarget = {
   fragment?: string;
   path: string;
-  query?: Record<string, string>;
+  query?: string;
 };
 
 type MetabrowserSdk = {
@@ -99,12 +99,13 @@ type MetaprocVizData = {
 type MetaprocDomainViewRuntime = {
   [name: string]: CallableFunction;
   clearPluginDataRequests(): void;
+  currentRunDirQuery(): string;
   disposeCharts(container: HTMLElement): void;
   loadCharts(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
   loadDataFlow(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
   loadStats(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
   loadVisual(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
-  loadVizModel(path: string): Promise<MetaprocVizData>;
+  loadVizModel(path: string, runDir?: string): Promise<MetaprocVizData>;
   renderResourceReportPayload(payload: unknown, metricKey: string): string;
   renderResourceTreemapPayload(payload: unknown, metricKey: string): string;
   setCurrentResourceReportPayload(payload: unknown, path: string): unknown;

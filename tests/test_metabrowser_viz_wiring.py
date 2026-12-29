@@ -23,6 +23,7 @@ from metaproc.metabrowser_plugin import sidekick
 from metaproc.models.authored import IOSpec, RepeatDeadline, RepeatPolicy
 from metaproc.models.viz import (
     AcceptedOutputProjection,
+    ArtifactDetails,
     DepDetails,
     FanOutDetails,
     InputSpec,
@@ -31,6 +32,7 @@ from metaproc.models.viz import (
     ProcessHeader,
     ProgressSnapshot,
     RuntimeTaskProjection,
+    SourceDetails,
     StepDetails,
     TaskKeyProjection,
     TaskOutputProjection,
@@ -349,3 +351,91 @@ def test_relativize_viz_paths_redacts_external_repeat_deadline_path(tmp_path: Pa
     assert model.nodes[0].step is not None and model.nodes[0].step.repeat is not None
     assert isinstance(model.nodes[0].step.repeat.deadline, RepeatDeadline)
     assert model.nodes[0].step.repeat.deadline.path == "<external>"
+
+
+def test_relativize_viz_paths_redacts_external_source_and_artifact_paths(tmp_path: Path) -> None:
+    proc_browser._set_root_dir(tmp_path)  # noqa: SLF001
+    in_root_spec = str(tmp_path / "p" / "process.md")
+    in_root_art = str(tmp_path / "runs" / "out.json")
+    ext_spec = "/etc/private/child.process.md"
+    ext_art = "/var/private/secret_report.json"
+
+    model = VizModel(
+        root_process=in_root_spec,
+        header=ProcessHeader(
+            name="p",
+            process_schema_token="metaproc:ProcessSpec/0.1",
+            source_path=in_root_spec,
+        ),
+        nodes=[
+            VizNode(
+                id="src:local",
+                kind="source",
+                label="Local Source",
+                path=in_root_spec,
+                source=SourceDetails(
+                    source_id="local",
+                    label="Local Source",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=in_root_spec,
+                ),
+            ),
+            VizNode(
+                id="sub::src:ext",
+                kind="source",
+                label="External Source",
+                path=ext_spec,
+                source=SourceDetails(
+                    source_id="ext",
+                    label="External Source",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=ext_spec,
+                ),
+            ),
+            VizNode(
+                id="art:s.local",
+                kind="artifact",
+                label="local",
+                path=in_root_art,
+                artifact=ArtifactDetails(
+                    artifact_name="local",
+                    path=in_root_art,
+                    produced_by="s",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=in_root_spec,
+                ),
+            ),
+            VizNode(
+                id="sub::art:s.secret",
+                kind="artifact",
+                label="secret",
+                path=ext_art,
+                artifact=ArtifactDetails(
+                    artifact_name="secret",
+                    path=ext_art,
+                    produced_by="s",
+                    process_schema_token="metaproc:ProcessSpec/0.1",
+                    source_path=ext_spec,
+                ),
+            ),
+        ],
+    )
+
+    sidekick._relativize_viz_paths(model)  # noqa: SLF001
+
+    local_src, ext_src, local_art, ext_art_node = model.nodes
+    assert local_src.path == "p/process.md"
+    assert local_src.source is not None and local_src.source.source_path == "p/process.md"
+
+    assert ext_src.path is None
+    assert ext_src.source is not None and ext_src.source.source_path == "<external>"
+
+    assert local_art.path == "runs/out.json"
+    assert local_art.artifact is not None
+    assert local_art.artifact.path == "runs/out.json"
+    assert local_art.artifact.source_path == "p/process.md"
+
+    assert ext_art_node.path is None
+    assert ext_art_node.artifact is not None
+    assert ext_art_node.artifact.path == "<external>"
+    assert ext_art_node.artifact.source_path == "<external>"

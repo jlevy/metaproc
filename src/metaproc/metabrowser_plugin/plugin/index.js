@@ -143,7 +143,8 @@
 
   async function renderSteps(container, ctx, isCurrent) {
     try {
-      const data = await domainViews().loadVizModel(ctx.path);
+      const views = domainViews();
+      const data = await views.loadVizModel(ctx.path, views.currentRunDirQuery?.() || "");
       if (!isCurrent()) {
         return;
       }

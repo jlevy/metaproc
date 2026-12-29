@@ -280,8 +280,11 @@ def _project_bundle(
             )
 
     # Project step-produced artifacts (ref: producer.output, collect: upstream, public outputs).
-    artifacts_by_key: dict[tuple[str, str], ArtifactDetails] = {}
-    artifact_node_ids: dict[tuple[str, str], str] = {}
+    # Keyed by (producer_step, art_name, collect_consumer) where collect_consumer is None for
+    # step outputs/refs and the consumer step ID for fan-in collect manifests, keeping collect
+    # manifests disjoint from same-named producer outputs and from sibling collect consumers.
+    artifacts_by_key: dict[tuple[str, str, str | None], ArtifactDetails] = {}
+    artifact_node_ids: dict[tuple[str, str, str | None], str] = {}
 
     def _ensure_artifact(
         producer_step: str,
@@ -289,33 +292,41 @@ def _project_bundle(
         *,
         io_spec: IOSpec | None = None,
         collect_from: str | None = None,
+        collect_consumer: str | None = None,
         require: str | None = None,
         is_public_output: bool = False,
         public_output_name: str | None = None,
+        public_output_format: str | None = None,
         description: str | None = None,
     ) -> tuple[str, ArtifactDetails]:
-        key = (producer_step, art_name)
+        key = (producer_step, art_name, collect_consumer if collect_from else None)
         existing = artifacts_by_key.get(key)
         if existing is not None:
             if is_public_output:
                 existing.is_public_output = True
                 if public_output_name and not existing.public_output_name:
                     existing.public_output_name = public_output_name
+            if public_output_format and not existing.format:
+                existing.format = public_output_format
             if description and not existing.description:
                 existing.description = description
             return artifact_node_ids[key], existing
         resolved_prod = resolved_steps_by_id.get(producer_step)
-        out_io = (
-            resolved_prod.outputs.get(art_name)
-            if resolved_prod is not None and art_name in resolved_prod.outputs
-            else io_spec
-        )
+        if collect_from is not None:
+            out_io = io_spec
+        else:
+            out_io = (
+                resolved_prod.outputs.get(art_name)
+                if resolved_prod is not None and art_name in resolved_prod.outputs
+                else io_spec
+            )
         art_path = out_io.path if out_io is not None else None
+        art_format = (out_io.format if out_io is not None else None) or public_output_format
         art_details = ArtifactDetails(
             artifact_name=art_name,
             path=art_path,
             kind=out_io.kind if out_io is not None else None,
-            format=out_io.format if out_io is not None else None,
+            format=art_format,
             contract=out_io.contract if out_io is not None else None,
             produced_by=producer_step,
             consumers=[],
@@ -327,10 +338,15 @@ def _project_bundle(
             source_path=bundle.source_path,
             process_schema_token=bundle.spec.schema_,
         )
-        art_id = _artifact_node_id(subgraph_key, producer_step, art_name)
+        if collect_from is not None and collect_consumer is not None:
+            art_id = _collect_artifact_node_id(
+                subgraph_key, producer_step, collect_consumer, art_name
+            )
+        else:
+            art_id = _artifact_node_id(subgraph_key, producer_step, art_name)
         artifacts_by_key[key] = art_details
         artifact_node_ids[key] = art_id
-        label = _artifact_display_label(art_name, art_path, art_details.contract)
+        label = _artifact_display_label(art_name, art_path)
         nodes.append(
             VizNode(
                 id=art_id,
@@ -383,6 +399,7 @@ def _project_bundle(
                     in_name,
                     io_spec=resolved_io,
                     collect_from=upstream,
+                    collect_consumer=step_id,
                     require=authored_io.require or "succeeded",
                 )
                 if step_id not in details.consumers:
@@ -403,12 +420,13 @@ def _project_bundle(
                     step_out,
                     is_public_output=is_root_process,
                     public_output_name=out_key if is_root_process else None,
+                    public_output_format=out_decl.format,
                     description=out_decl.description,
                 )
 
     for step in bundle.plan.steps:
         for out_name, out_io in step.outputs.items():
-            if out_io.contract and (step.step_id, out_name) not in artifacts_by_key:
+            if out_io.contract and (step.step_id, out_name, None) not in artifacts_by_key:
                 _ensure_artifact(step.step_id, out_name, io_spec=out_io)
 
     # Compute per-step incoming data-stream fan-in (sources + consumed artifacts).
@@ -570,15 +588,12 @@ def _project_source_details(
 def _artifact_display_label(
     art_name: str,
     art_path: str | None,
-    contract: str | None,
 ) -> str:
     if art_path:
         cleaned = art_path.rstrip("/")
         leaf = cleaned.rsplit("/", 1)[-1]
         if leaf and "{{" not in leaf:
             return leaf
-    if contract:
-        return art_name
     return art_name
 
 
@@ -763,6 +778,9 @@ from metaproc.models.node_ids import (
 )
 from metaproc.models.node_ids import (
     child_subgraph_key as _child_subgraph_key,
+)
+from metaproc.models.node_ids import (
+    collect_artifact_node_id as _collect_artifact_node_id,
 )
 from metaproc.models.node_ids import (
     dep_node_id as _dep_node_id,

@@ -49,7 +49,10 @@ Each exception is still audited: an entry below records the release it was revie
 against and what changed, and a version bump requires a fresh review, not an edited
 version number.
 
-Eight exact first-party releases are exempt from the ordinary cool-off for this release:
+Six exact first-party releases carry explicit cool-off exemptions in this repository
+(two previously exempt first-party dependencies, `softschema==0.11.0` and
+`kpress==0.3.12`, have cleared the 14-day window and no longer carry `uv.toml` package
+exclusions, with their reviewed digests retained below for audit traceability):
 
 - `xflock==0.2.0`, adopted under the owner’s first-party cool-off exemption on
   2026-12-28 (upgraded from `0.1.1`). MIT license, `jlevy/xflock` source repository (tag
@@ -64,15 +67,7 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   distribution (`d9128b25c2b80e3095ec6f4f7c9f349b75650ac7ae7d1baf7f5623579ed2029e`) are
   non-yanked and match the GitHub Release `release-manifest.json`, verified commit
   signature, and `uv.lock`;
-- `softschema==0.11.0`, published on 2026-11-30 (outside the 14-day cool-off, retained
-  in the first-party inventory because `metabrowser==0.19.0` pins it exactly).
-  Reviewed against `0.9.1`: same MIT license, `jlevy/softschema` source repository,
-  Python `>=3.11,<4.0` floor, and five direct dependencies (`frontmatter-format>=0.5.1`,
-  `jsonschema>=4.20`, `pydantic>=2`, `ruamel-yaml!=0.19.0,>=0.18`, `strif>=3.1.0`). The
-  non-yanked wheel (`860c54b6f782ff1df3d210f4dc2abfc609401773626e7bc800454866cb64cf5f`)
-  and source distribution (`5fda1342884831093cd613a894212d00863c5d7b85d11094aa912a8`
-  verified in `uv.lock`) match PyPI and contain no install hooks;
-- `frontmatter-format==0.5.1`, adopted under the same owner exemption in the
+- `frontmatter-format==0.5.1`, adopted under the owner’s first-party exemption in the
   compatibility series required by Softschema 0.9.1+. Reviewed against `0.4.0`: same MIT
   license, `jlevy/frontmatter-format` source repository, Python `>=3.10,<4.0` floor, and
   sole `ruamel-yaml>=0.18.10` dependency, now excluding `0.19.0`. The lock keeps
@@ -96,17 +91,22 @@ Eight exact first-party releases are exempt from the ordinary cool-off for this 
   source distribution
   (`519aa4507de9e430a416ec89a2289fe2549212d00863c5d7b85d11094aa912a8`) are non-yanked
   and match PyPI and `uv.lock`. Relocking updated only `metabrowser`
-  (`0.9.1 -> 0.19.0`), `softschema` (`0.9.1 -> 0.11.0`), `kpress` (`0.3.5 -> 0.3.12`),
-  and added `pypdfium2==5.15.2` (clearing the global 14-day cool-off).
-  It advances the browser plugin SDK from `0.5` to `0.9`, a contract change: plugin
-  discovery refuses manifests targeting another SDK and loads cross-plugin providers via
-  declared `requires = [...]` and `mb.plugins.load(...)`, so this release was adopted
-  together with the Metaproc plugin migration that answers it;
-- `kpress==0.3.12`, published on 2026-11-30 (outside the 14-day cool-off), pinned
-  exactly by `metabrowser==0.19.0` and adopted with it rather than chosen separately.
-  Reviewed against `0.3.5`: same source repository and license, non-yanked wheel
-  (`53abe2d3f5045b9f9ddfd5df13e717b7538ad49122e60ec5f55b1bdb82f60399`) matching PyPI and
-  `uv.lock`, and no added runtime dependencies beyond the already-locked set;
+  (`0.9.1 -> 0.19.0`), `softschema` (`0.9.1 -> 0.11.0`, published 2026-11-30, outside
+  the 14-day cool-off; wheel
+  `860c54b6f782ff1df3d210f4dc2abfc609401773626e7bc800454866cb64cf5f`, sdist
+  `5fda1342884831093cd613a894212d17e6109fd65b61589f6edd81548bf45353`), `kpress`
+  (`0.3.5 -> 0.3.12`, published 2026-11-30, outside the 14-day cool-off; wheel
+  `53abe2d3f5045b9f9ddfd5df13e717b7538ad49122e60ec5f55b1bdb82f60399`, sdist
+  `8a180a359c78f51d2582f73f689d24eb32198c5d55c0639a39dc30f3a9dac2f2`), and added one
+  transitive dependency required by Metabrowser’s PDF preview: `pypdfium2==5.15.2`
+  (uploaded 2026-11-09, clearing the 14-day cool-off; publisher `pypdfium2-team`;
+  `BSD-3-Clause` / `Apache-2.0` license; zero transitive dependencies; 22 prebuilt
+  platform wheels bundling `libpdfium`, installed exclusively as wheels under
+  `no-build = true`, with every lockfile digest matching PyPI). It advances the browser
+  plugin SDK from `0.5` to `0.9`, a contract change: plugin discovery refuses manifests
+  targeting another SDK and loads cross-plugin providers via declared `requires = [...]`
+  and `mb.plugins.load(...)`, so this release was adopted together with the Metaproc
+  plugin migration that answers it;
 - `flowmark-rs==0.3.2`, used to format and verify Markdown.
   This first-party release was reviewed against `0.3.1`; its formatting output is
   unchanged, while its skill, publishing, and Markdown-parser configuration are more

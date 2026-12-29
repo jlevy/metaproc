@@ -157,7 +157,8 @@
   };
 
   function kindIconHtml(kind) {
-    var cls = "viz-kind-icon viz-kind-icon-" + kind;
+    var safeKind = escHtml(kind);
+    var cls = "viz-kind-icon viz-kind-icon-" + safeKind;
     var name = kind === "file" ? "dep" : kind;
     if (kind !== "source" && kind !== "artifact") {
       var reg = typeof window !== "undefined" ? window.MetabrowserIcons : null;
@@ -168,7 +169,7 @@
         }
       }
     }
-    var inner = LOCAL_KIND_ICONS[name];
+    var inner = Object.hasOwn(LOCAL_KIND_ICONS, name) ? LOCAL_KIND_ICONS[name] : "";
     if (!inner) {
       return "";
     }
@@ -263,7 +264,7 @@
       return null;
     }
     var trimmed = raw.trim();
-    if (!/^https?:\/\//i.test(trimmed)) {
+    if (!/^https?:\/\//i.test(trimmed) || /\{[^}]+\}/.test(trimmed)) {
       return null;
     }
     try {
@@ -293,7 +294,13 @@
   }
 
   function isRunRelative(p) {
-    return typeof p === "string" && p.length > 0 && p.indexOf("{{") === -1;
+    return (
+      typeof p === "string" &&
+      p.length > 0 &&
+      p !== "<external>" &&
+      p.charAt(0) !== "/" &&
+      p.indexOf("{{") === -1
+    );
   }
 
   // ── Compound-graph builder (pure; unit-testable) ───────────────
@@ -763,8 +770,9 @@
       for (var p = 1; p < edge.points.length; p++) {
         d += " L " + edge.points[p].x + " " + edge.points[p].y;
       }
-      var cls = "viz-edge viz-edge-" + (edge.kind || "needs");
-      if (edge.kind === "needs" && bridgedPairs[edge.source + "->" + edge.target]) {
+      var kind = edge.kind || "needs";
+      var cls = "viz-edge viz-edge-" + escHtml(kind);
+      if (kind === "needs" && bridgedPairs.has(edge.source + "->" + edge.target)) {
         cls += " viz-edge-needs-secondary";
       }
       paths.push('<path class="' + cls + '" d="' + d + '" />');
@@ -915,12 +923,7 @@
     if (step.mode) {
       chips.push(_chip("mode", step.mode));
     }
-    if (step.adapter?.type && step.mode === "agent") {
-      chips.push(_chip("adapter", step.adapter.type));
-      if (step.adapter.model) {
-        chips.push(_chip("model", step.adapter.model));
-      }
-    } else if (step.adapter?.type && step.mode !== "code" && step.mode !== "composite") {
+    if (step.adapter?.type && step.mode !== "code" && step.mode !== "composite") {
       chips.push(_chip("adapter", step.adapter.type));
       if (step.adapter.model) {
         chips.push(_chip("model", step.adapter.model));
@@ -970,7 +973,10 @@
     }
     var chips = [];
     if (src.source_kind) {
-      chips.push(_chip("source", SOURCE_KIND_LABELS[src.source_kind] || src.source_kind));
+      var kindLabel = Object.hasOwn(SOURCE_KIND_LABELS, src.source_kind)
+        ? SOURCE_KIND_LABELS[src.source_kind]
+        : src.source_kind;
+      chips.push(_chip("source", kindLabel));
     }
     if (src.cadence) {
       chips.push(_chip("type", src.cadence));
@@ -1308,7 +1314,11 @@
     var sourcePath = viz.header?.source_path || viz.root_process || "";
     var viewState = options.viewState || loadViewState(sourcePath);
     var expandedSet = new Set(viewState.expanded_nodes || []);
-    var planes = viewState.planes || { steps: true, sources: true, artifacts: true, files: false };
+    var planes = Object.assign(
+      { steps: true, sources: true, artifacts: true, files: false },
+      viewState.planes,
+    );
+    viewState.planes = planes;
 
     // Apply plane filter first — nodes hidden in the current plane drop out of
     // counts, dims measurement, and ELK layout all in one step.
@@ -1316,33 +1326,30 @@
 
     // Build lookup of step pairs already connected through an artifact node so
     // duplicate control-flow `needs` arrows render quietly in the background.
-    var bridgedPairs = {};
+    var bridgedPairs = new Set();
     if (planes.artifacts) {
-      var artProducers = {};
-      var artConsumers = {};
+      var artProducers = new Map();
+      var artConsumers = new Map();
       for (var ei0 = 0; ei0 < filteredViz.edges.length; ei0++) {
         var fe = filteredViz.edges[ei0];
         if (fe.kind === "produces") {
-          if (!artProducers[fe.target]) {
-            artProducers[fe.target] = [];
-          }
-          artProducers[fe.target].push(fe.source);
+          var pList = artProducers.get(fe.target) || [];
+          pList.push(fe.source);
+          artProducers.set(fe.target, pList);
         } else if (fe.kind === "consumes") {
-          if (!artConsumers[fe.target]) {
-            artConsumers[fe.target] = [];
-          }
-          artConsumers[fe.target].push(fe.source);
+          var cList = artConsumers.get(fe.target) || [];
+          cList.push(fe.source);
+          artConsumers.set(fe.target, cList);
         }
       }
-      for (var artId in artProducers) {
-        var prods = artProducers[artId] || [];
-        var cons = artConsumers[artId] || [];
+      artProducers.forEach((prods, artId) => {
+        var cons = artConsumers.get(artId) || [];
         for (var pi0 = 0; pi0 < prods.length; pi0++) {
           for (var ci0 = 0; ci0 < cons.length; ci0++) {
-            bridgedPairs[prods[pi0] + "->" + cons[ci0]] = true;
+            bridgedPairs.add(prods[pi0] + "->" + cons[ci0]);
           }
         }
-      }
+      });
     }
 
     var perNodeDims = options.perNodeDims || measureNodes(filteredViz);
@@ -2139,21 +2146,24 @@
   function _externalLink(raw, label) {
     var safe = safeExternalUrl(raw);
     if (!safe) {
-      return escHtml(raw || "—");
+      return raw ? "<code>" + escHtml(raw) + "</code>" : "—";
     }
     return (
       '<a href="' +
       escHtml(safe) +
       '" class="viz-panel-link" target="_blank" rel="noopener noreferrer">' +
-      escHtml(label || safe) +
+      escHtml(label || String(raw).trim()) +
       " ↗</a>"
     );
   }
 
   function _sourceIdentityRows(src) {
+    var kindLabel = Object.hasOwn(SOURCE_KIND_LABELS, src.source_kind)
+      ? SOURCE_KIND_LABELS[src.source_kind]
+      : src.source_kind;
     return [
       _row("id", escHtml(src.source_id)),
-      _row("kind", _chip("source", SOURCE_KIND_LABELS[src.source_kind] || src.source_kind)),
+      _row("kind", _chip("source", kindLabel)),
       _row("url", src.url ? _externalLink(src.url) : null),
       _row("docs", src.docs_url ? _externalLink(src.docs_url) : null),
       _row("cadence", src.cadence ? escHtml(src.cadence) : null),
@@ -2238,7 +2248,9 @@
     return parts.join("");
   }
 
-  function renderStepPanel(step, viz) {
+  function renderStepPanel(nodeOrStep, viz) {
+    var step = nodeOrStep?.step ? nodeOrStep.step : nodeOrStep;
+    var stepNodeId = nodeOrStep?.step ? nodeOrStep.id : step?.step_id || null;
     if (!step) {
       return "";
     }
@@ -2252,28 +2264,42 @@
         ),
       );
     }
-    if (step.sources?.length) {
-      var srcIndex = {};
-      if (viz?.nodes) {
-        for (var si = 0; si < viz.nodes.length; si++) {
-          var sn = viz.nodes[si];
-          if (sn.kind === "source" && sn.source) {
-            srcIndex[sn.source.source_id] = sn.source;
-          }
+    // Resolve ingested sources via scoped `sources` edges first so composite
+    // sub-processes with overlapping source_ids never bleed into root steps.
+    var resolvedSources = [];
+    var sourceNodeById = new Map();
+    if (viz?.nodes) {
+      for (var si = 0; si < viz.nodes.length; si++) {
+        var sn = viz.nodes[si];
+        if (sn.kind === "source" && sn.source) {
+          sourceNodeById.set(sn.id, sn.source);
         }
       }
-      var srcItems = step.sources
-        .map((sid) => {
-          var s = srcIndex[sid];
-          if (!s) {
-            return "<li><code>" + escHtml(sid) + "</code></li>";
-          }
+    }
+    if (stepNodeId && viz?.edges) {
+      for (var sei = 0; sei < viz.edges.length; sei++) {
+        var se = viz.edges[sei];
+        if (se.kind === "sources" && se.target === stepNodeId && sourceNodeById.has(se.source)) {
+          resolvedSources.push(sourceNodeById.get(se.source));
+        }
+      }
+    }
+    if (resolvedSources.length) {
+      var srcItems = resolvedSources
+        .map((s) => {
           var link = s.url ? " — " + _externalLink(s.url, formatHostSnippet(s.url)) : "";
           return "<li><strong>" + escHtml(s.label) + "</strong>" + link + "</li>";
         })
         .join("");
       parts.push(
         _section("Data Sources Ingested", '<ul class="viz-panel-list">' + srcItems + "</ul>"),
+      );
+    } else if (step.sources?.length) {
+      var fallbackItems = step.sources
+        .map((sid) => "<li><code>" + escHtml(sid) + "</code></li>")
+        .join("");
+      parts.push(
+        _section("Data Sources Ingested", '<ul class="viz-panel-list">' + fallbackItems + "</ul>"),
       );
     }
     if (step.adapter) {
@@ -2602,7 +2628,7 @@
     var title = node.label;
     var body = "";
     if (node.kind === "step") {
-      body = renderStepPanel(node.step, viz);
+      body = renderStepPanel(node, viz);
     } else if (node.kind === "dep") {
       body = renderDepPanel(node.dep);
     } else if (node.kind === "source") {
@@ -2629,6 +2655,34 @@
     );
   }
 
+  function _resolveTaskStepNodeId(taskKey, stepNodeIds) {
+    var stepId = taskKey?.step_id || "step";
+    var scopePath = Array.isArray(taskKey?.scope_path) ? taskKey.scope_path : [];
+    if (!scopePath.length) {
+      return stepId;
+    }
+    // Walk scope_path retaining only segments that resolve to composite step nodes
+    // in viz.nodes (skipping interleaved fan-out item_key segments).
+    var prefix = "";
+    for (var i = 0; i < scopePath.length; i++) {
+      var seg = scopePath[i];
+      if (typeof seg !== "string" || !seg) {
+        continue;
+      }
+      var candidate = prefix ? prefix + "::" + seg : seg;
+      if (stepNodeIds.has(candidate)) {
+        prefix = candidate;
+      }
+    }
+    var qualified = prefix ? prefix + "::" + stepId : stepId;
+    if (stepNodeIds.has(qualified)) {
+      return qualified;
+    }
+    // Fallback when viz.nodes wasn't populated (e.g. minimal test fixture): join
+    // scope_path segments so distinct sub-processes never collapse onto bare stepId.
+    return prefix ? qualified : scopePath.concat([stepId]).join("::");
+  }
+
   // Synchronized operational execution timeline strip (rendered automatically when
   // a run_dir's task_projection carries timestamps; clicking any bar highlights the
   // corresponding topology step in the DAG above).
@@ -2637,46 +2691,73 @@
     if (!Array.isArray(tasks) || tasks.length === 0) {
       return null;
     }
+    var stepNodeIds = new Set();
+    if (Array.isArray(viz?.nodes)) {
+      for (var ni = 0; ni < viz.nodes.length; ni++) {
+        if (viz.nodes[ni].kind === "step") {
+          stepNodeIds.add(viz.nodes[ni].id);
+        }
+      }
+    }
+    var fallbackNowMs = viz?.progress?.generated_at
+      ? Date.parse(viz.progress.generated_at)
+      : Date.now();
+    if (!Number.isFinite(fallbackNowMs)) {
+      fallbackNowMs = Date.now();
+    }
     var spans = [];
     var minMs = Infinity;
     var maxMs = -Infinity;
     for (var i = 0; i < tasks.length; i++) {
       var t = tasks[i];
       var sMs = t.started_at ? Date.parse(t.started_at) : NaN;
-      var eMs = t.completed_at ? Date.parse(t.completed_at) : NaN;
+      var isRunning = t.state === "running" && !t.completed_at;
+      var eMs = t.completed_at
+        ? Date.parse(t.completed_at)
+        : isRunning
+          ? Math.max(sMs, fallbackNowMs)
+          : NaN;
       if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs < sMs) {
         continue;
       }
-      var stepId = t.key?.step_id || "step";
+      var stepId = _resolveTaskStepNodeId(t.key, stepNodeIds);
       if (sMs < minMs) {
         minMs = sMs;
       }
       if (eMs > maxMs) {
         maxMs = eMs;
       }
-      spans.push({ stepId: stepId, state: t.state || "completed", start: sMs, end: eMs });
+      spans.push({
+        stepId: stepId,
+        state: t.state || "completed",
+        start: sMs,
+        end: eMs,
+        running: isRunning,
+      });
     }
-    if (!spans.length || maxMs <= minMs) {
+    if (!spans.length) {
       return null;
     }
-    var byStep = {};
+    var byStep = new Map();
     var order = [];
     for (var j = 0; j < spans.length; j++) {
       var sp = spans[j];
       if (!sp) {
         continue;
       }
-      if (!byStep[sp.stepId]) {
-        byStep[sp.stepId] = {
+      var g = byStep.get(sp.stepId);
+      if (!g) {
+        g = {
           stepId: sp.stepId,
           start: sp.start,
           end: sp.end,
           count: 0,
           failed: 0,
+          running: 0,
         };
+        byStep.set(sp.stepId, g);
         order.push(sp.stepId);
       }
-      var g = byStep[sp.stepId];
       if (sp.start < g.start) {
         g.start = sp.start;
       }
@@ -2687,50 +2768,65 @@
       if (sp.state === "failed") {
         g.failed += 1;
       }
+      if (sp.running) {
+        g.running += 1;
+      }
     }
-    var totalSpan = maxMs - minMs;
+    var rawSpan = Math.max(0, maxMs - minMs);
+    var totalSpan = Math.max(1, rawSpan);
     var wrap = document.createElement("div");
     wrap.className = "viz-timeline";
     var rowsHtml = order
       .map((sid) => {
-        var g = byStep[sid];
-        var leftPct = (((g.start - minMs) / totalSpan) * 100).toFixed(2);
-        var widthPct = Math.max(1.2, ((g.end - g.start) / totalSpan) * 100).toFixed(2);
+        var g = byStep.get(sid);
+        var widthNum =
+          rawSpan === 0 ? 100 : Math.min(100, Math.max(1.2, ((g.end - g.start) / totalSpan) * 100));
+        var leftNum =
+          rawSpan === 0
+            ? 0
+            : Math.min(100 - widthNum, Math.max(0, ((g.start - minMs) / totalSpan) * 100));
         var durS = Math.round((g.end - g.start) / 1000);
         var meta =
           (g.count > 1 ? g.count + " items · " : "") +
           durS +
           "s" +
-          (g.failed > 0 ? " · " + g.failed + " failed" : "");
-        var barClass = g.failed > 0 ? "viz-timeline-bar is-failed" : "viz-timeline-bar";
+          (g.failed > 0 ? " · " + g.failed + " failed" : "") +
+          (g.running > 0 ? " · " + g.running + " running" : "");
+        var barClass =
+          g.failed > 0
+            ? "viz-timeline-bar is-failed"
+            : g.running > 0
+              ? "viz-timeline-bar is-running"
+              : "viz-timeline-bar";
         return (
-          '<div class="viz-timeline-row" data-step-id="' +
+          '<button type="button" class="viz-timeline-row" data-step-id="' +
           escHtml(sid) +
           '">' +
           '<span class="viz-timeline-label">' +
           escHtml(sid) +
           "</span>" +
-          '<div class="viz-timeline-track"><div class="' +
+          '<span class="viz-timeline-track"><span class="' +
           barClass +
           '" style="left:' +
-          leftPct +
+          leftNum.toFixed(2) +
           "%;width:" +
-          widthPct +
-          '%"></div></div>' +
+          widthNum.toFixed(2) +
+          '%"></span></span>' +
           '<span class="viz-timeline-meta">' +
           escHtml(meta) +
           "</span>" +
-          "</div>"
+          "</button>"
         );
       })
       .join("");
-    var startIso = new Date(minMs).toISOString().replace("T", " ").slice(0, 19) + "Z";
-    var endIso = new Date(maxMs).toISOString().replace("T", " ").slice(11, 19) + "Z";
+    var startFull = new Date(minMs).toISOString().replace("T", " ").slice(0, 19) + "Z";
+    var endFull = new Date(maxMs).toISOString().replace("T", " ").slice(0, 19) + "Z";
+    var endDisplay = startFull.slice(0, 10) === endFull.slice(0, 10) ? endFull.slice(11) : endFull;
     wrap.innerHTML =
       '<div class="viz-timeline-head">Execution Timeline (Wall-Clock Overlay · ' +
-      escHtml(startIso + " → " + endIso) +
+      escHtml(startFull + " → " + endDisplay) +
       " · " +
-      Math.round(totalSpan / 1000) +
+      Math.round(rawSpan / 1000) +
       "s total)</div>" +
       rowsHtml;
     wrap.addEventListener("click", (ev) => {
@@ -2871,6 +2967,9 @@
     saveViewState: saveViewState,
     renderCardBody: renderCardBody,
     renderSidePanel: renderSidePanel,
+    buildTimelinePanel: _timelinePanel,
+    safeExternalUrl: safeExternalUrl,
+    isRunRelative: isRunRelative,
     VIZ_ELK_OPTIONS: VIZ_ELK_OPTIONS,
     VIZ_ELK_NODE_OPTIONS: VIZ_ELK_NODE_OPTIONS,
     DEFAULT_NODE_DIMS: DEFAULT_NODE_DIMS,

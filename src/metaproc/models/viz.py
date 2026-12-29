@@ -27,6 +27,7 @@ from metaproc.models.authored import (
     ParseConfig,
     RepeatPolicy,
     RetryPolicy,
+    SourceKind,
     StepSpend,
 )
 
@@ -142,7 +143,7 @@ class StepDetails(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
 
-    schema_: str = Field(default="metaproc:StepDetails/0.2", alias="schema")
+    schema_: str = Field(default="metaproc:StepDetails/0.3", alias="schema")
 
     step_id: str
     mode: Literal["code", "agent", "composite", "manual"]
@@ -212,7 +213,7 @@ class SourceDetails(BaseModel):
 
     source_id: str
     label: str
-    source_kind: Literal["api", "web", "tool", "catalog", "store", "benchmark", "dataset"] = "api"
+    source_kind: SourceKind = "api"
     url: str | None = None
     docs_url: str | None = None
     endpoints: list[str] = Field(default_factory=list)
@@ -412,7 +413,7 @@ class VizNode(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
 
-    schema_: str = Field(default="metaproc:VizNode/0.1", alias="schema")
+    schema_: str = Field(default="metaproc:VizNode/0.2", alias="schema")
 
     id: str
     kind: Literal["step", "dep", "process", "file", "source", "artifact"]
@@ -437,7 +438,7 @@ class VizEdge(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
 
-    schema_: str = Field(default="metaproc:VizEdge/0.2", alias="schema")
+    schema_: str = Field(default="metaproc:VizEdge/0.3", alias="schema")
 
     source: str
     target: str
@@ -455,7 +456,7 @@ class VizModel(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
 
-    schema_: str = Field(default="metaproc:VizModel/0.4", alias="schema")
+    schema_: str = Field(default="metaproc:VizModel/0.5", alias="schema")
 
     root_process: str
     header: ProcessHeader

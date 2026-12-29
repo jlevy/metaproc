@@ -1290,8 +1290,11 @@ var visualLoadedForPath = null;
 function _currentRunDirQuery() {
   try {
     var navQuery = mb.navigation?.current?.()?.query || null;
-    if (navQuery?.run_dir) {
-      return navQuery.run_dir;
+    if (typeof navQuery === "string" && navQuery) {
+      var parsed = new URLSearchParams(navQuery).get("run_dir");
+      if (parsed) {
+        return parsed;
+      }
     }
   } catch (_e) {
     /* ignore when navigation route is unavailable (e.g. headless DOM tests) */
@@ -1319,11 +1322,15 @@ async function loadVisual(container, path, isCurrent) {
 }
 
 function _safeHttpUrl(raw) {
+  var shared = window.MetaprocViz?.safeExternalUrl;
+  if (typeof shared === "function") {
+    return shared(raw);
+  }
   if (typeof raw !== "string") {
     return null;
   }
   var trimmed = raw.trim();
-  if (!/^https?:\/\//i.test(trimmed)) {
+  if (!/^https?:\/\//i.test(trimmed) || /\{[^}]+\}/.test(trimmed)) {
     return null;
   }
   try {
@@ -1336,9 +1343,6 @@ function _safeHttpUrl(raw) {
 
 function _dfLink(raw) {
   var trimmed = typeof raw === "string" ? raw.trim() : "";
-  if (!trimmed || /\{[^}]+\}/.test(trimmed)) {
-    return "<code>" + esc(trimmed || "—") + "</code>";
-  }
   var safe = _safeHttpUrl(trimmed);
   if (!safe) {
     return "<code>" + esc(trimmed || "—") + "</code>";
@@ -1369,57 +1373,98 @@ async function loadDataFlow(container, path, isCurrent) {
   }
 }
 
+function _scopePrefix(nodeId) {
+  if (typeof nodeId !== "string") {
+    return "";
+  }
+  var idx = nodeId.lastIndexOf("::");
+  return idx >= 0 ? nodeId.slice(0, idx) : "";
+}
+
+function _qualifyStepLabel(nodeId, bareStep) {
+  var prefix = _scopePrefix(nodeId);
+  return prefix ? prefix + "::" + bareStep : bareStep;
+}
+
 function renderDataFlowPayload(container, payload) {
   var viz = payload.viz || payload;
   var header = viz.header || {};
   var nodes = viz.nodes || [];
   var edges = viz.edges || [];
+  var warnings = payload.validation_warnings || [];
 
-  var sources = nodes.filter((n) => n.kind === "source" && n.source).map((n) => n.source);
+  var sourceNodes = nodes.filter((n) => n.kind === "source" && n.source);
   var steps = nodes.filter((n) => n.kind === "step" && n.step);
-  var artifacts = nodes.filter((n) => n.kind === "artifact" && n.artifact).map((n) => n.artifact);
+  var artifactNodes = nodes.filter((n) => n.kind === "artifact" && n.artifact);
   var joinHubs = steps.filter((n) => n.step.fan_in_count >= 2 || !!n.step.combines);
-  var publicOutputs = artifacts.filter((a) => a.is_public_output);
+  var publicOutputs = artifactNodes.filter((n) => n.artifact.is_public_output);
 
-  var sourceById = {};
-  for (var si = 0; si < sources.length; si++) {
-    sourceById[sources[si].source_id] = sources[si];
+  // Key every lookup Map by qualified VizNode.id (never plain {} or bare source_id)
+  // so composite child sub-processes never overwrite root metadata and authored IDs
+  // such as "__proto__" or "toString" never collide with Object.prototype.
+  var sourceByNodeId = new Map();
+  for (var si = 0; si < sourceNodes.length; si++) {
+    sourceByNodeId.set(sourceNodes[si].id, sourceNodes[si].source);
   }
-  var artByNodeId = {};
-  for (var ai = 0; ai < nodes.length; ai++) {
-    if (nodes[ai].kind === "artifact" && nodes[ai].artifact) {
-      artByNodeId[nodes[ai].id] = nodes[ai].artifact;
-    }
+  var artByNodeId = new Map();
+  for (var ai = 0; ai < artifactNodes.length; ai++) {
+    artByNodeId.set(artifactNodes[ai].id, artifactNodes[ai]);
   }
-  var stepIncomingArts = {};
-  var stepOutgoingArts = {};
+  var stepIncomingSources = new Map();
+  var sourceConsumersByNodeId = new Map();
+  var stepIncomingArts = new Map();
+  var stepOutgoingArts = new Map();
+  var artProducerNodeById = new Map();
+  var artConsumerNodesById = new Map();
   for (var ei = 0; ei < edges.length; ei++) {
     var e = edges[ei];
-    if (e.kind === "consumes" && artByNodeId[e.target]) {
-      if (!stepIncomingArts[e.source]) {
-        stepIncomingArts[e.source] = [];
-      }
-      stepIncomingArts[e.source].push({
-        art: artByNodeId[e.target],
+    if (e.kind === "sources" && sourceByNodeId.has(e.source)) {
+      var inSrcs = stepIncomingSources.get(e.target) || [];
+      inSrcs.push(sourceByNodeId.get(e.source));
+      stepIncomingSources.set(e.target, inSrcs);
+      var sc = sourceConsumersByNodeId.get(e.source) || [];
+      sc.push(e.target);
+      sourceConsumersByNodeId.set(e.source, sc);
+    } else if (e.kind === "consumes" && artByNodeId.has(e.target)) {
+      var artNode = artByNodeId.get(e.target);
+      var inList = stepIncomingArts.get(e.source) || [];
+      inList.push({
+        artNode: artNode,
+        art: artNode.artifact,
         label: e.label,
       });
-    } else if (e.kind === "produces" && artByNodeId[e.target]) {
-      if (!stepOutgoingArts[e.source]) {
-        stepOutgoingArts[e.source] = [];
-      }
-      stepOutgoingArts[e.source].push(artByNodeId[e.target]);
+      stepIncomingArts.set(e.source, inList);
+      var ac = artConsumerNodesById.get(e.target) || [];
+      ac.push(e.source);
+      artConsumerNodesById.set(e.target, ac);
+    } else if (e.kind === "produces" && artByNodeId.has(e.target)) {
+      var prodArtNode = artByNodeId.get(e.target);
+      var outList = stepOutgoingArts.get(e.source) || [];
+      outList.push(prodArtNode.artifact);
+      stepOutgoingArts.set(e.source, outList);
+      artProducerNodeById.set(e.target, e.source);
     }
   }
 
-  var sourceRows = sources
-    .map((s) => {
-      var epHtml = s.endpoints?.length
-        ? '<ul class="dataflow-code-list">' +
-          s.endpoints.map((ep) => "<li>" + _dfLink(ep) + "</li>").join("") +
-          "</ul>"
-        : s.url
-          ? _dfLink(s.url)
-          : "—";
+  var sourceRows = sourceNodes
+    .map((sn) => {
+      var s = sn.source;
+      var scopePrefix = _scopePrefix(sn.id);
+      var endpointParts = [];
+      if (s.url) {
+        endpointParts.push("<div>" + _dfLink(s.url) + "</div>");
+      }
+      if (s.docs_url && s.docs_url !== s.url) {
+        endpointParts.push("<div>docs: " + _dfLink(s.docs_url) + "</div>");
+      }
+      if (s.endpoints?.length) {
+        endpointParts.push(
+          '<ul class="dataflow-code-list">' +
+            s.endpoints.map((ep) => "<li>" + _dfLink(ep) + "</li>").join("") +
+            "</ul>",
+        );
+      }
+      var locationHtml = endpointParts.length ? endpointParts.join("") : "—";
       var fieldsHtml = s.fields?.length
         ? '<ul class="dataflow-code-list">' +
           s.fields.map((f) => "<li>" + esc(f) + "</li>").join("") +
@@ -1427,6 +1472,7 @@ function renderDataFlowPayload(container, payload) {
         : "—";
       var pills = [
         '<span class="viz-chip viz-chip-source">' + esc(s.source_kind || "api") + "</span>",
+        scopePrefix ? '<span class="viz-chip viz-chip-mode">' + esc(scopePrefix) + "</span>" : "",
         s.cadence ? '<span class="viz-chip viz-chip-type">' + esc(s.cadence) + "</span>" : "",
         s.evidence_class
           ? '<span class="viz-chip viz-chip-role">' + esc(s.evidence_class) + "</span>"
@@ -1434,9 +1480,13 @@ function renderDataFlowPayload(container, payload) {
       ]
         .filter(Boolean)
         .join("");
-      var consumersHtml = s.consumers?.length
+      var edgeConsumers = sourceConsumersByNodeId.get(sn.id) || [];
+      var consumerLabels = edgeConsumers.length
+        ? edgeConsumers
+        : (s.consumers || []).map((c) => _qualifyStepLabel(sn.id, c));
+      var consumersHtml = consumerLabels.length
         ? '<div class="dataflow-pills">' +
-          s.consumers
+          consumerLabels
             .map((c) => '<span class="viz-chip viz-chip-mode">' + esc(c) + "</span>")
             .join("") +
           "</div>"
@@ -1451,8 +1501,7 @@ function renderDataFlowPayload(container, payload) {
         (s.description ? '<div class="dataflow-desc">' + esc(s.description) + "</div>" : "") +
         "</td>" +
         "<td>" +
-        (s.url ? _dfLink(s.url) + "<br>" : "") +
-        epHtml +
+        locationHtml +
         "</td>" +
         "<td>" +
         fieldsHtml +
@@ -1469,18 +1518,22 @@ function renderDataFlowPayload(container, payload) {
     .map((n) => {
       var st = n.step;
       var isHub = st.fan_in_count >= 2 || !!st.combines;
-      var inSources = (st.sources || []).map((sid) => {
-        var s = sourceById[sid];
-        return '<span class="viz-chip viz-chip-source">' + esc(s ? s.label : sid) + "</span>";
-      });
-      var inArts = (stepIncomingArts[n.id] || []).map(
+      var edgeSources = stepIncomingSources.get(n.id) || [];
+      var inSources = edgeSources.length
+        ? edgeSources.map(
+            (s) => '<span class="viz-chip viz-chip-source">' + esc(s.label) + "</span>",
+          )
+        : (st.sources || []).map(
+            (sid) => '<span class="viz-chip viz-chip-source">' + esc(sid) + "</span>",
+          );
+      var inArts = (stepIncomingArts.get(n.id) || []).map(
         (x) =>
           '<span class="viz-chip viz-chip-contract">' +
-          esc(x.art.produced_by + "." + x.art.artifact_name) +
+          esc(_qualifyStepLabel(x.artNode.id, x.art.produced_by) + "." + x.art.artifact_name) +
           (x.label ? " (" + esc(x.label) + ")" : "") +
           "</span>",
       );
-      var outArts = (stepOutgoingArts[n.id] || []).map(
+      var outArts = (stepOutgoingArts.get(n.id) || []).map(
         (a) =>
           '<span class="viz-chip ' +
           (a.is_public_output ? "viz-chip-public" : "viz-chip-type") +
@@ -1529,9 +1582,15 @@ function renderDataFlowPayload(container, payload) {
     })
     .join("");
 
-  var artifactRows = artifacts
-    .map(
-      (a) =>
+  var artifactRows = artifactNodes
+    .map((an) => {
+      var a = an.artifact;
+      var producerLabel = artProducerNodeById.get(an.id) || _qualifyStepLabel(an.id, a.produced_by);
+      var edgeConsumers = artConsumerNodesById.get(an.id) || [];
+      var consumerLabels = edgeConsumers.length
+        ? edgeConsumers
+        : (a.consumers || []).map((c) => _qualifyStepLabel(an.id, c));
+      return (
         "<tr>" +
         '<td><div class="dataflow-name">' +
         esc(a.artifact_name) +
@@ -1541,14 +1600,19 @@ function renderDataFlowPayload(container, payload) {
             esc(a.public_output_name || a.artifact_name) +
             "</span>"
           : "") +
+        (a.collect_from
+          ? '<span class="viz-chip viz-chip-fan" style="margin-top:3px">collect (' +
+            esc(a.require || "succeeded") +
+            ")</span>"
+          : "") +
         (a.description ? '<div class="dataflow-desc">' + esc(a.description) + "</div>" : "") +
         "</td>" +
         "<td><code>" +
-        esc(a.produced_by) +
+        esc(producerLabel) +
         "</code></td>" +
         "<td>" +
-        (a.consumers.length
-          ? a.consumers.map((c) => "<code>" + esc(c) + "</code>").join(", ")
+        (consumerLabels.length
+          ? consumerLabels.map((c) => "<code>" + esc(c) + "</code>").join(", ")
           : a.is_public_output
             ? "<em>published output</em>"
             : "<em>sub-process / terminal</em>") +
@@ -1561,12 +1625,25 @@ function renderDataFlowPayload(container, payload) {
         "<td><code>" +
         esc(a.path || "—") +
         "</code></td>" +
-        "</tr>",
-    )
+        "</tr>"
+      );
+    })
     .join("");
+
+  var warningsHtml = warnings.length
+    ? '<div class="viz-warning-banner" role="alert"><div class="viz-warning-content">' +
+      '<div class="viz-warning-title">Rendered with validation warnings (' +
+      warnings.length +
+      ")</div>" +
+      warnings
+        .map((w) => '<pre class="viz-warning-detail">' + esc(warningText(w)) + "</pre>")
+        .join("") +
+      "</div></div>"
+    : "";
 
   container.innerHTML =
     '<div class="mb-plugin-metaproc dataflow-view">' +
+    warningsHtml +
     '<div class="dataflow-header"><div>' +
     '<h2 class="dataflow-title">' +
     esc(header.name || "Process") +
@@ -1575,7 +1652,7 @@ function renderDataFlowPayload(container, payload) {
     "</div></div>" +
     '<div class="dataflow-summary-strip">' +
     '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
-    sources.length +
+    sourceNodes.length +
     '</div><div class="dataflow-kpi-label">Data Sources &amp; Websites</div></div>' +
     '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
     steps.length +
@@ -1584,7 +1661,7 @@ function renderDataFlowPayload(container, payload) {
     joinHubs.length +
     '</div><div class="dataflow-kpi-label">Merge / Join Hubs</div></div>' +
     '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
-    artifacts.length +
+    artifactNodes.length +
     '</div><div class="dataflow-kpi-label">Flowing Artifacts</div></div>' +
     '<div class="dataflow-kpi"><div class="dataflow-kpi-val">' +
     publicOutputs.length +
@@ -2212,6 +2289,7 @@ window.MetaprocDomainViews = {
   attachVisualResources: attachVisualResources,
   clearPluginDataRequests: clearPluginDataRequests,
   copyResourceTableAs: copyResourceTableAs,
+  currentRunDirQuery: _currentRunDirQuery,
   detachVisualResources: detachVisualResources,
   disposeCharts: disposeCharts,
   loadCharts: loadCharts,

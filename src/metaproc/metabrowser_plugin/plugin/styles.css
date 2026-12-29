@@ -170,8 +170,9 @@
   margin-top: 5px;
   padding: 5px 8px;
   border-radius: 3px;
-  border: 1px solid var(--viz-chip-fan-border, var(--viz-border-strong));
-  background: var(--viz-chip-fan-bg, var(--viz-surface-raised));
+  border: 1px solid var(--viz-border, var(--border));
+  border-left: 3px solid var(--viz-chip-fan-border, var(--viz-border-strong));
+  background: var(--viz-surface-raised, var(--bg));
   color: var(--viz-text, var(--text));
   font-size: 11px;
 }

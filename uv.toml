@@ -11,10 +11,7 @@ flowmark-rs = "2026-07-16T00:00:00Z"
 # frontmatter-format 0.5.1 is an audited first-party patch. It preserves guarded
 # readers and adds unique atomic writes, mode preservation and scalar escaping.
 frontmatter-format = "2026-10-26T06:27:00Z"
-kpress = "2026-12-01T00:00:00Z"
 # metabrowser 0.19.0 is an audited first-party release advancing Plugin SDK to 0.9.
 metabrowser = "2026-12-28T05:15:00Z"
-# softschema 0.11.0 is an audited first-party release pinned by metabrowser 0.19.0.
-softschema = "2026-12-01T00:00:00Z"
 # xflock 0.2.0 is an audited first-party cross-platform directory-locking release.
 xflock = "2026-12-28T15:08:00Z"
