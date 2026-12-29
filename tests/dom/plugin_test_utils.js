@@ -77,6 +77,18 @@ async function evaluateModule(filepath, label, context, pluginRoot = path.dirnam
       initializeImportMeta(meta) {
         meta.url = `file://${absolutePath}`;
       },
+      async importModuleDynamically(specifier) {
+        if (!specifier.startsWith(".")) {
+          throw new Error(`${label}: unexpected dynamic import ${specifier}`);
+        }
+        const target = path.resolve(path.dirname(absolutePath), specifier);
+        return evaluateModule(
+          resolveContainedPath(realPluginRoot, target, `${label} (${specifier})`),
+          `${label} (${specifier})`,
+          context,
+          realPluginRoot,
+        );
+      },
     });
     cache.set(absolutePath, module);
     return module;
@@ -91,6 +103,7 @@ async function evaluateModule(filepath, label, context, pluginRoot = path.dirnam
     return moduleFor(resolveContainedPath(realPluginRoot, target, `${label} (${specifier})`));
   });
   await entry.evaluate();
+  return entry;
 }
 
 /**
@@ -108,7 +121,7 @@ async function loadPluginScripts(pluginRoot, extraScripts, load, label, context)
   }
   const indexLabel = `${label}/index.js`;
   const indexPath = resolveContainedPath(realPluginRoot, "index.js", indexLabel);
-  if (context && isEsm(fs.readFileSync(indexPath, "utf-8"))) {
+  if (context && (isEsm(fs.readFileSync(indexPath, "utf-8")) || label.startsWith("builtin/"))) {
     await evaluateModule(indexPath, indexLabel, context, realPluginRoot);
     return;
   }
@@ -139,6 +152,7 @@ const SHELL_SCRIPTS = [
   "navigation.js",
   "source-append.js",
   "plugin-sdk.js",
+  "plugin-sdk-views.js",
   "perf.js",
   "filter-state.js",
   "filter-controls.js",
@@ -164,6 +178,10 @@ function shellScriptPath(metabrowserRoot, name) {
 const ON_DEMAND_BUNDLES = {
   mustache: [{ file: "vendor/mustache.min.js", provides: "Mustache" }],
   "sdk-views": [{ file: "plugin-sdk-views.js", provides: "MetabrowserSourceLineAnchors" }],
+  "structured-tree": [
+    { file: "structured-preview.js", provides: "__structuredPreview" },
+    { file: "structured-tree.js", provides: "__structuredTree" },
+  ],
 };
 
 /**
@@ -187,20 +205,33 @@ function installAssetBundles(sandbox, metabrowserRoot, load) {
   sandbox.CustomEvent ??= CustomEvent;
   sandbox.dispatchEvent ??= () => true;
   const document = sandbox.document;
+  document.baseURI ??= "http://localhost/";
   const createElement = document.createElement;
-  document.createElement = (tag, ...rest) =>
-    tag === "script" ? { tagName: "SCRIPT", remove() {} } : createElement(tag, ...rest);
+  document.createElement = (tag, ...rest) => {
+    const lower = String(tag || "").toLowerCase();
+    if (lower === "script") {
+      return { tagName: "SCRIPT", remove() {} };
+    }
+    if (lower === "link") {
+      return { tagName: "LINK", rel: "", href: "", setAttribute() {}, remove() {} };
+    }
+    return createElement(tag, ...rest);
+  };
   document.head = {
     ...document.head,
-    appendChild(script) {
+    appendChild(el) {
+      if (el?.tagName === "LINK") {
+        setTimeout(() => el.onload?.(), 0);
+        return;
+      }
       setTimeout(() => {
         try {
-          load(script.src, path.basename(script.src));
+          load(el.src, path.basename(el.src));
         } catch {
-          script.onerror?.();
+          el.onerror?.();
           return;
         }
-        script.onload?.();
+        el.onload?.();
       }, 0);
     },
   };
@@ -214,8 +245,33 @@ function loadShell(metabrowserRoot, load, sandbox) {
   if (sandbox) {
     installAssetBundles(sandbox, metabrowserRoot, load);
   }
+  const staticRoot = path.join(metabrowserRoot, "static");
+  const realStaticRoot = fs.realpathSync(staticRoot);
+  const dynamicModules = new Map();
+  const importStaticModule = async (specifier) => {
+    if (!specifier.startsWith(".")) {
+      throw new Error(`shell dynamic import: unexpected bare specifier ${specifier}`);
+    }
+    const resolved = resolveContainedPath(realStaticRoot, specifier, `static/${specifier}`);
+    if (!dynamicModules.has(resolved)) {
+      dynamicModules.set(
+        resolved,
+        evaluateModule(resolved, `static/${specifier}`, sandbox, realStaticRoot),
+      );
+    }
+    return dynamicModules.get(resolved);
+  };
   for (const name of SHELL_SCRIPTS) {
-    load(shellScriptPath(metabrowserRoot, name), name);
+    const filepath = shellScriptPath(metabrowserRoot, name);
+    if (sandbox && (name === "plugin-sdk.js" || name === "plugin-sdk-views.js")) {
+      const src = fs.readFileSync(filepath, "utf-8");
+      vm.runInContext(src, sandbox, {
+        filename: name,
+        importModuleDynamically: importStaticModule,
+      });
+    } else {
+      load(filepath, name);
+    }
   }
 }
 

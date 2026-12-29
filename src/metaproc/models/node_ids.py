@@ -47,6 +47,18 @@ def dep_node_id(subgraph_key: str, dep_name: str) -> str:
     return f"{prefix}dep:{dep_name}"
 
 
+def source_node_id(subgraph_key: str, source_id: str) -> str:
+    """Return the qualified id for a data-source node under ``subgraph_key``."""
+    prefix = "" if subgraph_key == ROOT_SUBGRAPH_KEY else f"{subgraph_key}::"
+    return f"{prefix}src:{source_id}"
+
+
+def artifact_node_id(subgraph_key: str, step_id: str, artifact_name: str) -> str:
+    """Return the qualified id for a step-produced artifact node under ``subgraph_key``."""
+    prefix = "" if subgraph_key == ROOT_SUBGRAPH_KEY else f"{subgraph_key}::"
+    return f"{prefix}art:{step_id}.{artifact_name}"
+
+
 def child_subgraph_key(parent_key: str, step_id: str) -> str:
     """Return the subgraph key of a composite step's nested process."""
     return step_id if parent_key == ROOT_SUBGRAPH_KEY else f"{parent_key}::{step_id}"

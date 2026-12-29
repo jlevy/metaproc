@@ -56,6 +56,8 @@
   var DEFAULT_NODE_DIMS = {
     step: { width: 240, height: 86 },
     dep: { width: 200, height: 56 },
+    source: { width: 228, height: 74 },
+    artifact: { width: 198, height: 56 },
     process: { width: 280, height: 88 }, // container; ELK expands to fit children
     process_collapsed: { width: 260, height: 52 },
     file: { width: 160, height: 36 },
@@ -78,12 +80,14 @@
         return _defaultViewState();
       }
       var parsed = JSON.parse(raw);
+      var defaults = _defaultViewState();
+      var savedPlanes =
+        parsed.planes && typeof parsed.planes === "object"
+          ? Object.assign({}, defaults.planes, parsed.planes)
+          : defaults.planes;
       return {
         expanded_nodes: Array.isArray(parsed.expanded_nodes) ? parsed.expanded_nodes : [],
-        planes:
-          parsed.planes && typeof parsed.planes === "object"
-            ? parsed.planes
-            : _defaultViewState().planes,
+        planes: savedPlanes,
         focused_node: typeof parsed.focused_node === "string" ? parsed.focused_node : null,
         zoom: typeof parsed.zoom === "number" && parsed.zoom > 0 ? parsed.zoom : null,
         scroll_x: typeof parsed.scroll_x === "number" ? parsed.scroll_x : 0,
@@ -108,7 +112,7 @@
   function _defaultViewState() {
     return {
       expanded_nodes: [],
-      planes: { steps: true, artifacts: false, files: false },
+      planes: { steps: true, sources: true, artifacts: true, files: false },
       focused_node: null,
       zoom: null, // null → fit-to-width on first load; a number means preserve
       scroll_x: 0,
@@ -130,16 +134,52 @@
   //
   // Color comes from the kind's accent token (--viz-accent-*-icon),
   // applied via .viz-kind-header-<kind> .viz-kind-icon in viz.css.
+  var LOCAL_KIND_ICONS = {
+    source:
+      '<ellipse cx="8" cy="3.8" rx="5.2" ry="2.2"/>' +
+      '<path d="M2.8 3.8v4.2c0 1.2 2.3 2.2 5.2 2.2s5.2-1 5.2-2.2V3.8"/>' +
+      '<path d="M2.8 8v4.2c0 1.2 2.3 2.2 5.2 2.2s5.2-1 5.2-2.2V8"/>',
+    artifact:
+      '<path d="M4 2.2h5.2L12.8 5.8v8H4z"/>' +
+      '<path d="M9.2 2.2v3.6h3.6"/>' +
+      '<path d="M6 9h4.4M6 11.4h3.2"/>',
+    // Lucide-style fallback glyphs for Metaproc-domain node kinds (Metabrowser 0.19+
+    // keeps plugin-owned glyphs beside the plugin rather than in static/icons.js).
+    step: '<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6 8h4M8 6v4"/>',
+    process:
+      '<rect x="2.2" y="2.2" width="4.6" height="4.6" rx="1"/>' +
+      '<rect x="9.2" y="9.2" width="4.6" height="4.6" rx="1"/>' +
+      '<path d="M6.8 4.5h2.2a1.5 1.5 0 0 1 1.5 1.5v3.2"/>',
+    dep:
+      '<path d="M4 2.2h5.2L12.8 5.8v8H4z"/>' +
+      '<path d="M9.2 2.2v3.6h3.6"/>' +
+      '<path d="M6 8.8h4"/>',
+  };
+
   function kindIconHtml(kind) {
-    var reg = typeof window !== "undefined" ? window.MetabrowserIcons : null;
-    if (!reg) {
+    var cls = "viz-kind-icon viz-kind-icon-" + kind;
+    var name = kind === "file" ? "dep" : kind;
+    if (kind !== "source" && kind !== "artifact") {
+      var reg = typeof window !== "undefined" ? window.MetabrowserIcons : null;
+      if (reg) {
+        var hostIcon = reg.withClass ? reg.withClass(name, cls) : reg[name] || "";
+        if (hostIcon) {
+          return hostIcon;
+        }
+      }
+    }
+    var inner = LOCAL_KIND_ICONS[name];
+    if (!inner) {
       return "";
     }
-    // `file` fallback renders as the dep shape.
-    var name = kind === "file" ? "dep" : kind;
-    return reg.withClass
-      ? reg.withClass(name, "viz-kind-icon viz-kind-icon-" + kind)
-      : reg[name] || "";
+    return (
+      '<svg class="' +
+      cls +
+      '" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+      'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      inner +
+      "</svg>"
+    );
   }
   // Toggle chevron also comes from the shared registry (class is
   // baked in on the SVG itself so CSS can rotate it).
@@ -216,6 +256,40 @@
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches
     );
+  }
+
+  function safeExternalUrl(raw) {
+    if (typeof raw !== "string") {
+      return null;
+    }
+    var trimmed = raw.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return null;
+    }
+    try {
+      var parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+    } catch (_e) {
+      return null;
+    }
+    return null;
+  }
+
+  function formatHostSnippet(raw) {
+    var safe = safeExternalUrl(raw);
+    if (!safe) {
+      return raw ? String(raw) : "";
+    }
+    try {
+      var parsed = new URL(safe);
+      var tail = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+      var combined = parsed.host + tail;
+      return combined.length > 34 ? combined.slice(0, 33) + "…" : combined;
+    } catch (_e) {
+      return safe;
+    }
   }
 
   function isRunRelative(p) {
@@ -355,6 +429,7 @@
         sources: [src],
         targets: [tgt],
         kind: e.kind,
+        edgeLabel: e.label || null,
       });
     }
 
@@ -385,13 +460,17 @@
   // surviving descendants) are pruned — except the root, so the toolbar +
   // header panel always have a home.
   function filterVizByPlanes(viz, planes) {
-    planes = planes || { steps: true, artifacts: false, files: false };
+    planes = planes || { steps: true, sources: true, artifacts: true, files: false };
     var keepKinds = { process: true };
     if (planes.steps) {
       keepKinds.step = true;
     }
+    if (planes.sources !== false) {
+      keepKinds.source = true;
+    }
     if (planes.artifacts) {
       keepKinds.dep = true;
+      keepKinds.artifact = true;
     }
     if (planes.files) {
       keepKinds.file = true;
@@ -399,6 +478,9 @@
     var keepEdgeKinds = {};
     if (planes.steps) {
       keepEdgeKinds.needs = true;
+    }
+    if (planes.sources !== false) {
+      keepEdgeKinds.sources = true;
     }
     if (planes.artifacts) {
       keepEdgeKinds.produces = true;
@@ -547,6 +629,7 @@
             source: ee.sources ? ee.sources[0] : null,
             target: ee.targets ? ee.targets[0] : null,
             kind: ee.kind || ee.labels?.[0] || "needs",
+            label: ee.edgeLabel || null,
             points: pts,
           });
         }
@@ -599,6 +682,12 @@
     if (node.kind === "dep" && node.dep) {
       return _section("Identity", _depIdentityRows(node.dep));
     }
+    if (node.kind === "source" && node.source) {
+      return _section("Identity", _sourceIdentityRows(node.source));
+    }
+    if (node.kind === "artifact" && node.artifact) {
+      return _section("Identity", _artifactIdentityRows(node.artifact));
+    }
     if (node.kind === "process" && node.process) {
       return _section("Identity", _processIdentityRows(node.process));
     }
@@ -645,8 +734,26 @@
     return out;
   }
 
-  function renderEdgesSvg(laid) {
+  function _longestSegmentMidpoint(pts) {
+    var bestLen = -1;
+    var best = null;
+    for (var i = 0; i < pts.length - 1; i++) {
+      var dx = pts[i + 1].x - pts[i].x;
+      var dy = pts[i + 1].y - pts[i].y;
+      var len = Math.hypot(dx, dy);
+      if (len > bestLen) {
+        bestLen = len;
+        best = { x: (pts[i].x + pts[i + 1].x) / 2, y: (pts[i].y + pts[i + 1].y) / 2, len: len };
+      }
+    }
+    return best;
+  }
+
+  function renderEdgesSvg(laid, opts) {
+    opts = opts || {};
+    var bridgedPairs = opts.bridgedPairs || {};
     var paths = [];
+    var labels = [];
     for (var i = 0; i < laid.edges.length; i++) {
       var edge = laid.edges[i];
       if (!edge.points || edge.points.length < 2) {
@@ -657,13 +764,31 @@
         d += " L " + edge.points[p].x + " " + edge.points[p].y;
       }
       var cls = "viz-edge viz-edge-" + (edge.kind || "needs");
+      if (edge.kind === "needs" && bridgedPairs[edge.source + "->" + edge.target]) {
+        cls += " viz-edge-needs-secondary";
+      }
       paths.push('<path class="' + cls + '" d="' + d + '" />');
+      if (
+        edge.label &&
+        (edge.kind === "consumes" || edge.kind === "sources") &&
+        edge.label.length <= 24
+      ) {
+        var mid = _longestSegmentMidpoint(edge.points);
+        if (mid && mid.len >= 34) {
+          labels.push(
+            '<text class="viz-edge-label viz-edge-label-' +
+              escHtml(edge.kind) +
+              '" x="' +
+              mid.x.toFixed(1) +
+              '" y="' +
+              (mid.y - 4).toFixed(1) +
+              '" text-anchor="middle">' +
+              escHtml(edge.label) +
+              "</text>",
+          );
+        }
+      }
     }
-    // Per-edge-kind marker heads. All arrows use context-stroke so each head
-    // picks up its line's color, and every head lands on a step.
-    //   needs     — open chevron (control dependency; lighter visual weight)
-    //   produces  — filled triangle, bold stroke (step creates this artifact)
-    //   consumes  — filled triangle, bold stroke (artifact feeds this step)
     return (
       '<svg class="viz-edges" width="' +
       laid.width +
@@ -686,8 +811,12 @@
       '<marker id="viz-arrow-consumes" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
       '<path d="M 0 2 L 10 5 L 0 8 z" fill="context-stroke" />' +
       "</marker>" +
+      '<marker id="viz-arrow-sources" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+      '<path d="M 0 2 L 10 5 L 0 8 z" fill="context-stroke" />' +
+      "</marker>" +
       "</defs>" +
       paths.join("") +
+      labels.join("") +
       "</svg>"
     );
   }
@@ -758,7 +887,27 @@
     return _chip("fan", repText, repTip);
   }
 
-  function renderStepChips(step) {
+  function _progressChip(progress) {
+    if (!progress?.state) {
+      return "";
+    }
+    var pText = progress.state;
+    if (progress.total > 0) {
+      pText += " " + progress.completed + "/" + progress.total;
+    }
+    if (typeof progress.elapsed_s === "number") {
+      pText += " · " + Math.round(progress.elapsed_s) + "s";
+    }
+    var variant =
+      progress.state === "failed"
+        ? "progress-failed"
+        : progress.state === "completed"
+          ? "progress-completed"
+          : "progress";
+    return _chip(variant, pText, progress.last_error || pText);
+  }
+
+  function renderStepChips(step, progress) {
     if (!step) {
       return "";
     }
@@ -766,16 +915,18 @@
     if (step.mode) {
       chips.push(_chip("mode", step.mode));
     }
-    if (step.adapter?.type) {
+    if (step.adapter?.type && step.mode === "agent") {
+      chips.push(_chip("adapter", step.adapter.type));
+      if (step.adapter.model) {
+        chips.push(_chip("model", step.adapter.model));
+      }
+    } else if (step.adapter?.type && step.mode !== "code" && step.mode !== "composite") {
       chips.push(_chip("adapter", step.adapter.type));
       if (step.adapter.model) {
         chips.push(_chip("model", step.adapter.model));
       }
     }
     if (step.fan_out && (step.fan_out.over || step.fan_out.item_count != null)) {
-      // Show the source variable being fanned over rather than a bare "×N"
-      // (which reads as mysterious when item_count is 0 because items haven't
-      // been resolved yet). Count is suffixed only when > 0.
       var over = step.fan_out.over || "items";
       var count = step.fan_out.item_count;
       var text = "×" + over + (count && count > 0 ? " " + count : "");
@@ -786,13 +937,68 @@
     if (step.repeat) {
       chips.push(_repeatChip(step.repeat));
     }
+    if (step.fan_in_count >= 2 || step.combines) {
+      var label =
+        step.fan_in_count >= 2 ? "combines " + step.fan_in_count + " streams" : "join hub";
+      chips.push(_chip("combine", label, step.combines || label));
+    }
     if (step.variant) {
       chips.push(_chip("variant", step.variant));
+    }
+    if (progress?.state) {
+      chips.push(_progressChip(progress));
     }
     if (chips.length === 0) {
       return "";
     }
     return '<div class="viz-card-chips">' + chips.join("") + "</div>";
+  }
+
+  var SOURCE_KIND_LABELS = {
+    api: "API",
+    web: "Web",
+    tool: "CLI Tool",
+    catalog: "YAML Catalog",
+    store: "Store",
+    benchmark: "Benchmark",
+    dataset: "Dataset",
+  };
+
+  function renderSourceChips(src) {
+    if (!src) {
+      return "";
+    }
+    var chips = [];
+    if (src.source_kind) {
+      chips.push(_chip("source", SOURCE_KIND_LABELS[src.source_kind] || src.source_kind));
+    }
+    if (src.cadence) {
+      chips.push(_chip("type", src.cadence));
+    }
+    if (src.evidence_class) {
+      chips.push(_chip("role", src.evidence_class));
+    }
+    return chips.length ? '<div class="viz-card-chips">' + chips.join("") + "</div>" : "";
+  }
+
+  function renderArtifactChips(art) {
+    if (!art) {
+      return "";
+    }
+    var chips = [];
+    if (art.is_public_output) {
+      chips.push(_chip("public", "output"));
+    }
+    if (art.collect_from) {
+      chips.push(_chip("fan", "collect"));
+    }
+    if (art.contract) {
+      var shortContract = art.contract.split(":").pop() || art.contract;
+      chips.push(_chip("contract", shortContract, art.contract));
+    } else if (art.format) {
+      chips.push(_chip("type", art.format));
+    }
+    return chips.length ? '<div class="viz-card-chips">' + chips.join("") + "</div>" : "";
   }
 
   function renderDepChips(dep) {
@@ -841,6 +1047,9 @@
         (compact && node.kind === "step" && node.step?.repeat
           ? _repeatChip(node.step.repeat)
           : "") +
+        (compact && node.kind === "step" && node.progress?.state
+          ? _progressChip(node.progress)
+          : "") +
         "</div>",
     );
     if (compact) {
@@ -850,13 +1059,26 @@
       parts.push('<div class="viz-card-id">' + escHtmlWrappable(sub) + "</div>");
     }
     if (node.kind === "step") {
-      parts.push(renderStepChips(node.step));
+      parts.push(renderStepChips(node.step, node.progress));
+      if (node.step?.description) {
+        parts.push('<div class="viz-card-desc">' + escHtml(node.step.description) + "</div>");
+      }
+      parts.push(renderIoSummary(node.step));
     }
     if (node.kind === "dep") {
       parts.push(renderDepChips(node.dep));
     }
-    if (node.kind === "step") {
-      parts.push(renderIoSummary(node.step));
+    if (node.kind === "source" && node.source) {
+      parts.push(renderSourceChips(node.source));
+      var hostPreview = node.source.url
+        ? formatHostSnippet(node.source.url)
+        : node.source.endpoints?.[0] || "";
+      if (hostPreview) {
+        parts.push('<div class="viz-card-host">' + escHtml(hostPreview) + "</div>");
+      }
+    }
+    if (node.kind === "artifact" && node.artifact) {
+      parts.push(renderArtifactChips(node.artifact));
     }
     return parts.join("");
   }
@@ -1086,11 +1308,42 @@
     var sourcePath = viz.header?.source_path || viz.root_process || "";
     var viewState = options.viewState || loadViewState(sourcePath);
     var expandedSet = new Set(viewState.expanded_nodes || []);
-    var planes = viewState.planes || { steps: true, artifacts: false, files: false };
+    var planes = viewState.planes || { steps: true, sources: true, artifacts: true, files: false };
 
     // Apply plane filter first — nodes hidden in the current plane drop out of
     // counts, dims measurement, and ELK layout all in one step.
     var filteredViz = filterVizByPlanes(viz, planes);
+
+    // Build lookup of step pairs already connected through an artifact node so
+    // duplicate control-flow `needs` arrows render quietly in the background.
+    var bridgedPairs = {};
+    if (planes.artifacts) {
+      var artProducers = {};
+      var artConsumers = {};
+      for (var ei0 = 0; ei0 < filteredViz.edges.length; ei0++) {
+        var fe = filteredViz.edges[ei0];
+        if (fe.kind === "produces") {
+          if (!artProducers[fe.target]) {
+            artProducers[fe.target] = [];
+          }
+          artProducers[fe.target].push(fe.source);
+        } else if (fe.kind === "consumes") {
+          if (!artConsumers[fe.target]) {
+            artConsumers[fe.target] = [];
+          }
+          artConsumers[fe.target].push(fe.source);
+        }
+      }
+      for (var artId in artProducers) {
+        var prods = artProducers[artId] || [];
+        var cons = artConsumers[artId] || [];
+        for (var pi0 = 0; pi0 < prods.length; pi0++) {
+          for (var ci0 = 0; ci0 < cons.length; ci0++) {
+            bridgedPairs[prods[pi0] + "->" + cons[ci0]] = true;
+          }
+        }
+      }
+    }
 
     var perNodeDims = options.perNodeDims || measureNodes(filteredViz);
     var counts = _countDescendants(filteredViz);
@@ -1173,7 +1426,7 @@
         appendNode(orderedNodes[i]);
       }
     }
-    canvas.insertAdjacentHTML("beforeend", renderEdgesSvg(laid));
+    canvas.insertAdjacentHTML("beforeend", renderEdgesSvg(laid, { bridgedPairs: bridgedPairs }));
     for (var i2 = 0; i2 < orderedNodes.length; i2++) {
       if (!hasChildren[orderedNodes[i2].id]) {
         appendNode(orderedNodes[i2]);
@@ -1201,6 +1454,9 @@
     }
     toolbar.btnSteps.addEventListener("click", () => {
       togglePlane("steps");
+    });
+    toolbar.btnSources.addEventListener("click", () => {
+      togglePlane("sources");
     });
     toolbar.btnArtifacts.addEventListener("click", () => {
       togglePlane("artifacts");
@@ -1266,12 +1522,16 @@
       if (viewState.focused_node) {
         var focusedNode = _findNode(viz, viewState.focused_node);
         if (focusedNode) {
-          sidePanel.innerHTML = renderSidePanel(focusedNode);
+          sidePanel.innerHTML = renderSidePanel(focusedNode, viz);
           sidePanel.classList.add("viz-side-panel-open");
         }
       }
       stage.appendChild(sidePanel);
       container.appendChild(stage);
+      var timelineEl = _timelinePanel(viz, (nodeId) => openPanel(nodeId));
+      if (timelineEl) {
+        container.appendChild(timelineEl);
+      }
       container.appendChild(_legend());
 
       // Zoom/pan: on first load, fit-to-width; on re-renders (after
@@ -1320,7 +1580,7 @@
         if (!node) {
           return;
         }
-        sidePanel.innerHTML = renderSidePanel(node);
+        sidePanel.innerHTML = renderSidePanel(node, viz);
         sidePanel.classList.add("viz-side-panel-open");
         viewState.focused_node = nodeId;
         saveViewState(sourcePath, viewState);
@@ -1526,22 +1786,25 @@
   function _toolbar(label, planes) {
     var bar = document.createElement("div");
     bar.className = "viz-toolbar";
-    planes = planes || { steps: true, artifacts: false };
+    planes = planes || { steps: true, sources: true, artifacts: true };
 
-    // No "Files" toggle: there's no file-kind projector today and the
-    // button was a visible no-op. When Files arrives as a real plane it
-    // can be added back here with its own icon.
     var btnSteps = _toggleBtn(
       "Steps",
       "Toggle step/process nodes",
       planes.steps,
       kindIconHtml("step"),
     );
+    var btnSources = _toggleBtn(
+      "Sources",
+      "Toggle external data source, API, website, and catalog nodes",
+      planes.sources !== false,
+      kindIconHtml("source"),
+    );
     var btnArtifacts = _toggleBtn(
       "Artifacts",
-      "Toggle dep nodes + produces/consumes edges",
+      "Toggle artifact & dep nodes + produces/consumes data-flow edges",
       planes.artifacts,
-      kindIconHtml("dep"),
+      kindIconHtml("artifact"),
     );
     var planeSpacer = document.createElement("span");
     planeSpacer.className = "viz-tool-divider";
@@ -1558,6 +1821,7 @@
     hint.textContent = "⌃/⌘ + scroll to zoom";
 
     bar.appendChild(btnSteps);
+    bar.appendChild(btnSources);
     bar.appendChild(btnArtifacts);
     bar.appendChild(planeSpacer);
     bar.appendChild(btnOut);
@@ -1577,6 +1841,7 @@
       btnReset: btnReset,
       btnExpandAll: btnExpandAll,
       btnSteps: btnSteps,
+      btnSources: btnSources,
       btnArtifacts: btnArtifacts,
     };
   }
@@ -1871,12 +2136,146 @@
     ].join("");
   }
 
-  function renderStepPanel(step) {
+  function _externalLink(raw, label) {
+    var safe = safeExternalUrl(raw);
+    if (!safe) {
+      return escHtml(raw || "—");
+    }
+    return (
+      '<a href="' +
+      escHtml(safe) +
+      '" class="viz-panel-link" target="_blank" rel="noopener noreferrer">' +
+      escHtml(label || safe) +
+      " ↗</a>"
+    );
+  }
+
+  function _sourceIdentityRows(src) {
+    return [
+      _row("id", escHtml(src.source_id)),
+      _row("kind", _chip("source", SOURCE_KIND_LABELS[src.source_kind] || src.source_kind)),
+      _row("url", src.url ? _externalLink(src.url) : null),
+      _row("docs", src.docs_url ? _externalLink(src.docs_url) : null),
+      _row("cadence", src.cadence ? escHtml(src.cadence) : null),
+      _row("access", src.access ? escHtml(src.access) : null),
+      _row("evidence", src.evidence_class ? _chip("role", src.evidence_class) : null),
+      _row("description", src.description ? escHtml(src.description) : null),
+    ].join("");
+  }
+
+  function _artifactIdentityRows(art) {
+    return [
+      _row("name", escHtml(art.artifact_name)),
+      _row("produced_by", escHtml(art.produced_by)),
+      _row("contract", art.contract ? _chip("contract", art.contract) : null),
+      _row("format", art.format ? escHtml(art.format) : null),
+      _row("kind", art.kind ? escHtml(art.kind) : null),
+      _row("path", art.path ? _pathLink(art.path) : null),
+      _row("collect_from", art.collect_from ? escHtml(art.collect_from) : null),
+      _row("require", art.require ? escHtml(art.require) : null),
+      _row(
+        "public_output",
+        art.is_public_output ? _chip("public", art.public_output_name || "yes") : null,
+      ),
+      _row("description", art.description ? escHtml(art.description) : null),
+    ].join("");
+  }
+
+  function renderSourcePanel(src) {
+    if (!src) {
+      return "";
+    }
+    var parts = [_section("Identity", _sourceIdentityRows(src))];
+    if (src.endpoints?.length) {
+      parts.push(
+        _section(
+          "Endpoints / Tools / Files",
+          '<ul class="viz-panel-list">' +
+            src.endpoints
+              .map(
+                (ep) =>
+                  "<li>" +
+                  (safeExternalUrl(ep) ? _externalLink(ep) : "<code>" + escHtml(ep) + "</code>") +
+                  "</li>",
+              )
+              .join("") +
+            "</ul>",
+        ),
+      );
+    }
+    if (src.fields?.length) {
+      parts.push(
+        _section(
+          "Data Extracted",
+          '<ul class="viz-panel-list">' +
+            src.fields.map((f) => "<li>" + escHtml(f) + "</li>").join("") +
+            "</ul>",
+        ),
+      );
+    }
+    if (src.consumers?.length) {
+      parts.push(_section("Ingested By Steps", _formatList(src.consumers)));
+    }
+    if (src.caveats) {
+      parts.push(
+        _section(
+          "Caveats & Rights",
+          '<div class="viz-panel-desc">' + escHtml(src.caveats) + "</div>",
+        ),
+      );
+    }
+    return parts.join("");
+  }
+
+  function renderArtifactPanel(art) {
+    if (!art) {
+      return "";
+    }
+    var parts = [_section("Identity", _artifactIdentityRows(art))];
+    if (art.consumers?.length) {
+      parts.push(_section("Consumed By Steps", _formatList(art.consumers)));
+    }
+    return parts.join("");
+  }
+
+  function renderStepPanel(step, viz) {
     if (!step) {
       return "";
     }
     var parts = [];
     parts.push(_section("Identity", _stepIdentityRows(step)));
+    if (step.combines) {
+      parts.push(
+        _section(
+          "How Data Combines",
+          '<div class="viz-panel-combine">' + escHtml(step.combines) + "</div>",
+        ),
+      );
+    }
+    if (step.sources?.length) {
+      var srcIndex = {};
+      if (viz?.nodes) {
+        for (var si = 0; si < viz.nodes.length; si++) {
+          var sn = viz.nodes[si];
+          if (sn.kind === "source" && sn.source) {
+            srcIndex[sn.source.source_id] = sn.source;
+          }
+        }
+      }
+      var srcItems = step.sources
+        .map((sid) => {
+          var s = srcIndex[sid];
+          if (!s) {
+            return "<li><code>" + escHtml(sid) + "</code></li>";
+          }
+          var link = s.url ? " — " + _externalLink(s.url, formatHostSnippet(s.url)) : "";
+          return "<li><strong>" + escHtml(s.label) + "</strong>" + link + "</li>";
+        })
+        .join("");
+      parts.push(
+        _section("Data Sources Ingested", '<ul class="viz-panel-list">' + srcItems + "</ul>"),
+      );
+    }
     if (step.adapter) {
       var a = step.adapter;
       parts.push(
@@ -2196,16 +2595,20 @@
     return parts.join("");
   }
 
-  function renderSidePanel(node) {
+  function renderSidePanel(node, viz) {
     if (!node) {
       return "";
     }
     var title = node.label;
     var body = "";
     if (node.kind === "step") {
-      body = renderStepPanel(node.step);
+      body = renderStepPanel(node.step, viz);
     } else if (node.kind === "dep") {
       body = renderDepPanel(node.dep);
+    } else if (node.kind === "source") {
+      body = renderSourcePanel(node.source);
+    } else if (node.kind === "artifact") {
+      body = renderArtifactPanel(node.artifact);
     } else if (node.kind === "process") {
       body = renderProcessPanel(node.process);
     }
@@ -2226,6 +2629,119 @@
     );
   }
 
+  // Synchronized operational execution timeline strip (rendered automatically when
+  // a run_dir's task_projection carries timestamps; clicking any bar highlights the
+  // corresponding topology step in the DAG above).
+  function _timelinePanel(viz, onFocusStep) {
+    var tasks = viz?.task_projection?.tasks;
+    if (!Array.isArray(tasks) || tasks.length === 0) {
+      return null;
+    }
+    var spans = [];
+    var minMs = Infinity;
+    var maxMs = -Infinity;
+    for (var i = 0; i < tasks.length; i++) {
+      var t = tasks[i];
+      var sMs = t.started_at ? Date.parse(t.started_at) : NaN;
+      var eMs = t.completed_at ? Date.parse(t.completed_at) : NaN;
+      if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs < sMs) {
+        continue;
+      }
+      var stepId = t.key?.step_id || "step";
+      if (sMs < minMs) {
+        minMs = sMs;
+      }
+      if (eMs > maxMs) {
+        maxMs = eMs;
+      }
+      spans.push({ stepId: stepId, state: t.state || "completed", start: sMs, end: eMs });
+    }
+    if (!spans.length || maxMs <= minMs) {
+      return null;
+    }
+    var byStep = {};
+    var order = [];
+    for (var j = 0; j < spans.length; j++) {
+      var sp = spans[j];
+      if (!sp) {
+        continue;
+      }
+      if (!byStep[sp.stepId]) {
+        byStep[sp.stepId] = {
+          stepId: sp.stepId,
+          start: sp.start,
+          end: sp.end,
+          count: 0,
+          failed: 0,
+        };
+        order.push(sp.stepId);
+      }
+      var g = byStep[sp.stepId];
+      if (sp.start < g.start) {
+        g.start = sp.start;
+      }
+      if (sp.end > g.end) {
+        g.end = sp.end;
+      }
+      g.count += 1;
+      if (sp.state === "failed") {
+        g.failed += 1;
+      }
+    }
+    var totalSpan = maxMs - minMs;
+    var wrap = document.createElement("div");
+    wrap.className = "viz-timeline";
+    var rowsHtml = order
+      .map((sid) => {
+        var g = byStep[sid];
+        var leftPct = (((g.start - minMs) / totalSpan) * 100).toFixed(2);
+        var widthPct = Math.max(1.2, ((g.end - g.start) / totalSpan) * 100).toFixed(2);
+        var durS = Math.round((g.end - g.start) / 1000);
+        var meta =
+          (g.count > 1 ? g.count + " items · " : "") +
+          durS +
+          "s" +
+          (g.failed > 0 ? " · " + g.failed + " failed" : "");
+        var barClass = g.failed > 0 ? "viz-timeline-bar is-failed" : "viz-timeline-bar";
+        return (
+          '<div class="viz-timeline-row" data-step-id="' +
+          escHtml(sid) +
+          '">' +
+          '<span class="viz-timeline-label">' +
+          escHtml(sid) +
+          "</span>" +
+          '<div class="viz-timeline-track"><div class="' +
+          barClass +
+          '" style="left:' +
+          leftPct +
+          "%;width:" +
+          widthPct +
+          '%"></div></div>' +
+          '<span class="viz-timeline-meta">' +
+          escHtml(meta) +
+          "</span>" +
+          "</div>"
+        );
+      })
+      .join("");
+    var startIso = new Date(minMs).toISOString().replace("T", " ").slice(0, 19) + "Z";
+    var endIso = new Date(maxMs).toISOString().replace("T", " ").slice(11, 19) + "Z";
+    wrap.innerHTML =
+      '<div class="viz-timeline-head">Execution Timeline (Wall-Clock Overlay · ' +
+      escHtml(startIso + " → " + endIso) +
+      " · " +
+      Math.round(totalSpan / 1000) +
+      "s total)</div>" +
+      rowsHtml;
+    wrap.addEventListener("click", (ev) => {
+      var target = ev.target instanceof Element ? ev.target.closest("[data-step-id]") : null;
+      if (target instanceof HTMLElement && target.dataset.stepId && onFocusStep) {
+        onFocusStep(target.dataset.stepId);
+      }
+    });
+    return wrap;
+  }
+
   // Legend pinned under the canvas explaining the icon + edge-style
   // vocabulary so the diagram reads without a codebook. Each swatch reuses
   // the same HTML/SVG tokens the diagram itself emits (kind icons, arrow
@@ -2242,31 +2758,10 @@
       escHtml(text) +
       "</span>" +
       "</span>";
-    // File-type swatch — uses the "dep" wrapper class so the same
-    // .viz-kind-header-dep.ft-* .viz-kind-icon color rule in viz.css
-    // that paints artifact icons in the graph also paints these
-    // swatches. `iconName` is the shared-registry key ("dep" for
-    // doc-shaped subtypes, "process" for process specs).
-    var ftItem = (ftClass, iconName, text) => {
-      var reg = typeof window !== "undefined" ? window.MetabrowserIcons : null;
-      var icon = reg?.withClass ? reg.withClass(iconName, "viz-kind-icon viz-kind-icon-dep") : "";
-      return (
-        '<span class="viz-legend-item viz-kind-header-dep ' +
-        ftClass +
-        '">' +
-        icon +
-        "<span>" +
-        escHtml(text) +
-        "</span>" +
-        "</span>"
-      );
-    };
-    // Each arrow swatch is a standalone SVG that inlines its own marker
-    // definition — SVG <defs> don't cross document-level boundaries, so the
-    // canvas's markers aren't visible from the legend's SVG scope.
     var arrowHeads = {
       needs:
         '<path d="M 0 1 L 10 5 L 0 9" fill="none" stroke="context-stroke" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+      sources: '<path d="M 0 2 L 10 5 L 0 8 z" fill="context-stroke"/>',
       produces: '<path d="M 0 2 L 10 5 L 0 8 z" fill="context-stroke"/>',
       consumes: '<path d="M 0 2 L 10 5 L 0 8 z" fill="context-stroke"/>',
     };
@@ -2293,18 +2788,16 @@
       );
     };
     div.innerHTML =
+      kindItem("source", "data source") +
       kindItem("step", "step") +
+      kindItem("artifact", "data artifact") +
       kindItem("process", "process") +
-      kindItem("dep", "artifact") +
+      kindItem("dep", "dep / runbook") +
       '<span class="viz-legend-sep"></span>' +
-      ftItem("ft-md", "dep", ".md") +
-      ftItem("ft-md-runbook", "dep", ".runbook.md") +
-      ftItem("ft-md-template", "dep", ".template.md") +
-      ftItem("ft-md-process", "process", ".process.md") +
-      '<span class="viz-legend-sep"></span>' +
-      arrowItem("needs", "needs") +
+      arrowItem("sources", "ingests") +
       arrowItem("produces", "produces") +
-      arrowItem("consumes", "consumes");
+      arrowItem("consumes", "consumes") +
+      arrowItem("needs", "needs");
     return div;
   }
 

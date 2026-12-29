@@ -80,7 +80,7 @@ def test_async_views_ignore_stale_responses_and_share_requests_until_dispose() -
     assert "declared task has no durable state" in payload["resourceHtml"]
     assert "batch / review" in payload["resourceHtml"]
     assert "declared child scope has no durable state" in payload["resourceHtml"]
-    assert payload["ensureKindCalls"] == ["markdown", "agent-log"]
+    assert payload["pluginLoadCalls"] == ["markdown", "agents", "agents"]
     # One per Charts render: two shared renders and the fresh one after dispose.
     assert payload["ensureAssetCalls"] == ["chart", "chart", "chart"]
     assert payload["renderedViewRegistered"] is True

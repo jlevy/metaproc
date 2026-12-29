@@ -315,6 +315,33 @@ class ProcessDep(_ProcessIOBase):
     produced_by: str | None = None
 
 
+SourceKind = Literal["api", "web", "tool", "catalog", "store", "benchmark", "dataset"]
+
+
+class ProcessSource(BaseModel):
+    """A declared external or local data source feeding steps in a process.
+
+    Pure metadata for end-to-end lineage and visualization: names websites, APIs,
+    CLI data tools, YAML catalogs, stores, and curated benchmarks alongside the
+    exact endpoints, fields, cadence, evidence class, and consuming steps.
+    """
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True, extra="forbid")
+
+    label: str | None = None
+    kind: SourceKind = "api"
+    url: str | None = None
+    docs_url: str | None = None
+    endpoints: list[str] = Field(default_factory=list)
+    cadence: str | None = None
+    access: str | None = None
+    evidence_class: str | None = None
+    fields: list[str] = Field(default_factory=list)
+    description: str | None = None
+    caveats: str | None = None
+    consumed_by: list[str] = Field(default_factory=list)
+
+
 class ProcessOutput(_ProcessIOBase):
     """A declared output on ``ProcessSpec.outputs``.
 
@@ -757,6 +784,17 @@ class ProcessStep(BaseModel):
     inputs: dict[str, IOSpec] = Field(default_factory=dict)
     outputs: dict[str, IOSpec] = Field(default_factory=dict)
     output_root: str | None = None
+    sources: list[str] = Field(
+        default_factory=list,
+        description="Optional IDs of ProcessSpec.sources ingested directly by this step.",
+    )
+    combines: str | None = Field(
+        default=None,
+        description=(
+            "Optional concise description of how this step merges, joins, or reconciles "
+            "multiple upstream inputs and data sources."
+        ),
+    )
 
     # per-step adapter override
     adapter: AdapterConfig | None = None
@@ -877,6 +915,7 @@ class ProcessSpec(BaseModel):
     defaults: ProcessDefaults = Field(default_factory=ProcessDefaults)
     inputs: dict[str, ProcessInput] = Field(default_factory=dict)
     deps: dict[str, ProcessDep] = Field(default_factory=dict)
+    sources: dict[str, ProcessSource] = Field(default_factory=dict)
     outputs: dict[str, ProcessOutput] = Field(default_factory=dict)
     resource_budgets: list[ResourceBudgetSpec] = Field(default_factory=list)
     spend_cap: SpendCapPolicy | None = Field(

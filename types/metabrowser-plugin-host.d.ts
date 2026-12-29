@@ -7,7 +7,11 @@ type MetabrowserPerf = {
   ): Promise<T>;
 };
 
-type MetabrowserRenderer = (container: HTMLElement, context: object) => unknown;
+type MetabrowserRenderer = (
+  container: HTMLElement,
+  context: object,
+  options?: object,
+) => unknown;
 
 /** Served-root-relative path, `/` separators, no leading slash; empty selects the root. */
 type MetabrowserNavigationTarget = {
@@ -21,6 +25,7 @@ type MetabrowserSdk = {
     agentLog?: {
       renderLog: MetabrowserRenderer;
       renderRaw: MetabrowserRenderer;
+      disposeLog?: (container?: HTMLElement) => void;
     };
     markdown?: {
       /** `renderRendered` before Metabrowser 0.9. */
@@ -49,6 +54,17 @@ type MetabrowserSdk = {
     open(target: MetabrowserNavigationTarget, options?: { viewId?: string }): Promise<void>;
   };
   perf: MetabrowserPerf;
+  plugins?: {
+    load(name: string): Promise<{
+      mountRendered?: MetabrowserRenderer;
+      renderSource?: MetabrowserRenderer;
+      loadLogRenderers?: () => Promise<{
+        renderLog?: MetabrowserRenderer;
+        renderRaw?: MetabrowserRenderer;
+        disposeLog?: (container?: HTMLElement) => void;
+      }>;
+    }>;
+  };
   registerView(
     kind: string,
     view: string,
@@ -75,7 +91,7 @@ type MetaprocVizData = {
       id?: string;
       kind?: string;
       label?: string;
-      step?: { mode?: string };
+      step?: { mode?: string; description?: string };
     }>;
   };
 };
@@ -85,6 +101,7 @@ type MetaprocDomainViewRuntime = {
   clearPluginDataRequests(): void;
   disposeCharts(container: HTMLElement): void;
   loadCharts(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
+  loadDataFlow(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
   loadStats(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
   loadVisual(container: HTMLElement, path: string, isCurrent: () => boolean): Promise<void>;
   loadVizModel(path: string): Promise<MetaprocVizData>;

@@ -198,6 +198,56 @@ class StepDetails(BaseModel):
     # ``inputs`` / ``outputs`` above and the side-panel detail view.
     inputs_summary: list[IOSummaryEntry] = Field(default_factory=list)
     outputs_summary: list[IOSummaryEntry] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    combines: str | None = None
+    fan_in_count: int = 0
+
+
+class SourceDetails(BaseModel):
+    """External or local data source payload feeding one or more steps."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
+
+    schema_: str = Field(default="metaproc:SourceDetails/0.1", alias="schema")
+
+    source_id: str
+    label: str
+    source_kind: Literal["api", "web", "tool", "catalog", "store", "benchmark", "dataset"] = "api"
+    url: str | None = None
+    docs_url: str | None = None
+    endpoints: list[str] = Field(default_factory=list)
+    cadence: str | None = None
+    access: str | None = None
+    evidence_class: str | None = None
+    fields: list[str] = Field(default_factory=list)
+    description: str | None = None
+    caveats: str | None = None
+    consumers: list[str] = Field(default_factory=list)
+    process_schema_token: str
+    source_path: str
+
+
+class ArtifactDetails(BaseModel):
+    """Step-produced or fan-in collected artifact flowing between steps or published as output."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
+
+    schema_: str = Field(default="metaproc:ArtifactDetails/0.1", alias="schema")
+
+    artifact_name: str
+    path: str | None = None
+    kind: str | None = None
+    format: str | None = None
+    contract: str | None = None
+    produced_by: str
+    consumers: list[str] = Field(default_factory=list)
+    collect_from: str | None = None
+    require: str | None = None
+    is_public_output: bool = False
+    public_output_name: str | None = None
+    description: str | None = None
+    process_schema_token: str
+    source_path: str
 
 
 class DepDetails(BaseModel):
@@ -358,25 +408,27 @@ class TaskOutputProjection(BaseModel):
 
 
 class VizNode(BaseModel):
-    """One visual node (step / dep / process / file)."""
+    """One visual node (step / dep / process / file / source / artifact)."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
 
     schema_: str = Field(default="metaproc:VizNode/0.1", alias="schema")
 
     id: str
-    kind: Literal["step", "dep", "process", "file"]
+    kind: Literal["step", "dep", "process", "file", "source", "artifact"]
     label: str
     path: str | None = None
     parent: str | None = None
     step: StepDetails | None = None
     dep: DepDetails | None = None
+    source: SourceDetails | None = None
+    artifact: ArtifactDetails | None = None
     process: ProcessHeader | None = None
     progress: NodeProgress | None = None
 
 
 class VizEdge(BaseModel):
-    """One visual edge (needs / produces / consumes).
+    """One visual edge (needs / produces / consumes / sources).
 
     Containment is *not* an edge kind — it is expressed by :attr:`VizNode.parent`
     and :attr:`VizModel.subgraphs` and rendered as an enclosing frame, never as
@@ -389,7 +441,7 @@ class VizEdge(BaseModel):
 
     source: str
     target: str
-    kind: Literal["needs", "produces", "consumes"]
+    kind: Literal["needs", "produces", "consumes", "sources"]
     label: str | None = None
 
 

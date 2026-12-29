@@ -594,3 +594,98 @@ def test_empty_plan_yields_empty_nodes_and_edges(tmp_path: Path) -> None:
     assert viz.nodes[0].id == "process:root"
     assert viz.edges == []
     assert viz.header.name == "empty"
+
+
+def test_sources_artifacts_and_combines_projection(tmp_path: Path) -> None:
+    """Verify sources, flowing artifacts, join fan-in, and public outputs project cleanly."""
+    proc = """\
+---
+process:
+  schema: metaproc:ProcessSpec/0.1
+  name: lineage_demo
+  description: End-to-end lineage projection test.
+  sources:
+    sec_api:
+      label: SEC Filings API
+      kind: api
+      url: https://www.sec.gov/edgar/sec-api-documentation
+      cadence: quarterly
+      evidence_class: reported
+      fields: [revenue, capex]
+    market_prices:
+      label: Market Prices
+      kind: api
+      url: https://example.com/prices
+      cadence: daily
+  steps:
+    - id: stage_data
+      mode: code
+      description: Fetch filings and prices.
+      handler: demo.stage
+      sources: [sec_api, market_prices]
+      outputs:
+        staged_json:
+          path: "{{run.dir}}/staged.json"
+          as: path
+    - id: combine_all
+      mode: code
+      description: Join staged JSON with external prices.
+      handler: demo.combine
+      needs: [stage_data]
+      sources: [market_prices]
+      combines: Merges quarterly SEC filings with daily market closes by ticker.
+      inputs:
+        staged:
+          ref: stage_data.staged_json
+      outputs:
+        snapshot:
+          path: "{{run.dir}}/snapshot.json"
+          as: path
+          contract: avcd:Snapshot/v1
+  outputs:
+    published_snapshot:
+      ref: combine_all.snapshot
+      as: path
+      format: json
+      description: Published snapshot artifact.
+---
+"""
+    process_path = _write(tmp_path, "lineage/demo.process.md", proc)
+    bundle = load_plan_bundle(process_path)
+    viz = build_viz_model(bundle)
+
+    sources = {n.source.source_id: n for n in viz.nodes if n.kind == "source" and n.source}
+    assert set(sources) == {"sec_api", "market_prices"}
+    assert sources["sec_api"].source is not None
+    assert sources["sec_api"].source.url == "https://www.sec.gov/edgar/sec-api-documentation"
+    assert sources["sec_api"].source.consumers == ["stage_data"]
+    assert sources["market_prices"].source is not None
+    assert sources["market_prices"].source.consumers == ["stage_data", "combine_all"]
+
+    artifacts = {n.id: n for n in viz.nodes if n.kind == "artifact" and n.artifact}
+    assert "art:stage_data.staged_json" in artifacts
+    assert "art:combine_all.snapshot" in artifacts
+    snap_art = artifacts["art:combine_all.snapshot"].artifact
+    assert snap_art is not None
+    assert snap_art.is_public_output is True
+    assert snap_art.public_output_name == "published_snapshot"
+    assert snap_art.contract == "avcd:Snapshot/v1"
+
+    combine_step = next(n.step for n in viz.nodes if n.id == "combine_all")
+    assert combine_step is not None
+    assert (
+        combine_step.combines == "Merges quarterly SEC filings with daily market closes by ticker."
+    )
+    assert combine_step.sources == ["market_prices"]
+    assert combine_step.fan_in_count == 2  # 1 source (market_prices) + 1 step input (staged)
+
+    edge_triples = {(e.source, e.target, e.kind) for e in viz.edges}
+    assert (sources["sec_api"].id, "stage_data", "sources") in edge_triples
+    assert (sources["market_prices"].id, "combine_all", "sources") in edge_triples
+    assert ("stage_data", "art:stage_data.staged_json", "produces") in edge_triples
+    assert ("combine_all", "art:stage_data.staged_json", "consumes") in edge_triples
+    assert ("combine_all", "art:combine_all.snapshot", "produces") in edge_triples
+
+    # Must survive JSON round-trip.
+    restored = VizModel.model_validate_json(viz.model_dump_json(by_alias=True))
+    assert restored == viz

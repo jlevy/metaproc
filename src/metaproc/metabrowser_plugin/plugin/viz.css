@@ -466,6 +466,11 @@
   marker-end: url(#viz-arrow-needs);
 }
 
+.viz-edge-needs-secondary {
+  stroke-dasharray: 4 3;
+  opacity: 0.35;
+}
+
 .viz-edge-produces {
   stroke: var(--viz-edge-produces);
   marker-end: url(#viz-arrow-produces);
@@ -474,6 +479,22 @@
 .viz-edge-consumes {
   stroke: var(--viz-edge-consumes);
   marker-end: url(#viz-arrow-consumes);
+}
+
+.viz-edge-sources {
+  stroke: var(--viz-chip-adapter-text);
+  marker-end: url(#viz-arrow-sources);
+}
+
+.viz-edge-label {
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: var(--weight-medium);
+  fill: var(--viz-text-muted);
+  paint-order: stroke;
+  stroke: var(--viz-surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
 }
 
 /* ── Node cards ───────────────────────────────────────────────── */
@@ -527,6 +548,15 @@
 .viz-node-file {
   background: var(--viz-accent-file-bg);
   border-color: var(--viz-accent-file-border);
+}
+.viz-node-source {
+  background: var(--viz-chip-adapter-bg);
+  border-color: var(--viz-chip-adapter-border);
+}
+.viz-node-artifact {
+  background: var(--viz-accent-file-bg);
+  border-color: var(--viz-accent-file-border);
+  border-style: dashed;
 }
 
 /* Every card is a side-panel trigger, so `:hover` on the base class shows
@@ -774,6 +804,12 @@
 .viz-kind-header-dep .viz-kind-icon {
   color: var(--viz-accent-dep-icon);
 }
+.viz-kind-header-source .viz-kind-icon {
+  color: var(--viz-chip-adapter-text);
+}
+.viz-kind-header-artifact .viz-kind-icon {
+  color: var(--viz-edge-produces);
+}
 /* File-type subtype override for dep nodes — a dep header with any
    ft-<name> class picks up the matching --ft-color automatically (per
    the .ft-<name> declarations in styles.css). One rule, all subtypes;
@@ -875,6 +911,163 @@
   background: var(--viz-chip-type-bg);
   border-color: var(--viz-chip-type-border);
   color: var(--viz-chip-type-text);
+}
+.viz-chip-source {
+  background: var(--viz-chip-adapter-bg);
+  border-color: var(--viz-chip-adapter-border);
+  color: var(--viz-chip-adapter-text);
+}
+.viz-chip-combine {
+  background: var(--viz-chip-fan-bg);
+  border-color: var(--viz-chip-fan-border);
+  color: var(--viz-chip-fan-text);
+  font-weight: var(--weight-bold);
+}
+.viz-chip-contract {
+  background: var(--viz-chip-model-bg);
+  border-color: var(--viz-chip-model-border);
+  color: var(--viz-chip-model-text);
+}
+.viz-chip-public {
+  background: var(--viz-toggle-on-bg);
+  border-color: var(--viz-toggle-on-border);
+  color: var(--viz-toggle-on-text);
+  font-weight: var(--weight-bold);
+}
+.viz-chip-progress {
+  background: var(--viz-chip-mode-bg);
+  border-color: var(--viz-chip-mode-border);
+  color: var(--viz-chip-mode-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.viz-card-desc {
+  margin-top: 3px;
+  font-size: 10px;
+  color: var(--viz-text-muted);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.viz-card-host {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--viz-panel-link);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.viz-panel-combine {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--viz-text);
+  background: var(--viz-chip-fan-bg);
+  border: 1px solid var(--viz-chip-fan-border);
+  border-radius: 3px;
+  padding: 6px 8px;
+}
+
+.viz-panel-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--viz-text);
+}
+
+.viz-panel-list li {
+  margin-bottom: 2px;
+  overflow-wrap: anywhere;
+}
+
+/* ── Synchronized Operational Execution Timeline ──────────────── */
+
+.viz-timeline {
+  margin: 8px 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--viz-border);
+  border-radius: 3px;
+  background: var(--viz-surface-raised);
+  font-family: var(--font-sans);
+  font-size: 11px;
+}
+
+.viz-timeline-head {
+  font-size: 10px;
+  font-weight: var(--weight-bold);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--viz-text-muted);
+  margin-bottom: 6px;
+}
+
+.viz-timeline-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) minmax(0, 1fr) minmax(80px, 120px);
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.viz-timeline-row:hover {
+  background: var(--viz-surface-hover);
+}
+
+.viz-timeline-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--viz-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viz-timeline-track {
+  position: relative;
+  height: 10px;
+  background: var(--viz-surface-sunken);
+  border: 1px solid var(--viz-border-subtle);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.viz-timeline-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--viz-edge-produces);
+  border-radius: 2px;
+}
+
+.viz-timeline-bar.is-failed {
+  background: var(--viz-error-title);
+}
+
+.viz-chip-progress-failed {
+  background: var(--viz-error-bg);
+  color: var(--viz-error-title);
+  border-color: var(--viz-error-border);
+  font-weight: var(--weight-bold);
+}
+
+.viz-chip-progress-completed {
+  background: var(--viz-surface-raised);
+  color: var(--viz-edge-produces);
+  border-color: var(--viz-edge-produces);
+}
+
+.viz-timeline-meta {
+  text-align: right;
+  font-size: 10px;
+  color: var(--viz-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .viz-card-io {

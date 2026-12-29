@@ -7,6 +7,30 @@ development series.
 
 ## [Unreleased][unreleased]
 
+### Added
+
+- **First-class external data sources, flowing artifacts, merge hubs, and Data Flow
+  lineage view.** Process specs can declare optional `process.sources` (with `kind`,
+  `url`, `docs_url`, `endpoints`, `cadence`, `access`, `evidence_class`, `fields`,
+  `caveats`, and `consumed_by`) and per-step `sources` and `combines` join narratives.
+  `VizModel` projects data sources, step-to-step and public-output artifacts, and
+  per-step `fan_in_count` merge-hub metrics into both the interactive **Visual** DAG
+  (with a `Sources` toggle, `combines N streams` pills, `"How Data Combines"` side-panel
+  callout, and clickable `https://` source links) and a new **`Data Flow`** tab
+  summarizing inputs, stage-by-stage joins, and flowing/published artifacts.
+- **Wall-clock operational run overlay on process topology.** Passing `?run_dir=...` to
+  the `process-spec` Visual view overlays live `NodeProgress` badges (including on
+  collapsed composite step headers) and a clickable **Execution Timeline** bar strip
+  showing wall-clock task spans and failure counts against the defined process graph.
+
+### Changed
+
+- **Metabrowser plugin upgraded to Plugin SDK 0.9 (`metabrowser==0.19.0`).** Migrated
+  the Metaproc Metabrowser plugin manifest and entry point from SDK 0.5 to SDK 0.9
+  (`requires = ["markdown", "agents"]`, `mb.plugins.load(...)`), updated the `browser`
+  extra to `metabrowser==0.19.0` and `softschema>=0.11.0,<0.12`, and added plugin-owned
+  Lucide fallback icons for Metaproc node kinds.
+
 ## [0.8.0][] - 2026-12-29
 
 ### Added

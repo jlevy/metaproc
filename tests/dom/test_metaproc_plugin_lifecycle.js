@@ -38,7 +38,8 @@ const sandbox = {
   Set,
   Map,
   URL,
-  location: { origin: "http://localhost" },
+  URLSearchParams,
+  location: { origin: "http://localhost", href: "http://localhost/", pathname: "/", search: "" },
   fetch(url) {
     const parsed = new URL(url, "http://localhost");
     const key = parsed.pathname + parsed.search;
@@ -98,24 +99,34 @@ async function main() {
   sandbox.metabrowser.ensureAsset = async (name) => {
     ensureAssetCalls.push(name);
   };
+  const pluginLoadCalls = [];
   sandbox.metabrowser.builtins = {};
+  sandbox.metabrowser.plugins = {
+    async load(name) {
+      pluginLoadCalls.push(name);
+      if (name === "markdown") {
+        return {
+          mountRendered: () => {},
+          renderSource: () => {},
+        };
+      }
+      if (name === "agents") {
+        return {
+          loadLogRenderers: async () => ({
+            renderLog: (container) => {
+              container.innerHTML = "agent-log:rendered";
+            },
+            renderRaw: (container) => {
+              container.innerHTML = "agent-log:raw";
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected plugin load: ${name}`);
+    },
+  };
   sandbox.metabrowser.ensureKindAssets = async (kind) => {
     ensureKindCalls.push(kind);
-    if (kind === "markdown") {
-      sandbox.metabrowser.builtins.markdown = {
-        mountRendered: () => {},
-        renderSource: () => {},
-      };
-    } else if (kind === "agent-log") {
-      sandbox.metabrowser.builtins.agentLog = {
-        renderLog: (container) => {
-          container.innerHTML = "agent-log:rendered";
-        },
-        renderRaw: (container) => {
-          container.innerHTML = "agent-log:raw";
-        },
-      };
-    }
   };
   await loadPluginScripts(
     metaprocPluginRoot,
@@ -194,11 +205,15 @@ async function main() {
   retriedFailureRequests[1].resolve(ok({ viz: { name: "recovered" } }));
   await retryVisualRender;
 
+  const renderedContainer = { name: "rendered", innerHTML: "" };
+  await sandbox.metabrowser
+    .getRegisteredView("process-spec", "rendered")
+    .render(renderedContainer, {});
   const charts = sandbox.metabrowser.getRegisteredView("runpool-log", "charts");
   const logContainer = { name: "log", innerHTML: "" };
-  sandbox.metabrowser.getRegisteredView("runpool-log", "log").render(logContainer, {});
+  await sandbox.metabrowser.getRegisteredView("runpool-log", "log").render(logContainer, {});
   const rawLogContainer = { name: "raw-log", innerHTML: "" };
-  sandbox.metabrowser.getRegisteredView("process-log", "raw").render(rawLogContainer, {});
+  await sandbox.metabrowser.getRegisteredView("process-log", "raw").render(rawLogContainer, {});
   const firstCharts = { name: "first-charts", innerHTML: "" };
   const secondCharts = { name: "second-charts", innerHTML: "" };
   const firstChartsRender = charts.render(firstCharts, { path: "run/.logs/pool.jsonl" });
@@ -334,6 +349,7 @@ async function main() {
         "/api/plugin/metaproc/viz-model?run_dir=runs%2Fcurrent",
       ),
       ensureKindCalls,
+      pluginLoadCalls,
       ensureAssetCalls,
       renderedViewRegistered: Boolean(
         sandbox.metabrowser.getRegisteredView("process-spec", "rendered"),

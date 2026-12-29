@@ -1350,6 +1350,8 @@ def build_plan(
                 with_=dict(step.with_ or {}),  # pyright: ignore[reportCallIssue]  # Pydantic populate_by_name: field name accepted at runtime; `with` alias is Python keyword
                 inputs=resolved_inputs,
                 outputs=resolved_outputs,
+                sources=list(step.sources),
+                combines=step.combines,
                 env=resolved_env,
                 needs=list(dict.fromkeys([*step.needs, *ref_needs])),
                 on_failure=step.on_failure,

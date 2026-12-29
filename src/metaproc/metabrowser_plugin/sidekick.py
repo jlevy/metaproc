@@ -155,6 +155,16 @@ def _relativize_viz_paths(viz: Any) -> None:
         if node.dep is not None:
             node.dep.path = relativize_path(node.dep.path) or node.dep.path
             node.dep.source_path = relativize_path(node.dep.source_path) or node.dep.source_path
+        if node.source is not None:
+            node.source.source_path = (
+                relativize_path(node.source.source_path) or node.source.source_path
+            )
+        if node.artifact is not None:
+            if node.artifact.path is not None:
+                node.artifact.path = relativize_path(node.artifact.path) or node.artifact.path
+            node.artifact.source_path = (
+                relativize_path(node.artifact.source_path) or node.artifact.source_path
+            )
         if node.process is not None:
             _relativize_process_header_paths(node.process)
     if viz.progress is not None:
