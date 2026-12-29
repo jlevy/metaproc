@@ -27,6 +27,7 @@ from metaproc.models.authored import (
     ParseConfig,
     RepeatPolicy,
     RetryPolicy,
+    ReusePolicy,
     StepSpend,
 )
 
@@ -116,7 +117,7 @@ class DefaultsBlock(BaseModel):
     adapters: dict[str, AdapterSummary] = Field(default_factory=dict)
     default_execution_profile: str | None = None
     recommended_execution_profiles: list[str] = Field(default_factory=list)
-    reuse_policy: str = "validated_outputs"
+    reuse_policy: Literal["validated_outputs"] = "validated_outputs"
     retry: RetryPolicy | None = None
 
 
@@ -186,7 +187,7 @@ class StepDetails(BaseModel):
     max_budget_usd: float | None = None
     token_budget: int | None = None
     spend: StepSpend | None = None
-    reuse_policy: Literal["validated_outputs", "exact_inputs", "never"] | None = None
+    reuse_policy: ReusePolicy | None = None
     on_failure: Literal["block", "continue"] = "block"
     execution_profile: str | None = None
     artifact_namespace: str | None = None

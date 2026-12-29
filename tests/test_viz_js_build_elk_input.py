@@ -509,7 +509,7 @@ def test_render_side_panel_process_shows_defaults_and_schemas_and_body() -> None
                 "default_adapter": "main",
                 "default_execution_profile": "pi-fast",
                 "recommended_execution_profiles": ["pi-fast", "gemini-flash"],
-                "reuse_policy": "exact_inputs",
+                "reuse_policy": "validated_outputs",
                 "adapters": {
                     "main": {"type": "pi-cli", "model": "sonnet", "provider": "anthropic"}
                 },
@@ -535,7 +535,7 @@ def test_render_side_panel_process_shows_defaults_and_schemas_and_body() -> None
     assert "main" in html
     assert "pi-fast" in html
     assert "gemini-flash" in html
-    assert "exact_inputs" in html
+    assert "validated_outputs" in html
     assert "max=5" in html  # defaults.retry
     assert "Operator inputs" in html
     assert "data/roster.md" in html

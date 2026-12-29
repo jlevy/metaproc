@@ -7,6 +7,7 @@ import decimal
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 from ruamel.yaml import YAMLError
@@ -184,6 +185,34 @@ def validate_framework_template_names(spec: ProcessSpec) -> list[str]:
         for name, io_spec in step.outputs.items():
             _check(io_spec.path, f"step '{step.id}' output '{name}'")
     return errors
+
+
+def validate_mapped_composite_reuse_policies(
+    spec: ProcessSpec,
+    *,
+    enclosing_composite: str,
+    root_step_id: str,
+    enclosing_kind: Literal["mapped", "repeated"] = "mapped",
+) -> list[str]:
+    """Reject ``reuse_policy: never`` on steps inside a mapped or repeated composite.
+
+    Completed scopes of a mapped (``for_each``) or repeated (``repeat``) composite are
+    skipped at the parent level without re-entering their child DAG, so a child step
+    declaring ``never`` would be silently skipped on resume. The remedy names
+    *root_step_id* (which ``--from`` can actually select), never an unselectable nested
+    step ID.
+    """
+    scope_desc = "completed item scopes" if enclosing_kind == "mapped" else "completed loops"
+    return [
+        (
+            f"step '{step.id}' in process '{spec.name}': reuse_policy 'never' is not "
+            f"supported inside {enclosing_kind} composite step '{enclosing_composite}' "
+            f"because {scope_desc} are not re-entered on resume; use 'validated_outputs' "
+            f"or re-run with --from {root_step_id} --force"
+        )
+        for step in spec.steps
+        if step.reuse_policy == "never"
+    ]
 
 
 _DIR_OUTPUT_EXCLUDED_NAMES: frozenset[str] = frozenset(

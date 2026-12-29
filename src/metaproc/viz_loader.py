@@ -12,11 +12,19 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from metaproc.commands.helpers import load_process_spec, resolve_process_path
 from metaproc.engine.build_plan import build_plan
-from metaproc.engine.process_scope import expand_process_vars
+from metaproc.engine.placeholders import resolve_templates
+from metaproc.engine.process_scope import (
+    expand_process_vars,
+    is_dep_ref,
+    parse_dep_ref,
+    resolve_process_dep_path,
+)
 from metaproc.engine.run_status import scan_step_progress
+from metaproc.engine.validation import validate_mapped_composite_reuse_policies
 from metaproc.io import fmf_read, read_yaml_file
 from metaproc.models.authored import ProcessSpec
 from metaproc.models.execution_profile import ExecutionProfile
@@ -72,6 +80,78 @@ def load_plan_bundle(
     )
 
 
+def _resolve_child_params(
+    parent_vars: Mapping[str, str], with_mappings: Mapping[str, str] | None
+) -> dict[str, str]:
+    """Mirror runtime composite child variable inheritance and ``with:`` expansion."""
+    child_vars = dict(parent_vars)
+    if with_mappings:
+        for key, template in with_mappings.items():
+            child_vars[key] = resolve_templates(template, parent_vars)
+    return child_vars
+
+
+def validate_static_composite_specs(
+    process_path: Path,
+    params: Mapping[str, str] | None = None,
+    *,
+    _active_paths: tuple[Path, ...] = (),
+    _enclosing_boundary: tuple[Literal["mapped", "repeated"], str, str] | None = None,
+    _root_step_id: str | None = None,
+) -> None:
+    """Validate static composite child specs without resolving execution profiles.
+
+    Checks readability, composite cycles, authored schema validity, and
+    mapped/repeated-composite ``reuse_policy: never`` restrictions. Used by
+    ``run-process --cloud`` so remote execution-profile and namespace planning
+    stay on the orchestrator host.
+    """
+    resolved_path = resolve_process_path(process_path)
+    canonical_path = resolved_path.resolve()
+    if canonical_path in _active_paths:
+        chain = " -> ".join(path.name for path in (*_active_paths, canonical_path))
+        raise ValueError(f"composite process cycle detected: {chain}")
+    active_paths = (*_active_paths, canonical_path)
+    spec = load_process_spec(resolved_path)
+    if _enclosing_boundary is not None:
+        reuse_errors = validate_mapped_composite_reuse_policies(
+            spec,
+            enclosing_kind=_enclosing_boundary[0],
+            enclosing_composite=_enclosing_boundary[1],
+            root_step_id=_enclosing_boundary[2],
+        )
+        if reuse_errors:
+            raise ValueError("invalid reuse policies:\n  " + "\n  ".join(reuse_errors))
+    expanded = expand_process_vars(spec, dict(params or {}), process_dir=resolved_path.parent)
+    for step in spec.steps:
+        if step.mode != "composite" or not step.uses or not is_dep_ref(step.uses):
+            continue
+        dep_name = parse_dep_ref(step.uses, context=f"step '{step.id}' uses")
+        dep = spec.deps.get(dep_name)
+        if dep is None or dep.produced_by is not None:
+            continue
+        child_path = _resolve_child_path(
+            resolved_path,
+            resolve_process_dep_path(dep.path, expanded, resolved_path.parent),
+        )
+        if not child_path.exists():
+            continue
+        child_root_step_id = _root_step_id or step.id
+        child_boundary = _enclosing_boundary
+        if child_boundary is None:
+            if step.for_each is not None:
+                child_boundary = ("mapped", step.id, child_root_step_id)
+            elif step.repeat is not None:
+                child_boundary = ("repeated", step.id, child_root_step_id)
+        validate_static_composite_specs(
+            child_path,
+            _resolve_child_params(expanded, step.with_),
+            _active_paths=active_paths,
+            _enclosing_boundary=child_boundary,
+            _root_step_id=child_root_step_id,
+        )
+
+
 def load_plan_bundle_from_run(run_dir: Path) -> PlanBundle | None:
     """Best-effort recursive bundle reload from an immutable run config."""
     config_path = run_config_file(run_dir)
@@ -106,7 +186,15 @@ def _load_bundle(
     validate_spec: bool,
     resolved_root: tuple[ProcessSpec, Plan] | None = None,
     launch: PlanBundleLaunch | None = None,
+    _active_paths: tuple[Path, ...] = (),
+    _enclosing_boundary: tuple[Literal["mapped", "repeated"], str, str] | None = None,
+    _root_step_id: str | None = None,
 ) -> PlanBundle:
+    canonical_path = process_path.resolve()
+    if canonical_path in _active_paths:
+        chain = " -> ".join(path.name for path in (*_active_paths, canonical_path))
+        raise ValueError(f"composite process cycle detected: {chain}")
+    active_paths = (*_active_paths, canonical_path)
     if resolved_root is None:
         spec = load_process_spec(process_path)
         expanded = expand_process_vars(spec, params, process_dir=process_path.parent)
@@ -123,18 +211,39 @@ def _load_bundle(
             profile_model_overrides=launch.profile_model_overrides if launch else None,
             namespace_default_models=launch.namespace_default_models if launch else None,
         )
+        parent_vars = expanded
     else:
         spec, plan = resolved_root
+        parent_vars = {**plan.params, **params}
+    if validate_spec and _enclosing_boundary is not None:
+        reuse_errors = validate_mapped_composite_reuse_policies(
+            spec,
+            enclosing_kind=_enclosing_boundary[0],
+            enclosing_composite=_enclosing_boundary[1],
+            root_step_id=_enclosing_boundary[2],
+        )
+        if reuse_errors:
+            raise ValueError("invalid reuse policies:\n  " + "\n  ".join(reuse_errors))
     body = _extract_body_markdown(process_path)
     children: dict[str, PlanBundle] = {}
     authored_steps = {step.id: step for step in spec.steps}
     for step in plan.steps:
         if step.mode == "composite" and step.uses_path:
+            authored_step = authored_steps[step.step_id]
+            # A child spec produced by an earlier step in this process may be absent
+            # (first launch) or stale (before --from <producer> --force regenerates it).
+            # Leave its validation to runtime scope preparation so stale generated specs
+            # never block regeneration.
+            if validate_spec and authored_step.uses and is_dep_ref(authored_step.uses):
+                dep_name = parse_dep_ref(authored_step.uses, context=f"step '{step.step_id}' uses")
+                dep = spec.deps.get(dep_name)
+                if dep is not None and dep.produced_by is not None:
+                    continue
             child_path = _resolve_child_path(process_path, step.uses_path)
             if child_path.exists():
                 child_launch = None
                 if launch is not None:
-                    pinned = authored_steps[step.step_id].execution_profile
+                    pinned = authored_step.execution_profile
                     child_profile = (
                         (step.execution_profile or pinned) if pinned else launch.adapter_override
                     )
@@ -143,8 +252,21 @@ def _load_bundle(
                         adapter_override=child_profile,
                         artifact_namespace=step.artifact_namespace,
                     )
+                child_root_step_id = _root_step_id or step.step_id
+                child_boundary = _enclosing_boundary
+                if child_boundary is None:
+                    if step.fan_out is not None:
+                        child_boundary = ("mapped", step.step_id, child_root_step_id)
+                    elif step.repeat is not None:
+                        child_boundary = ("repeated", step.step_id, child_root_step_id)
                 children[step.step_id] = _load_bundle(
-                    child_path, dict(step.with_), validate_spec=validate_spec, launch=child_launch
+                    child_path,
+                    _resolve_child_params(parent_vars, step.with_),
+                    validate_spec=validate_spec,
+                    launch=child_launch,
+                    _active_paths=active_paths,
+                    _enclosing_boundary=child_boundary,
+                    _root_step_id=child_root_step_id,
                 )
     return PlanBundle(
         plan=plan,

@@ -549,7 +549,7 @@ def test_discover_rejects_completed_status_from_another_run(tmp_path):
                 step_def,
                 output_paths=output_paths,
                 params={},
-                reuse_policy="trust_state",
+                validate_outputs=False,
                 run_dir=tmp_path,
                 expected_run_id="predict/current-run",
             )
@@ -595,12 +595,7 @@ def test_discover_rejects_duplicate_resolved_item_keys_before_state_writes(tmp_p
 
 
 def test_discover_revalidates_completed_with_validated_outputs_policy(tmp_path):
-    """reuse_policy=validated_outputs: completed items with missing outputs are demoted to actionable.
-
-    Scenario: AAPL was marked completed on a prior run, but its declared output file
-    no longer exists (e.g. deleted, wrong path, different environment). The default
-    reuse_policy is 'validated_outputs' — discovery must re-validate and retry.
-    """
+    """validate_outputs=True: completed items with missing outputs are demoted to actionable."""
 
     progress_path = tmp_path / "progress.md"
     _write_progress(
@@ -645,7 +640,7 @@ def test_discover_revalidates_completed_with_validated_outputs_policy(tmp_path):
         step_def,
         output_paths=step_outputs,
         params={},
-        reuse_policy="validated_outputs",
+        validate_outputs=True,
         run_dir=tmp_path,
     )
     # AAPL demoted to actionable because prediction.yaml is missing
@@ -655,7 +650,7 @@ def test_discover_revalidates_completed_with_validated_outputs_policy(tmp_path):
 
 
 def test_discover_trust_state_skips_revalidation(tmp_path):
-    """reuse_policy=trust_state: completed items are filtered without checking outputs."""
+    """validate_outputs=False: completed items are filtered without checking outputs."""
 
     progress_path = tmp_path / "progress.md"
     _write_progress(
@@ -699,17 +694,67 @@ def test_discover_trust_state_skips_revalidation(tmp_path):
         step_def,
         output_paths=step_outputs,
         params={},
-        reuse_policy="trust_state",
+        validate_outputs=False,
         run_dir=tmp_path,
     )
-    # AAPL filtered even though output missing — trust_state skips re-validation
+    # AAPL filtered even though output missing — validate_outputs=False skips re-validation
     assert len(discovery.actionable_contexts) == 0
     assert len(discovery.filtered_items) == 1
     assert discovery.filtered_items[0].context["ticker"] == "AAPL"
 
 
+def test_discover_skip_completed_false_returns_completed_items_as_actionable(tmp_path):
+    """skip_completed=False: completed items are returned as actionable."""
+    progress_path = tmp_path / "progress.md"
+    _write_progress(
+        progress_path,
+        """\
+        - ticker: AAPL
+          sector: technology
+          status: pending
+        """,
+    )
+    aapl_dir = tmp_path / "technology" / "AAPL"
+    aapl_dir.mkdir(parents=True)
+    (aapl_dir / "prediction.yaml").write_text("prediction: ok\n")
+    aapl_state = tmp_path / STATE_DIR / TASKS_SUBDIR / "predict-ticker" / "AAPL"
+    aapl_state.mkdir(parents=True)
+    write_status_at(
+        aapl_state,
+        StatusRecord(
+            run_id="predict/2026-03-24",
+            step_id="predict-ticker",
+            item={"ticker": "AAPL", "sector": "technology"},
+            state="completed",
+            attempt=1,
+            started_at="2026-03-24T12:00:00",
+        ),
+    )
+    step_outputs = {
+        "prediction": IOSpec(path=f"{tmp_path}/{{{{sector}}}}/{{{{ticker}}}}/prediction.yaml"),
+    }
+    step_def = ProcessStep(
+        id="predict-ticker",
+        mode="agent",
+        for_each=ForEach(
+            over="progress", bind="ticker", bind_fields=["ticker", "sector"], key="{{ticker}}"
+        ),
+        outputs=step_outputs,
+    )
+    discovery = discover_items_from_source(
+        progress_path,
+        step_def,
+        output_paths=step_outputs,
+        params={},
+        skip_completed=False,
+        run_dir=tmp_path,
+    )
+    assert [ctx["ticker"] for ctx in discovery.actionable_contexts] == ["AAPL"]
+    assert discovery.filtered_items == []
+
+
 def test_discover_validated_outputs_passes_when_output_exists(tmp_path):
-    """reuse_policy=validated_outputs: completed items with valid outputs stay filtered."""
+    """validate_outputs=True: completed items with valid outputs stay filtered."""
 
     progress_path = tmp_path / "progress.md"
     _write_progress(
@@ -755,7 +800,7 @@ def test_discover_validated_outputs_passes_when_output_exists(tmp_path):
         step_def,
         output_paths=step_outputs,
         params={},
-        reuse_policy="validated_outputs",
+        validate_outputs=True,
         run_dir=tmp_path,
     )
     assert len(discovery.actionable_contexts) == 0

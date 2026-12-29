@@ -82,21 +82,19 @@ def discover_items_from_source(
     *,
     output_paths: dict[str, IOSpec] | None = None,
     params: dict[str, str] | None = None,
-    reuse_policy: str | None = "validated_outputs",
+    validate_outputs: bool = True,
+    skip_completed: bool = True,
     run_dir: Path | None = None,
     expected_run_id: str | None = None,
 ) -> FanOutDiscovery:
     """Extract actionable item contexts from a fan-out source file.
 
-    ``reuse_policy`` controls how previously-completed items are treated:
-    - ``validated_outputs`` (default): re-check that declared outputs exist on disk;
-      demote to actionable if any are missing or invalid.
-    - ``trust_state``: filter any item with state=completed/cached without re-checking.
-
-    Passing ``None`` (same type as a step's optional ``reuse_policy`` field)
-    is treated as trust-state — i.e. do not re-validate — matching the
-    pre-existing runtime behavior at call sites that pass the step field
-    through without a local default.
+    - ``skip_completed=True`` (default) filters items whose durable task state is
+      ``completed`` or ``cached``; ``skip_completed=False`` returns them as actionable.
+    - ``validate_outputs=True`` (default) re-checks declared outputs on disk before
+      skipping a completed item and demotes it to actionable when any output is missing
+      or invalid; ``validate_outputs=False`` trusts ``status.yaml`` (used by callers
+      that run their own per-item checks afterward).
     """
     try:
         typed = load_frontmatter_typed(source_path)
@@ -173,11 +171,10 @@ def discover_items_from_source(
                     continue
                 state = status_record.state
                 if state in ("completed", "cached"):
-                    if (
-                        reuse_policy == "validated_outputs"
-                        and output_paths
-                        and artifact_dir is not None
-                    ):
+                    if not skip_completed:
+                        actionable_contexts.append(context)
+                        continue
+                    if validate_outputs and output_paths and artifact_dir is not None:
                         output_errors = validate_item_outputs(
                             artifact_dir, output_paths, variables=item_vars
                         )

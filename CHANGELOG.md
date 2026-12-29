@@ -7,6 +7,51 @@ development series.
 
 ## [Unreleased][unreleased]
 
+### Added
+
+- **Per-step `reuse_policy: never` on scalar leaf steps.** Scalar `mode: code`, `agent`,
+  and `manual` steps (including repeated scalar steps) outside mapped or repeated
+  composites now honor `reuse_policy: never` on resume: `code` and `agent` steps open a
+  fresh attempt, completed `manual` steps rotate `manual-ack.yaml` to
+  `manual-ack.yaml.stale` (including when invalidated by an upstream cascade or
+  `--force`) and wait for a fresh acknowledgment while preserving acknowledgments
+  written after an interrupted or failed attempt, and completed `repeat` loops
+  invalidate downstream as a replacement loop and restart cleanly while incomplete loops
+  resume from their saved iteration.
+  `metaproc override --satisfied` and `--from` ancestor checks continue to work,
+  `run-process --dry-run` marks `reuse: never`, and invalid placements
+  (`defaults.reuse_policy: never`, `for_each`, `composite`, or steps inside a mapped or
+  repeated composite’s child tree) are rejected at validation time with clear remedies.
+- **Automatic input-file digest reuse for scalar `mode: code` steps.** Under the default
+  `reuse_policy: validated_outputs`, scalar `mode: code` steps now record `item_inputs`
+  (SHA-256 digests of declared input files) in `result.yaml`, matching mapped
+  `mode: code` steps. When a declared input file changes—such as output rewritten by an
+  upstream `reuse_policy: never` step—the scalar code step and its descendants re-run
+  automatically without a blind cascade across unchanged steps or downstream mapped
+  items. Composite-delivered `collect:` manifests forwarded via `with:` remain owned by
+  `collected-inputs.yaml`.
+
+### Changed
+
+- **Two-value `reuse_policy` (`validated_outputs` | `never`); `exact_inputs` retired.**
+  `ReusePolicy` is now closed to `Literal["validated_outputs", "never"]`. Specs setting
+  `reuse_policy: exact_inputs` fail validation with a migration message directing them
+  to `validated_outputs` (which now performs automatic input-file digest reuse on all
+  `mode: code` steps).
+  `discover_items_from_source` replaces its string `reuse_policy` and `"trust_state"`
+  sentinel with explicit `validate_outputs` and `skip_completed` booleans.
+
+### Fixed
+
+- **Composite cycle detection and clean exit-code-2 validation errors.**
+  `load_plan_bundle` now detects cyclic composite references (self-loops and mutual
+  cycles) and raises a `ValueError` naming the cycle chain instead of recursing to a
+  stack overflow. `run-process` (including `--dry-run` and `--cloud` before GCP
+  preflight) and `metaproc plan --format svg|html` validate static composite children
+  and wrap `OSError`/`TypeError`/`ValueError` as `ValidationError` (exit code 2, no
+  traceback), while skipping `produced_by` generated child specs until runtime scope
+  entry so stale generated specs never block `--from <producer> --force`.
+
 ## [0.8.0][] - 2026-12-29
 
 ### Added

@@ -114,6 +114,26 @@ class AdapterConfig(BaseModel):
 
 # ── Shared / nested ─────────────────────────────────────────────
 
+ReusePolicy = Literal["validated_outputs", "never"]
+
+
+def _validate_reuse_policy_input(value: object, *, allow_never: bool) -> object:
+    """Give explicit errors for retired ``exact_inputs`` and process-wide ``never``."""
+    if value is None:
+        return None
+    if value == "exact_inputs":
+        raise ValueError(
+            "reuse_policy 'exact_inputs' has been retired: 'validated_outputs' automatically "
+            "checks step fingerprints, collected fan-in outcomes, and declared mode:code input "
+            "digests; use 'validated_outputs' (default) or 'never' for always-run steps"
+        )
+    if value == "never" and not allow_never:
+        raise ValueError(
+            "defaults.reuse_policy cannot be 'never': set reuse_policy 'never' on individual "
+            "steps so process-wide resumability is preserved (use --force to re-run all steps)"
+        )
+    return value
+
 
 class ProcessDefaults(BaseModel):
     """Process-level defaults inherited by all steps.
@@ -126,8 +146,13 @@ class ProcessDefaults(BaseModel):
     default_adapter: str = "default"
     default_execution_profile: str | None = None
     recommended_execution_profiles: list[str] = Field(default_factory=list)
-    reuse_policy: str = "validated_outputs"
+    reuse_policy: Literal["validated_outputs"] = "validated_outputs"
     retry: RetryPolicy | None = None
+
+    @field_validator("reuse_policy", mode="before")
+    @classmethod
+    def _check_defaults_reuse_policy(cls, value: object) -> object:
+        return _validate_reuse_policy_input(value, allow_never=False)
 
     @property
     def default_adapter_config(self) -> AdapterConfig:
@@ -780,7 +805,12 @@ class ProcessStep(BaseModel):
     spend: StepSpend | None = None
 
     # reuse policy
-    reuse_policy: str | None = None
+    reuse_policy: ReusePolicy | None = None
+
+    @field_validator("reuse_policy", mode="before")
+    @classmethod
+    def _check_step_reuse_policy(cls, value: object) -> object:
+        return _validate_reuse_policy_input(value, allow_never=True)
 
     # failure propagation
     on_failure: Literal["block", "continue"] = Field(
@@ -800,6 +830,19 @@ class ProcessStep(BaseModel):
     @model_validator(mode="after")
     def validate_step_contract(self) -> ProcessStep:
         """Validate mode-specific field requirements."""
+        if self.reuse_policy == "never":
+            if self.for_each is not None:
+                raise ValueError(
+                    f"step '{self.id}': reuse_policy 'never' requires a scalar step; "
+                    "mapped mode:code steps already re-run changed items via item_inputs under "
+                    "'validated_outputs', or use --from <step> --force to re-run all items"
+                )
+            if self.mode == "composite":
+                raise ValueError(
+                    f"step '{self.id}': reuse_policy 'never' applies to leaf steps "
+                    "(agent, code, manual), not composite steps; set reuse_policy 'never' "
+                    "on the child step(s) that must always run, or use --from <step> --force"
+                )
         if self.repeat is not None:
             if self.mode not in {"agent", "code", "composite"} or self.for_each is not None:
                 raise ValueError(
