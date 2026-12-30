@@ -10,24 +10,13 @@ listed on GitHub. See the [changelog](CHANGELOG.md) and
 
 ## Release Follow-Ups
 
-- **Re-port the Metabrowser plugin to browser SDK 0.7**: the port’s plugin code is in
-  main and runs on the pinned Metabrowser 0.9.1, so only the host contract was withdrawn
-  for v0.6.1 — the `metabrowser==0.12.0` pin, its cool-off exception and cutoff, and the
-  manifest’s `sdk_version = "0.7"`. 0.12.0 declares `softschema==0.8.1` while Metaproc
-  requires `softschema>=0.9.1,<0.10`, and `[tool.uv] override-dependencies` resolves
-  that only for this workspace: an override never reaches wheel metadata, so the
-  published extra could not install.
-  Blocked on a Metabrowser release whose declared range admits Softschema 0.9. Once one
-  exists, restore the pin, the cutoff entry, and the manifest version together, verify
-  `metaproc[browser]` installs from a built wheel, and ship it in a minor release.
-  Plugin discovery requires the host and the manifest to use the same SDK version.
 - **Decide the Gemini `respectGitIgnore` default** (`mp-x1qh`): v0.4.0 shipped
   `respectGitIgnore: False`, so a Gemini step can read ignored files including `.env`.
-  Disclosure has landed — the amended [v0.4.0 notes](docs/project/releases/v0.4.0.md)
+  Disclosure has landed—the amended [v0.4.0 notes](docs/project/releases/v0.4.0.md)
   carry it, the shipped design doc states it, and the
   [v0.4.1](docs/project/releases/v0.4.1.md), [v0.5.0](docs/project/releases/v0.5.0.md),
-  and [v0.6.0](docs/project/releases/v0.6.0.md) notes repeat it as a standing caution —
-  so what remains is the behavior question disclosure does not settle: whether reading
+  and [v0.6.0](docs/project/releases/v0.6.0.md) notes repeat it as a standing caution—so
+  what remains is the behavior question disclosure does not settle: whether reading
   ignored files should become opt-in per step or per profile.
 
 ## Active Development

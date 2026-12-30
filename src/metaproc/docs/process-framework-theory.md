@@ -1,3 +1,7 @@
+---
+title: Process Framework Theory
+description: The general execution model beneath any process framework—core objects, contracts, planning, dependencies, admission, state, visibility, loops, and Metaproc’s mapping.
+---
 # Process Framework Theory
 
 > **Scope.** This document is the general model: what any process framework must decide,
@@ -164,7 +168,7 @@ replanning yields the identical plan.
 
 **Dynamic planning** means some work is only knowable mid-run, because a step’s output
 determines what later work exists.
-The canonical shape: survey a large collection cheaply, then send only the interesting
+The standard shape: survey a large collection cheaply, then send only the interesting
 subset through expensive work.
 The roster of the later step *is an artifact produced by an earlier step*.
 
@@ -396,7 +400,7 @@ Concretely:
 Note what is *not* required: determinism.
 A step backed by a model or an external service may produce a different but equally
 valid output on each attempt.
-What must be exactly-once is the **commit**, not the computation.
+What must be exactly once is the **commit**, not the computation.
 
 Retry and re-execution then separate cleanly into two ideas.
 A **retry** is a new attempt at the same task, warranted when the failure’s evidence
@@ -456,8 +460,8 @@ Every failure belongs to one of three layers, and the layer decides who acts on 
 - **Domain:** the artifact is valid, and what its content *means* is a judgment the
   domain owns: a verdict, not a malfunction, and not something the framework may act on.
 
-The operational layer’s load-bearing split is retriability, and it is three-way rather
-than two:
+The operational layer’s central split is retriability, and it is three-way rather than
+two:
 
 - **Known retriable** (a rate limit, a transient server error, a timeout): the framework
   absorbs these. Retry within the declared budget; pause and resume where the provider
@@ -578,7 +582,8 @@ Everything so far describes one pass: plan, execute, finish.
 
 This section is about the *mechanism* of iteration.
 For what Metaproc iterates *on*, process definitions reading and rewriting other process
-definitions, see [§5 Optimization Loops and Self-Improvement](metaproc-concepts.md).
+definitions, see
+[§5 Optimization Loops and Self-Improvement](metaproc-concepts.md#5-optimization-loops-and-self-improvement).
 The sweep, ensemble, and experiment primitives named at the end of this section are
 described there as deferred work rather than shipped features.
 There is a further layer, **iterative processes**, where a whole run is the body of a
@@ -711,108 +716,98 @@ model; the rows below describe the implementation as it stands today.
 
 | Concept | Metaproc today | Where |
 | --- | --- | --- |
-| Process spec, steps, artifacts | Markdown specs with typed `deps`, `inputs`, and `outputs`; four step modes | [metaproc-design.md §6](metaproc-design.md) |
-| Contracts and keys | Declared `as:` and `parse:` shapes on deps; softschema-validated artifacts (`softschema inspect`, `softschema validate`); `for_each` `bind` and `bind_fields` declare the dispatch fields; the item key addresses per-task state | [metaproc-design.md §6.5-6.7, §13](metaproc-design.md) |
-| Static planning | Spec resolved into a `Plan` as data; `plan`, `--dry-run`, validation | [metaproc-design.md §8](metaproc-design.md) |
+| Process spec, steps, artifacts | Markdown specs with typed `deps`, `inputs`, and `outputs`; four step modes | [Authored Process Model](metaproc-design.md#authored-process-model) |
+| Contracts and keys | Declared `as:` and `parse:` shapes on deps; softschema-validated artifacts (`softschema inspect`, `softschema validate`); `for_each` `bind` and `bind_fields` declare the dispatch fields; the item key addresses per-task state | [Inputs and Outputs](metaproc-design.md#inputs-and-outputs), [for_each](metaproc-design.md#for_each), [QA and Validation](metaproc-design.md#qa-and-validation) |
+| Static planning | Spec resolved into a `Plan` as data; `plan`, `--dry-run`, validation | [Resolved Plan Model](metaproc-design.md#resolved-plan-model) |
 | Dynamic width | Fan-out rosters re-discovered at execution time, so a mid-run step may write a later step’s roster | `src/metaproc/commands/run_process.py` (execution-time `discover_items_from_source`) |
-| Fan-out | `for_each` over a declared items file, on agent and code steps; per-item retry with backoff on the agent path | [metaproc-design.md §6.7, §11, §14.1](metaproc-design.md) |
-| Dependency clauses | Step-scoped `needs` by default; `for_each.align: same_key` for eligible linear code chains; collected inputs with `require: succeeded \| finished` | [metaproc-design.md §11](metaproc-design.md), [arch-execution-model.md § Adoption Path](arch-execution-model.md#adoption-path) |
-| Task state and resume | Per-item `status.yaml`, `attempt.yaml`, `result.yaml`; stale-marker reconciliation; `--force` invalidation with audit trail | [metaproc-design.md §9-10, §19.5](metaproc-design.md), [artifact-catalog.md](artifact-catalog.md) |
-| Admission | RunPool: adaptive memory ceiling, provider ceiling, operator cap, cross-run host admission, health, kill | [arch-runpool.md](arch-runpool.md) |
-| Visibility | `status` (with `--check`), `wait`, `tail`, `pulse`, `stats`, `deps`, `structure-report`, `pool status`, `pool events`, `pool health`, `pool concurrency-timeline`, `pool rollup`, `resource-report`, `trace`; classified `FailureClass` per item; Metabrowser plugin views | [metaproc-design.md §9, §15](metaproc-design.md), [arch-runpool.md § Visibility Contract](arch-runpool.md) |
+| Fan-out | `for_each` over a declared items file on `agent`, `code`, and `composite` steps; per-item retry with backoff on agent steps and on mapped `code` steps declaring `for_each.retry` | [for_each](metaproc-design.md#for_each), [Fan-Out and Items Files](metaproc-design.md#fan-out-and-items-files), [Retry System](metaproc-design.md#retry-system) |
+| Sequential iteration | Bounded in-workspace `repeat:` on scalar `agent`, `code`, and `composite` steps (`max_iterations`, `max_duration_s`, `deadline`, `until`, `preserve_outputs`) | [Sequential Iterations](metaproc-design.md#sequential-iterations) |
+| Dependency clauses | Step-scoped `needs` by default; `for_each.align: same_key` for eligible linear code chains; collected inputs with `require: succeeded \| finished` | [Fan-Out and Items Files](metaproc-design.md#fan-out-and-items-files), [arch-execution-model.md §Adoption Path](arch-execution-model.md#adoption-path) |
+| Task state and resume | Per-item `status.yaml`, append-only `TaskAttemptRecord` history (`attempts/<attempt-id>/attempt.yaml`) with legacy `attempt.yaml` snapshot, `result.yaml`, `repeat.yaml`, `collected-inputs.yaml`, `input-bindings.yaml`; stale-marker reconciliation; `--force` invalidation with audit trail | [Runtime Model](metaproc-design.md#runtime-model), [Resumability and Publication Semantics](metaproc-design.md#resumability-and-publication-semantics), [Completion and Resumability](metaproc-design.md#completion-and-resumability), [artifact-catalog.md](artifact-catalog.md) |
+| Admission | RunPool: adaptive memory ceiling, provider ceiling, operator cap, cross-run host admission, health, kill, and one shared run-owned pool serving compatible profiles across scalar, mapped, and composite leaves | [arch-runpool.md](arch-runpool.md) |
+| Visibility | `status` (with `--check`), `wait`, `tail`, `pulse`, `stats`, `deps`, `structure-report`, `operations summary`, `operations rollup`, `pool status`, `pool events`, `pool health`, `pool concurrency-timeline`, `pool rollup`, `resource-report`, `trace`; classified `FailureClass` per item; Metabrowser plugin views | [Runtime Model](metaproc-design.md#runtime-model), [Usage and Cost Tracking](metaproc-design.md#usage-and-cost-tracking), [arch-runpool.md §Visibility Contract](arch-runpool.md#visibility-contract) |
 | Distribution | Two-tier cloud dispatch running the identical CLI against shared state, partitioned per fan-out step | [arch-cloud-execution.md](arch-cloud-execution.md) |
 
-Known deviations from the model, current as of this writing.
-These are the active design surface, not permanent properties.
-Most trace to two founding assumptions that were reasonable when made: the step was the
-original unit of execution and state, and one local orchestrator was the only writer.
+Known deviations from the model in the current implementation trace largely to two
+founding assumptions: the step was the original unit of execution and state, and one
+local orchestrator was the only writer.
 
-- **Edge granularity (test 4, partially).** Declared `needs` edges are step-scoped by
+- **Edge granularity (test 4, partially):** Declared `needs` edges are step-scoped by
   default, and the executor walks the step graph in topological levels.
   Consecutive `mode: code` fan-outs over the same item source can declare
   `align: same_key`; the engine runs those linear chains per item without a barrier
   between members. Other item-scoped shapes, including forks and agent or composite
   chains, still acquire a step boundary that their data may not require.
 
-- **Mode decides more than invocation (no test; a structural deviation).** The model’s
-  pivot is the task, but the runtime still forks on step *mode* and each branch owns
-  substantial execution policy.
-  Agent, code, and composite steps now share neutral item discovery and `run_fan_out`; a
-  mapped composite invokes each child scope in-process, so consumers no longer need a
-  code handler that launches child Metaproc commands.
+- **Mode decides more than invocation (structural deviation):** The model’s pivot is the
+  task, but the runtime still forks on step *mode* and each branch owns substantial
+  execution policy. Agent, code, and composite steps share neutral item discovery and
+  `run_fan_out`; a mapped composite invokes each child scope in-process.
   Admission, retry, lifecycle, and placement are not yet one mode-neutral invoker
   contract, and manual steps remain scalar.
-  See
-  [P8](https://github.com/jlevy/metaproc/blob/main/docs/project/design/metaproc-design-proposals.md)
-  for the remaining decomposition.
 
-- **Dependency clauses (test 5, partially).** Eligible code chains expose `same_key`
+- **Dependency clauses (test 5, partially):** Eligible code chains expose `same_key`
   mapping. Collected inputs expose `collect_all` with `succeeded` or `finished`
   requirements, `all` cardinality, and typed outcome descriptors.
   General per-input mappings, other cardinalities, and independently authored clause
-  axes remain absent.
+  axes are not implemented in the `.process.md` parser.
 
-- **Closure (test 2).** Roster re-reading works today because the level walk guarantees
+- **Closure (test 2):** Roster re-reading works today because the level walk guarantees
   the producing step finished before the consumer starts, so closure is implicit in the
-  step boundary. An event-driven scheduler removes that implicit guarantee; explicit
-  expansion generations and closure must come first.
+  step boundary rather than recorded as a durable expansion record.
 
-- **Attempt, commit, and fencing (test 12).** Per-task state exists, but attempt history
-  is a single fixed path rather than append-only records, outputs are not staged
-  attempt-privately, there is no single commit record covering a multi-output task, and
-  nothing fences a late stale attempt.
-  Sufficient for one local writer; not for distributed retry.
+- **Attempt, commit, and fencing (test 12, partially):** Orchestrated and waited paths
+  write append-only `TaskAttemptRecord` history (`attempts/<attempt-id>/attempt.yaml`)
+  and `accepted-anomalies.yaml` sidecars, while retaining the direct `attempt.yaml`
+  compatibility snapshot.
+  Outputs are still published per output rather than staged attempt-privately under a
+  single multi-output commit record, and nothing fences a late stale attempt.
 
-- **Universal admission (test 7, partially).** Scalar steps, meaning those with no
-  `for_each`, take a slot in the same host-wide namespace the fan-out pools use, so
-  independent orchestrators on one machine no longer launch over each other unseen.
-  Local `run-process` also owns one adaptive RunPool for scalar agent leaves in its
-  initial single-profile topology, including leaves reached through mapped composites.
-  The pool adds memory-pressure response and process-tree supervision across those
-  scopes. The outer host gate remains count-based and deliberately best-effort; command
-  subprocesses and multi-profile runs do not yet share this pool.
+- **Universal admission (test 7, partially):** Scalar steps take a slot in the same
+  host-wide namespace the fan-out pools use, so independent orchestrators on one machine
+  coordinate against the host limit.
+  Local `run-process` owns one adaptive RunPool shared across scalar, mapped, and nested
+  composite agent leaves for any execution profiles whose resolved resource limits match
+  (profiles with differing limits are refused before launch).
+  Command-backed `mode: code` steps share the launch concurrency cap, and the outer host
+  gate remains count-based and best-effort.
 
-- **Task-scoped operator surface (test 3, partially).** Force and resume selection are
-  step-scoped (`--force`, `--from`, `--only`); there is no per-item force, and
-  invalidation is directory-shaped rather than causal.
+- **Task-scoped operator surface (test 3, partially):** Force and resume selection are
+  step-scoped (`--force`, `--from`, `--only`), with nested scope selectors
+  (`--only-scope-step`, `--scope-through-target`) for composite items; there is no
+  per-item causal force, and invalidation is directory-shaped rather than causal.
 
-- **Semantics versioning (test 16).** Process specs carry no semantics version, and the
-  resolved plan is not persisted as the authority that resume executes.
+- **Semantics versioning (test 16):** Process specs carry no `process_semantics`
+  version, and `run-plan.yaml` records declarative plan facts rather than serving as the
+  scheduler authority that resume executes.
 
-- **Effects and finalization (test 15).** No finalization or receipted-effect protocol
+- **Effects and finalization (test 15):** No finalization or receipted-effect protocol
   exists; delivering a run’s results is an out-of-band operator action.
 
-- **Blocker and bottleneck attribution (test 13, partially).** Run, pool, and resource
-  views are rich, but per-task blocker reasons and the current blocking structure are
-  derivable from state rather than a first-class view.
+- **Blocker and bottleneck attribution (test 13, partially):** Run, pool, operations,
+  and resource views are rich, but per-task blocker reasons and the current blocking
+  structure are derivable from state rather than a first-class view.
 
-- **Failure evidence (test 13, partially).** The other half of the same test.
-  A task that fails its output contract now records classified evidence beside the human
-  sentence: which output failed, against which contract, which invariant refused it, and
-  where in the document.
-  The retry decision reads that record rather than the sentence describing it.
-  Failures arriving from anywhere else, an exit code, a timeout, a killed process, are
-  still a single string, so evidence is classified where the framework does the refusing
-  and prose everywhere else.
+- **Failure evidence (test 13, partially):** A task that fails its output contract
+  records classified `OutputFailure` evidence beside the human sentence (which output
+  failed, against which contract, which invariant refused it, and where in the
+  document), and the retry decision reads that record rather than prose.
+  Operational failures carry `failure_class` alongside the error string.
 
-- **Loops (test 14).** Iteration is not first-class.
-  The conceptual frame exists in [metaproc-concepts.md §5](metaproc-concepts.md),
-  covering the optimization loops, and sweep, ensemble, and experiment composition is a
-  named proposal in
-  [metaproc-design-proposals.md P7](https://github.com/jlevy/metaproc/blob/main/docs/project/design/metaproc-design-proposals.md);
-  today a loop driver lives outside the framework.
+- **Loops (test 14, partially):** Bounded in-workspace refinement ships as `repeat:` on
+  scalar `agent`, `code`, and `composite` steps, and `compare-matrix` compares results
+  across runs. Outer cross-run loop drivers (sweeps, ensembles, and automated
+  experiments) remain outside the framework; see
+  [metaproc-concepts.md §5](metaproc-concepts.md#5-optimization-loops-and-self-improvement).
 
-- **Failure placement, aggregate half (test 17).** Per-item records carry a classified
-  failure reason and pool events carry it in real time, but no aggregate view buckets a
-  run’s failures by layer or class: run status and `--check` are binary, so “what kind
-  of failing is this run doing” still requires reading per-item records.
+- **Failure placement, aggregate half (test 17, partially):** Per-item records and
+  `TaskAttemptRecord` history carry dispositions and failure classes, and
+  `operations summary` / `operations rollup` and `trace --health` aggregate retries and
+  failures by class across scopes, though `status --check` itself remains binary.
 
-Design work addressing the scheduling and state items, meaning task-level ready-set
-scheduling over dependency clauses, expansion closure, attempt fencing with single
-commits, and admission authorities at their true scopes, is under active consideration.
-See [TODO.md](https://github.com/jlevy/metaproc/blob/main/TODO.md) and
-[metaproc-design-proposals.md](https://github.com/jlevy/metaproc/blob/main/docs/project/design/metaproc-design-proposals.md)
-for current status.
+For the durable contracts that instantiate this model and the executable reference
+implementation, see [execution-model-design.md](execution-model-design.md) and
+[arch-execution-model.md](arch-execution-model.md).
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

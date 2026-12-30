@@ -14,7 +14,7 @@ It is an example, not a contract.
 The analysis workflow is the proving ground for the framework and serves as the primary
 application profile.
 
-## 7.1 Predict Process
+### Predict Process
 
 ```yaml
 ---
@@ -108,7 +108,7 @@ Notes:
   `predict-item.runbook.md`
 - the roster is a shared process-level dep; per-item outputs stay variant-scoped
 
-## 7.2 Retro Process
+### Retro Process
 
 Retro uses the same run-id and variant layout as predict, but its static templates are
 declared as named deps instead of living in a prose convention table.
@@ -147,7 +147,7 @@ steps:
 
 Version bumps become packet/template changes on disk, not edits to process frontmatter.
 
-## 7.3 Mine Process
+### Mine Process
 
 Mine is the reference workload for fan-out, validation, publication, and cloud/local
 topology parity. The important target-state rule is that agent steps do not write
@@ -205,7 +205,7 @@ The per-item agent stage writes only into its own declared run output.
 Validation and publication are separate harness-owned steps.
 That keeps shared KB state deterministic and makes cloud/local execution equivalent.
 
-## 7.4 Learn Process
+### Learn Process
 
 Learn consumes run outputs and packet manifests, then emits a candidate next packet
 version. Its approval gate is explicit in the DAG rather than hidden in prose.
@@ -222,3 +222,7 @@ Representative shape:
 
 This keeps “change the form” as an authored file change on disk, not a mutation of
 process frontmatter.
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

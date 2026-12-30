@@ -16,7 +16,7 @@ For installed CLI use, see [installation.md](../installation.md).
 
 ## 1. Install the Locked Development Environment
 
-Metaproc requires Python 3.14 or newer, uv, Node 24.18.0, and npm 11.10.0.
+Metaproc requires Python 3.14 or newer, uv, Node 24.19.0, and npm 11.10.0.
 
 ```bash
 git clone https://github.com/jlevy/metaproc.git
@@ -42,8 +42,9 @@ enforces, so `npm ci` would then refuse to install.
 [Agent toolchain bootstrap](../agent-toolchain-bootstrap.md) records the pins it
 installs and how they are guarded.
 
-`make install` syncs the exact committed Python and JavaScript lockfiles and installs
-the repository’s Lefthook checks.
+`make install` syncs the exact committed Python and JavaScript lockfiles; run
+`make hooks-install` once per checkout to install the repository’s Lefthook pre-commit
+and pre-push checks.
 Do not use an activated virtual environment or invoke `pip` directly.
 
 ## 2. Run the Offline End-to-End Smoke
@@ -135,12 +136,12 @@ isolated installed-wheel smoke.
 
 ## Where to Go Next
 
-- [Operator reference](../../src/metaproc/docs/metaproc-operator-reference.md) — run,
+- [Operator reference](../../src/metaproc/docs/metaproc-operator-reference.md): run,
   status, pool, trace, and recovery commands.
-- [Credential setup](../../src/metaproc/docs/credential-setup.runbook.md) — adapter and
+- [Credential setup](../../src/metaproc/docs/credential-setup.runbook.md): adapter and
   Secret Manager details.
-- [Adapter compatibility](adapter-compatibility.runbook.md) — provider/model routing.
-- [Cloud dispatch](../../src/metaproc/docs/cloud-dispatch.runbook.md) — live Batch
+- [Adapter compatibility](adapter-compatibility.runbook.md): provider and model routing.
+- [Cloud dispatch](../../src/metaproc/docs/cloud-dispatch.runbook.md): live Batch
   monitoring and recovery.
 
 Domain-specific process specs, schemas, fixtures, handlers, and playbooks belong in the

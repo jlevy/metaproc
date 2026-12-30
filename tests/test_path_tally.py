@@ -1,7 +1,6 @@
 """Unit tests for the hierarchical PathTally helper.
 
-Spec: src/metaproc/docs/metaproc-design.md
-§3.4 + §4.4.3.
+See ``metaproc-design.md`` ("Usage and Cost Tracking").
 """
 
 from __future__ import annotations

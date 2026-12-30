@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: File I/O Utilities (`metaproc.io`)
 
-**Date:** 2026-07-26 (last updated 2026-12-28) **Status:** Approved
+**Date:** 2026-07-26 (last updated 2026-12-30) **Status:** Approved
 
 `metaproc.io` is the curated public import surface for downstream callers and shared
 internal use. Every helper documented here is importable directly from `metaproc.io`:
@@ -41,14 +41,15 @@ renderer are local implementations.
 | `to_yaml_string` | `frontmatter_format` | Serialize to a YAML string |
 | `new_yaml` | `frontmatter_format` | Custom ruamel YAML handle (advanced) |
 | `new_dump_yaml` | `metaproc.io.yaml_dump` | `new_yaml` handle for dumping that keeps the pure-Python emitter |
-| `fmf_read` | `frontmatter_format` | Read frontmatter MD (body + metadata) |
+| `fmf_read` | `frontmatter_format` | Read frontmatter MD (body and metadata) |
 | `fmf_read_frontmatter` | `frontmatter_format` | Read frontmatter MD (metadata only) |
+| `fmf_split_frontmatter` | `frontmatter_format` | Split raw frontmatter and body offsets from a string |
 | `fmf_write` | `frontmatter_format` | Write frontmatter MD (atomic) |
 | `FmFormatError` | `frontmatter_format` | Exception raised by frontmatter parse failures |
 | `YamlSerializationError` | `frontmatter_format` | Exception raised for cyclic mapping-based writes |
-| `fmf_read_artifact` | `metaproc.io.frontmatter` | compression-aware `fmf_read` |
-| `fmf_read_frontmatter_artifact` | `metaproc.io.frontmatter` | compression-aware `fmf_read_frontmatter` |
-| `read_yaml_artifact` | `metaproc.io.frontmatter` | compression-aware `read_yaml_file` |
+| `fmf_read_artifact` | `metaproc.io.frontmatter` | Compression-aware `fmf_read` |
+| `fmf_read_frontmatter_artifact` | `metaproc.io.frontmatter` | Compression-aware `fmf_read_frontmatter` |
+| `read_yaml_artifact` | `metaproc.io.frontmatter` | Compression-aware `read_yaml_file` |
 | `atomic_output_file` | `strif` | Stage a file and publish it in one step (context manager) |
 | `atomic_write_text` | `strif` | Publish a whole string atomically (UTF-8) |
 | `atomic_write_bytes` | `strif` | Publish a whole byte buffer atomically |
@@ -91,7 +92,7 @@ module.
 | Iterate JSONL records as dicts (plain or compressed) | `metaproc.io.iter_jsonl_objects(path)` |
 | Iterate JSONL with line numbers (plain or compressed) | `metaproc.io.iter_jsonl_records(path)` |
 | Render a strict document template | `metaproc.io.render_template(text, values)` |
-| Append-only JSONL event log | `path.open("a")` + `json.dumps + "\n"` |
+| Append-only JSONL event log | `path.open("a")` and `json.dumps(...) + "\n"` |
 
 Downstream packages should use `metaproc.io` for the helpers in this table.
 These re-exports form the documented compatibility surface.
@@ -113,7 +114,7 @@ helper expresses each one here.
 | **Exclusive name creation** | One creator reserves the name; file contents may still be incomplete | `xflock` for directory locks, `path.open("x")` for files |
 | **Append** | Records accumulate; concurrent writers do not race on the file position | `path.open("a")` |
 | **Live stream** | Output as the producer writes it, incomplete by design | `path.open("w")` handed to a subprocess or a tailing reader |
-| **Private staging** | Nothing — the file has no published destination | `temp_output_file`, `temp_output_dir` |
+| **Private staging** | Nothing—the file has no published destination | `temp_output_file`, `temp_output_dir` |
 
 Only the first two require atomic publication, and in practice that means every write
 that completes a file before a reader should see it: durable state, a report, an export,
@@ -158,7 +159,7 @@ Two things atomic publication here does **not** promise:
   `commands/gzip_text.py` does, and is the in-repo reference for a write that needs it.
 - **Mode preservation.** A staged file starts with the temp file’s mode, not the
   destination’s, so replacing a file does not carry its permissions over.
-  Where the mode matters, set it on the staged path before the context exits — or use
+  Where the mode matters, set it on the staged path before the context exits—or use
   `write_secret_text`, which creates the staged file at `0o600` before the first byte
   lands rather than narrowing it afterwards.
 

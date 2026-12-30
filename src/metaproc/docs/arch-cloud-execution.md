@@ -6,7 +6,7 @@ status: Approved
 ---
 # Architecture: Cloud Execution
 
-**Date:** 2026-04-12 (last updated 2026-11-21) **Status:** Approved
+**Date:** 2026-04-12 (last updated 2026-12-30) **Status:** Approved
 
 For the overall metaproc framework design, see [metaproc-design.md](metaproc-design.md);
 for the run pool process management subsystem, see [arch-runpool.md](arch-runpool.md).
@@ -90,61 +90,25 @@ Before reclaiming that scratch storage, the downstream consumer must publish the
 accepted terminal run tree to its registered durable object-store contract and verify
 that publication under its own policy.
 
-#### 2.2.1 Target Placement Model
+#### 2.2.1 Placement Model
 
 Orchestrator placement and worker placement are separate topology axes.
-The implemented CLI still exposes them indirectly through `--cloud` and
-`--backend gcp-worker`; a future atomic CLI change will expose them as `--orchestrator`
-and `--worker`. The target vocabulary is:
+Shipped Metaproc supports three placements:
 
-```text
-metaproc run-process <spec> \
-  --orchestrator local|gcp \
-  --worker colocated|gcp
-```
-
-`colocated` means fan-out executes in the orchestrator’s environment.
-It does not mean “the operator laptop” when the orchestrator is in GCP.
-
-| Orchestrator | Worker | Meaning | Availability |
+| Command | Orchestrator | Worker | Meaning |
 | --- | --- | --- | --- |
-| `local` | `colocated` | Ordinary local process | Current |
-| `gcp` | `gcp` | Batch orchestrator and distributed Batch workers | Current through `--backend gcp-worker --cloud` |
-| `gcp` | `colocated` | One cloud execution environment owns orchestration and work | Planned |
-| `local` | `gcp` | Local interactive orchestrator with GCP workers | Planned; requires an explicit state transport |
+| `run-process --backend local` | Local host | Colocated (local RunPool) | Ordinary local process |
+| `run-process --backend gcp-worker --cloud` | GCP Batch VM (standard) | Distributed GCP Batch VMs (Spot by default) | Multi-VM cloud run sharing Filestore NFS |
+| `gcp run -- metaproc run-process --backend local` | GCP Batch VM | Colocated (same VM RunPool) | Single-host cloud DAG (required for mapped composites) |
 
-The first placement implementation has one run-wide worker placement and resource
-profile. That placement may be `colocated` or `gcp`, but every worker uses the same
-provider, image, machine class, identity, secret policy, and network policy.
-The pool may still span multiple Batch VMs; run-wide means those workers share one
-placement and profile, not that they share the orchestrator host.
-Per-step placement overrides and adapter- or harness-specific pools are later
-extensions, not requirements for the first CLI change.
-
-The CLI resolver must produce one immutable execution-topology value before planning or
-dispatch. The process engine consumes that resolved value rather than testing raw CLI
-strings or provider environment variables.
-That value contains the orchestrator placement, the run-wide worker placement and
-resource profile, and a state-transport strategy.
-Provider dispatchers translate placements into provider jobs; the process graph does not
-contain GCP scheduling branches.
-
-Same-locus topologies may select the existing filesystem transport.
-A split-locus topology is valid only after a registered transport implements immutable
-dispatch inputs, leases, events, claims, results, failures, cancellation, and resume.
-It must fail closed before dispatch when no such transport is available; SSHFS, a
-laptop-mounted Filestore, and path-identity aliases are not transports.
-Later per-step worker profiles can override the run-wide default in the resolved
-topology without changing the two public placement axes.
-
-SSH remains a valid control transport for a future persistent-host placement, but it is
-not a pipeline state transport.
-The open-source Metabrowser project owns the maintained
-[SSH command, IAP, tunnel, and disconnect-watchdog utilities](https://github.com/jlevy/metabrowser/blob/main/src/metabrowser/cli/ssh_utils.py)
-and their
-[remote-command integration](https://github.com/jlevy/metabrowser/blob/main/src/metabrowser/cli/remote.py).
-If Metaproc gains an SSH-backed placement with a real consumer, reuse or extract that
-implementation rather than restoring an unused Metaproc copy.
+In a multi-VM cloud run, every worker uses the same run-wide worker placement and
+resource profile (provider, image, machine class, service account, secret policy, and
+network policy). Both the local and cloud topologies use the filesystem transport on a
+single shared filesystem (local disk or Filestore NFS). Split-locus execution (a local
+orchestrator dispatching cloud workers) is not supported; SSHFS, a laptop-mounted
+Filestore, and path-identity aliases are not valid state transports.
+Provider dispatchers translate topology into provider jobs so the process graph stays
+independent of GCP scheduling details.
 
 ### 2.3 Fan-Out Backend Dispatch
 
@@ -308,8 +272,9 @@ Design principles for infrastructure dependencies:
 - **Configuration via environment variables.** All infrastructure parameters are
   configurable via env vars and overridable via CLI flags.
   No infrastructure names are hardcoded.
-- **The browser is a read-only local tool.** The `serve` command reads filesystem
-  artifacts and can be deployed anywhere without metaproc caring about the hosting.
+- **The browser is a read-only local tool:** Metabrowser (`metab`) reads filesystem
+  artifacts through Metaproc’s packaged plugin without modifying run state or requiring
+  a framework control plane.
 - **Cloud commands are operational tools, not control plane.** Provider subcommands
   query and manage cloud resources but do not constitute a required control plane.
   A local `run-process` produces the same results as a cloud one.
@@ -400,34 +365,35 @@ Shared by worker and orchestrator entrypoints via
 
 `dispatch_to_workers()` partitions fan-out items across N worker VMs:
 
-- **Partitioning**: round-robin distribution via `partition_items()`.
+- **Partitioning:** round-robin distribution via `partition_items()`.
   `min(num_workers, total_items)` workers are created.
-- **Job submission**: one GCP Batch job per worker, each running `worker_entrypoint.py`.
+- **Job submission:** one GCP Batch job per worker, each running `worker_entrypoint.py`.
   Items are passed via `METAPROC_WORKER_ITEMS` (comma-separated) and
   `METAPROC_ITEM_CONTEXTS` (JSON array) env vars.
   Large item-context payloads spill to
   `{run_dir}/.state/steps/{step_id}/worker_payloads/worker-<id>-item-contexts.json` on
   Filestore and are loaded via `METAPROC_ITEM_CONTEXTS_FILE`.
-- **Resolved step.** The orchestrator writes one private Filestore payload per resolved
+- **Resolved step:** The orchestrator writes one private Filestore payload per resolved
   step and scope. `METAPROC_WORKER_STEP_FILE` points to it.
   Each worker uses the resolved adapter, configuration, and scope identity from that
   payload. Different payloads have different paths so an adopted job retains the step it
   was dispatched with.
   Use the same Metaproc build on the orchestrator and workers so both jobs support the
   payload.
-- **Resume/adoption**: writes `{run_dir}/.state/steps/{step_id}/dispatch-manifest.yaml`
-  after submission so later resumes can adopt already-running worker jobs.
-- **Scaling/reconcile**: reads step-level `scale-state.yaml` and uses per-worker
-  `claimed-items.yaml` registries to avoid duplicate work when the operator scales up an
-  active fan-out step.
-- **Polling**: async poll loop with configurable interval.
+- **Resume and adoption:** writes
+  `{run_dir}/.state/steps/{step_id}/dispatch-manifest.yaml` after submission so later
+  resumes can adopt already-running worker jobs.
+- **Scaling and reconciliation:** reads step-level `scale-state.yaml` and uses
+  per-worker `claimed-items.yaml` registries to avoid duplicate work when the operator
+  scales up an active fan-out step.
+- **Polling:** async poll loop with configurable interval.
   On failure, reads NFS `runpool-status.yaml` for error detail (failure counts, kill
   reasons). During polling, reads NFS pool status for live progress
   (completed/failed/active counts).
-- **Labels**: `metaproc-role=worker`, `metaproc-worker-id=N`, `metaproc-step=<step_id>`,
+- **Labels:** `metaproc-role=worker`, `metaproc-worker-id=N`, `metaproc-step=<step_id>`,
   plus the readable `metaproc-run-id=<sanitized_run_id>` and exact
   `metaproc-run-key=v1-<sha256_prefix>` identity pair.
-- **Defaults**: `n2-highmem-8` machine type, 50 concurrency per worker, Spot VMs.
+- **Defaults:** `n2-highmem-8` machine type, 50 concurrency per worker, Spot VMs.
 
 `WorkerDispatchConfig` (frozen dataclass): `gcp`, `num_workers`, `max_concurrency`,
 `initial_concurrency`, `max_retries`, `poll_interval`, `spot`, `variant`,
@@ -439,12 +405,14 @@ Unified container entrypoint for worker containers:
 
 1. Hydrate Secret Manager references as described in §3.10. Fail before resource logging
    or bootstrap if any binding is invalid or inaccessible.
-2. Read env vars (`METAPROC_WORKER_ITEMS`, `METAPROC_PROCESS_SPEC` (with
-   `METAPROC_PROCESS_DIR` as legacy fallback), `METAPROC_STEP`, etc.). Auth-pool
-   dispatch env vars (`METAPROC_AUTH_ACCOUNT`, `METAPROC_AUTH_BACKEND`,
-   `METAPROC_AUTH_FALLBACK_POLICY`, `METAPROC_AUTH_INCLUDE_LABELS`,
-   `METAPROC_AUTH_EXCLUDE_LABELS`) are forwarded as `--auth-*` flags when present;
-   without them, the worker falls back to single-credential bootstrap.
+2. Read env vars (`METAPROC_WORKER_ITEMS`, `METAPROC_PROCESS_SPEC` with
+   `METAPROC_PROCESS_DIR` as legacy fallback, `METAPROC_STEP`, etc.). Auth-pool dispatch
+   env vars (`METAPROC_AUTH_ACCOUNT`, `METAPROC_AUTH_BACKEND`,
+   `METAPROC_AUTH_FALLBACK_POLICY`, `METAPROC_AUTH_POLICY`,
+   `METAPROC_AUTH_INCLUDE_LABELS`, `METAPROC_AUTH_EXCLUDE_LABELS`, and
+   `METAPROC_AUTH_CROSS_QUOTA_GROUP`) are read through `AuthPoolFlags.from_env()` and
+   forwarded as `--auth-*` flags when present; without them, the worker falls back to
+   single-credential bootstrap.
 3. Call `bootstrap_container()`.
 4. Build and run:
    `python -m metaproc run-parallel <process_spec> --step <step> --items <items> --backend local [--auth-* flags]`.
@@ -471,8 +439,8 @@ Unified container entrypoint for worker containers:
 `num_workers`, `worker_machine_type`, `max_concurrency`, `initial_concurrency`,
 `spot_workers`, `variant`, `adapter_config`, `skip_steps`, `from_step`, `only_step`,
 `force`, `continue_on_error`, `orchestrator_machine_type`, `max_duration_s` (default
-8h), `poll_interval`, and one `auth_flags` (`AuthPoolFlags`) payload for the complete
-authentication-pool transport cohort.
+8h), `poll_interval`, `auth_flags` (`AuthPoolFlags`), `artifact_namespace`,
+`step_variants`, and `profile_files`.
 
 ### 3.6 Orchestrator Entrypoint (`orchestrator_entrypoint.py`)
 
@@ -506,15 +474,12 @@ cloud), `infer_compute_resource()` / `resolve_compute_resource()` /
 `build_compute_resource()` (right-size container cgroup from VM machine type; see
 below), `is_transient_api_error()` (retry classification).
 
-#### Container compute_resource
+#### Container `compute_resource`
 
 GCP Batch defaults an unset `TaskSpec.compute_resource` to **2000 cpu_milli / 2000
 memory_mib** regardless of the underlying VM. On `n2-highmem-8` (8 vCPU / 64 GiB) that
-means the container’s cgroup gets ~3% of the host’s RAM, and long-running agent
-workloads get OOM-killed by the cgroup well before the host runs out of anything.
-The Phase 1c Qwen3 235B baseline hit this pattern explicitly: `metaproc.runpool`
-correctly read `memory_ceiling=1` from the 2 GiB cgroup and cut concurrency, then
-SIGKILL fired anyway.
+gives the container’s cgroup roughly 3% of the host’s RAM, causing long-running agent
+workloads to be OOM-killed by the cgroup well before the host runs out of memory.
 
 `build_compute_resource(machine_type)` derives the right cgroup from the VM shape via
 `infer_compute_resource(machine_type)`:
@@ -523,30 +488,29 @@ SIGKILL fired anyway.
 - Class ratios (`standard` 4 GiB/vCPU, `highmem` 8, `highcpu` 1, `megamem` 13, and
   `ultramem` 28) match GCE published shapes.
 - Reserves `HOST_CPU_RESERVE_MILLI=500` and `HOST_MEMORY_RESERVE_MIB=1024` for the Batch
-  Batch agent, Docker daemon, and host OS; the rest goes to the container.
+  agent, Docker daemon, and host OS; the rest goes to the container.
 - Operator overrides via `METAPROC_GCP_TASK_CPU_MILLI` and
   `METAPROC_GCP_TASK_MEMORY_MIB`.
-- Unparsable / unsupported machine types log a loud warning and fall back to the legacy
-  2000/2000 default; the warning makes the misconfiguration visible rather than silently
-  re-creating the bug.
+- Unparsable or unsupported machine types log a loud warning and fall back to the legacy
+  2000/2000 default; the warning makes the misconfiguration visible.
 
 Both `worker_dispatch.py` and `orchestrator_dispatch.py` set
 `TaskSpec.compute_resource = build_compute_resource(<machine_type>)` so every container
-actually gets the VM’s capacity.
+receives the VM’s capacity.
 Confirm a live container’s effective limits with `gcp resources` (CLI) or by reading the
-`[cgroup …]` block in the worker / orchestrator startup log emitted by
+`[cgroup …]` block in the worker or orchestrator startup log emitted by
 `metaproc.osutils.resource_context.log_resource_context`.
 
 ### 3.8 Monitoring Cloud Runs
 
-- **`gcp status <target>`**: auto-detects local run directory or run-id string.
+- **`gcp status <target>`:** auto-detects local run directory or run-id string.
   Queries Batch API by job name (local) or both exact `metaproc-run-key` and readable
   `metaproc-run-id` (run-id).
   Local display resolves the immutable ID from `run-config.yaml`, then hash-verified job
   metadata, before a path fallback.
   When exact jobs exist, it adds only unkeyed legacy jobs whose structured `RUN_ID`
   verifies as the same run; fully legacy runs retain the readable-label fallback.
-  Shows orchestrator \+ worker jobs with role, state, step, worker_id.
+  Shows orchestrator and worker jobs with role, state, step, and `worker_id`.
 - **`gcp scale <target> --step <step>`**: updates desired worker topology for an active
   fan-out step by writing `scale-state.yaml` and, when possible, reconciling new worker
   jobs immediately.
@@ -604,7 +568,7 @@ The current contract is reference-only until the container starts:
    the orchestrator retains the operator-side resource refs so it can bind its workers
    through the same contract.
 
-Static refs (as of 2026-05-23):
+Static refs declared in `src/metaproc/dispatch/secret_refs.py`:
 
 | Plaintext env | Secret Manager env | Purpose |
 | --- | --- | --- |
@@ -612,23 +576,28 @@ Static refs (as of 2026-05-23):
 | `CLAUDE_CODE_CREDS_JSON` | `METAPROC_GCP_SECRET_CLAUDE_CREDS` | Claude Code CLI Personal-Plan OAuth blob |
 | `CODEX_CREDS_JSON` | `METAPROC_GCP_SECRET_CODEX_CREDS` | Codex CLI ChatGPT-OAuth blob |
 
-Provider-specific refs (pi-cli API keys, etc.)
+Provider-specific refs (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, and `MOONSHOT_API_KEY`)
 are added dynamically via `gcp_secret_refs()` in `metaproc.config.providers`; adding a
-new provider credential there is sufficient, no edits to dispatch wiring needed.
+new provider credential there automatically includes it in all three dispatch paths.
+`SecretRefSet.all_known()` also registers `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` as
+explicit-only targets (`explicit_targets`): they have no automatic operator-side ref
+variable, may be bound explicitly via `--secret`, and are rejected if present in
+plaintext in plugin bootstrap environments.
 
-`SecretRef.resolve()` enforces the uniform anti-leakage policy; adding a provider
-credential to the provider registry automatically includes it in all three dispatch
-paths.
+`SecretRef.resolve()` enforces the uniform anti-leakage policy across every static and
+provider-derived binding.
 
 The Claude Code CLI OAuth blob is a two-hop credential: the operator pushes
 `~/.claude/.credentials.json` (read from macOS Keychain) to Secret Manager via
-`metaproc claude-auth push`; dispatch binds `METAPROC_GCP_SECRET_CLAUDE_CREDS` →
+`metaproc claude-auth push` (or uses the labeled Vehicle A pool via
+`metaproc auth setup`); dispatch binds `METAPROC_GCP_SECRET_CLAUDE_CREDS` →
 `CLAUDE_CODE_CREDS_JSON` through the reference-only hydration contract; the
-`ClaudeCodeCliAdapter.bootstrap(home)` hook (invoked by §2.8 / §3.2) materializes the
+`ClaudeCodeCliAdapter.bootstrap(home)` hook (invoked by §2.8 and §3.2) materializes the
 credential file on the worker and unsets the env var.
 See [credential-setup.runbook.md](credential-setup.runbook.md) for the operator setup
-flow and [cloud-dispatch.runbook.md](cloud-dispatch.runbook.md) → *GCP Batch (Personal
-Plan)* for the end-to-end dispatch recipe.
+flow and
+[cloud-dispatch.runbook.md](cloud-dispatch.runbook.md#4-dispatch-a-multi-vm-process) for
+the end-to-end dispatch recipe.
 
 ### 3.11 GCP Configuration Environment Variables
 
@@ -678,7 +647,7 @@ An abridged form of the packaged provider:
           "id": "deepseek-ai/deepseek-v4.1-flash-maas",
           "name": "DeepSeek V4.1 Flash (Vertex AI MaaS, preview)",
           "reasoning": true,
-          "input": ["text"],
+          "input": ["text", "image"],
           "contextWindow": 1048576,
           "maxTokens": 1048576
         }
@@ -708,7 +677,7 @@ Key configuration details:
 - **`models.json` hot-reloads**: Pi reads the file each time you open `/model`, so edits
   take effect without restarting.
 
-#### Auth token injection for vertex-maas
+#### Auth Token Injection for `vertex-maas`
 
 When using `pi-cli` with a `vertex`-prefixed provider, the harness resolves a GCP access
 token **once per batch** (not per item) via `google.auth` auto-refresh credentials
@@ -745,6 +714,7 @@ path.
 | `cloud/gcp/orchestrator_dispatch.py` | Submit orchestrator as GCP Batch job |
 | `cloud/gcp/orchestrator_entrypoint.py` | Orchestrator container entrypoint |
 | `cloud/gcp/container_bootstrap.py` | Shared source resolution and environment setup |
+| `cloud/gcp/secret_hydration.py` | Reference-only Secret Manager attachment and atomic container-side hydration |
 | `cloud/gcp/resolve_token.py` | GCP access token via google.auth |
 | `cloud/gcp/gcp_credentials.py` | Service account credential management |
 | `cloud/gcp/dispatch_artifacts.py` | Wheel build, workspace archive, and GCS upload helpers |
@@ -804,8 +774,8 @@ while an independent renderer caches watched-run status with freshness timestamp
 without mounting the storage.
 `--console cloud-logging` keeps the whole console in Cloud Logging and is the auto
 choice without a shipped wheel.
-For bounds, legacy behavior, terminal follow and the live-prefix IAM contract, see
-[Monitoring](cloud-dispatch.runbook.md#6-monitoring).
+For bounds, legacy behavior, terminal follow, and the live-prefix IAM contract, see
+[Monitor Through Metaproc](cloud-dispatch.runbook.md#6-monitor-through-metaproc).
 
 The default workspace archive excludes both the historical top-level `metaproc/` source
 layout and a `vendor/metaproc` gitlink.
@@ -842,13 +812,8 @@ candidate image rebuild.
 
 See
 [Dispatch One Task or a Single-Host Process](cloud-dispatch.runbook.md#5-dispatch-one-task-or-a-single-host-process)
-for operator recipes and this document for the full design.
+for operator recipes.
 
-## 4. AWS Implementation
-
-> **Not yet implemented.** AWS support would follow the same two-tier model (section
-> 2.1) with provider-appropriate services: AWS Batch for compute, EFS for shared NFS
-> state, Secrets Manager for credential injection, CloudWatch for log streaming.
-> The CLI subcommand would be `metaproc aws` with provider-specific operational
-> commands. Each worker VM would run `run-parallel --backend local` internally, identical
-> to the GCP implementation.
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

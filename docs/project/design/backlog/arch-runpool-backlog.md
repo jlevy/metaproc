@@ -30,7 +30,9 @@ Those decisions are not duplicated here.
 ### Potential Improvements
 
 - Build a stable RSS benchmark for `codex-gpt55` and for Linux hosts (Claude and pi-cli
-  on macOS are now sampled; see § Per-adapter RSS benchmarks).
+  on macOS are now sampled; see
+  [Per-Adapter RSS Benchmarks](../../../../src/metaproc/docs/arch-runpool.md#per-adapter-rss-benchmarks-macos-2026-05-23)
+  in `arch-runpool.md`).
 - Revisit `codex-gpt55` host cap using observed RSS and swap-growth data from clean
   runs.
 - Add Windows support only after a clear telemetry and process-tree design exists.
@@ -44,3 +46,7 @@ Those decisions are not duplicated here.
   the pool ceiling, the host-slot limit (`host_max_concurrency`, which sizes one gate
   for the whole pool), the per-process RSS estimate, and the initial memory budget
   fraction.
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

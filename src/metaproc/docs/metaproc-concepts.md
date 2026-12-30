@@ -14,7 +14,7 @@ description: Concepts and motivation for Metaproc, including vocabulary, archite
 > Read this one first: everything else in the package assumes it.
 > Readable as `metaproc help concepts`.
 
-Related docs: [developer guide](metaproc-developer-guide.md) (extending metaproc) ·
+Related docs: [developer guide](metaproc-developer-guide.md) (extending metaproc) and
 [operator reference](metaproc-operator-reference.md) (runtime CLI). Served at runtime
 via `metaproc help concepts`.
 
@@ -345,8 +345,8 @@ Three levels of generality, *orthogonal* to the planes:
   (`manual | agent | code | composite`), `for_each`, task execution, parameter binding,
   reuse policy, publication semantics, adapter contract.
 - **Application profile:** domain conventions registered as plugins.
-  Examples: domain prediction workflows, retrospectives, research research,
-  learn/proposal/apply loops, autoresearch-style mutation/evaluation loops.
+  Examples: domain prediction workflows, retrospectives, research, learn/proposal/apply
+  loops, and autoresearch-style mutation/evaluation loops.
 
 Application examples never leak back into the core schema.
 
@@ -383,16 +383,22 @@ Application examples never leak back into the core schema.
   The process spec’s `adapters` map defines named adapter configurations; the
   `--variant` flag selects which one to use at invocation time.
 
-- **Variant:** a variant describes one set of metaparameters for a run; currently, in
-  the process spec’s `adapters` map, variant is the name of the adapter the
-  `{{run.variant}}` template variable resolves to the adapter name, so runs with
-  different models or coding agents have different output filenames.
+- **Variant:** a run-level selector (`--variant <profile>`) naming the execution profile
+  (`{{run.execution_profile}}`) for a run.
+  When `--artifact-namespace` is omitted, the output grouping label
+  `{{run.artifact_namespace}}` defaults to the selected profile (or an authored
+  `ARTIFACT_NAMESPACE`/`VARIANT` input), so runs with different models or coding agents
+  write into separate output namespaces.
+  `{{run.variant}}` is retained as a deprecated migration alias for
+  `{{run.artifact_namespace}}` (see
+  [conventions.md](conventions.md#framework-built-ins)).
 
   Variant is a **run-level** selector in Metaproc: it is chosen once at invocation and
-  applies to the whole run.
-  The general model in [process-framework-theory.md](process-framework-theory.md) treats
-  variant as an axis of *task* identity, so that the same step and item can run under
-  two configurations concurrently and be told apart.
+  applies to the whole run (individual non-composite top-level steps can still pin or
+  override profiles via `--step-variant`). The general model in
+  [process-framework-theory.md](process-framework-theory.md) treats variant as an axis
+  of *task* identity, so that the same step and item can run under two configurations
+  concurrently and be told apart.
   Metaproc does not do that today: two variants are two runs.
 
 ### 4.2 Items, fan-out, and map
@@ -418,8 +424,8 @@ Steps operate on specific values, or items.
 - **Roster:** the list of items a step maps over.
   An items file is how a roster is authored and stored; the roster is the set of keys it
   yields at execution time.
-  The two are not interchangeable: a roster is re-read on resume, and the design doc
-  treats `roster` as a distinct artifact role.
+  The two are not interchangeable: the items file is the authored source artifact, while
+  the roster is the key set discovered from it at execution time and re-read on resume.
 
 - **Map:** a step applied to each element of a set of items.
 
@@ -455,7 +461,7 @@ rather than an omission:
 - **Closure:** the point at which a roster is known to be complete, so a fan-in can be
   trusted. Metaproc reports fan-in against expected keys rather than recording closure.
 - **Generation:** a numbered re-expansion when a roster changes under a running process.
-  `RosterGeneration` exists in `src/metaproc/execution_model/model.py`; the production
+  `ExpansionRecord` exists in `src/metaproc/execution_model/model.py`; the production
   scheduler does not yet key state on it.
 - **Commit:** one durable record covering every output of a task, published atomically.
   Metaproc publishes per-output, which the general model’s own deviations list notes.
@@ -483,9 +489,10 @@ what exists *today*, this document is the one describing the shipped system.
 - **Artifact:** a declared output of a step.
   File-based by default.
   Artifacts define the harness/agent boundary.
-- **Status:** the harness-owned state record for a task.
-  States: `pending | running | completed | failed | cached`. May be extended by
-  `partial` and `force_advanced` once the verdict primitive generalizes.
+- **Status:** the harness-owned state record for a task (`StepStatus`). States:
+  `pending | running | completed | failed | cached | deferred` (`deferred` represents
+  waiting work such as a scoped invocation that stopped inside a mapped composite child
+  or a deferred retry checkpoint).
 - **Attempt:** the record of what was actually launched for a given task: params,
   inputs, outputs, runtime details.
 - **Result:** the final validated outcome for a task.
@@ -813,7 +820,7 @@ Reliability comes from absence of moving parts.
    - **No scheduler daemon:** orchestration is a CLI command, not a long-running
      service.
    - **No database:** all state is filesystem-based (YAML, JSONL, NFS).
-   - **No server:** the `serve` command is a read-only browser, not a control plane.
+   - **No server:** Metabrowser (`metab`) is a read-only browser, not a control plane.
    - **No branching DSL:** step execution order is determined by a static dependency
      graph.
    - **No embedded expression language:** template variables use simple `{{VAR}}`
@@ -874,9 +881,9 @@ Reliability comes from absence of moving parts.
      A value a step reads at runtime or binds through `with:` is not in its fingerprint,
      so such a step is reused when that value changes, and `--from <step> --force`
      re-does it. Reuse must close that gap by following the content of what a step reads,
-     through content digests of its inputs ([metaproc-design.md](metaproc-design.md)
-     §10.3), not by refusing the change.
-     A digest is a cache key that decides reuse, never a seal that aborts a run.
+     through content digests of its inputs
+     ([Reuse Key Inputs](metaproc-design.md#reuse-key-inputs)), not by refusing the
+     change. A digest is a cache key that decides reuse, never a seal that aborts a run.
    - **Flexible.** Operational change mid-flight is normal: a corrected process file, a
      changed variable, a patched artifact, a forced or narrowed rerun.
      The harness records and warns about what changed; it refuses only when continuing
@@ -936,7 +943,7 @@ Gates are predicates over measurements; overrides are signed waivers.
 14. **Overrides are first-class and audited.** A gate override is a signed waiver, not a
     flag flip: required `actor` and `reason`, surfaced in status, recorded in the run
     record. Force-advanced runs are filterable out of baselines.
-15. **Typed core + namespaced free-form extras.** Operational and completeness signals
+15. **Typed core and namespaced free-form extras.** Operational and completeness signals
     live in a typed registry (name, unit, direction, schema); everything else is a
     free-form `extras.*` namespace.
     This is the resolution of the loop-reliability vs step-flexibility tension; do not
@@ -948,8 +955,8 @@ Producers and consumers are decoupled.
 The interaction plane treats every actor identically.
 
 16. **Producers do not know about consumers.** Control, execution, and evaluation planes
-    write authoritative state; observation surfaces (monitoring + visualization) render
-    it. Producer planes do not reach into the renderers.
+    write authoritative state; observation surfaces (monitoring and visualization)
+    render it. Producer planes do not reach into the renderers.
     This is what lets dashboards and browsers evolve without destabilizing the runtime.
 17. **The interaction plane is actor-agnostic.** Every CLI command, override, spec edit,
     and experiment setup works identically whether invoked by a human, an outer coding
@@ -993,9 +1000,9 @@ Every primitive added must justify its place along the three axes.
 
 23. **Three-axes correspondence.** Every primitive added must advance at least one of
     the three axes (automation, exactness, structure) without freezing the others.
-    Overrides + force-advanced verdicts are the *gradual-automation* affordance.
+    Overrides and force-advanced verdicts are the *gradual-automation* affordance.
     Evaluators codifying recurring tolerances are the *exactness* affordance.
-    Schemas on the run record (typed core + extras) are the *structure* affordance.
+    Schemas on the run record (typed core and extras) are the *structure* affordance.
 
 ### 6.8 Strategic operating principles
 
@@ -1095,13 +1102,13 @@ These are not all solving the same problem:
 |  | Claude Agent SDK | OpenAI Agents SDK | Vercel AI SDK | Metaproc |
 | --- | --- | --- | --- | --- |
 | Integration | In-process lib (Py/TS) | In-process lib (Py) | In-process lib (TS) | Out-of-process CLI subprocess |
-| Contract | In-memory message stream | In-memory message stream | In-memory message stream | File artifacts + JSONL events |
-| Providers | Claude only | OpenAI native; LiteLLM/AnyLLM shim for others | 24+ first-class (OpenAI, Anthropic, Google, Bedrock, Ollama, …) | Claude Code, Gemini CLI, Codex CLI, Pi (→ Anthropic/OpenAI/Google/Vertex MaaS/Azure/Bedrock + any OpenAI-compatible endpoint); any other CLI adapter is straightforward to add |
-| Built-in tools | Read/Edit/Write/Bash/Grep/Glob/WebSearch/Agent/Skill | Hosted (WebSearch, FileSearch, CodeInterpreter, MCP) + Shell/ApplyPatch/Computer | None (exposes provider-native tools only) | Whatever each CLI ships |
+| Contract | In-memory message stream | In-memory message stream | In-memory message stream | File artifacts and JSONL events |
+| Providers | Claude only | OpenAI native; LiteLLM/AnyLLM shim for others | 24+ first-class (OpenAI, Anthropic, Google, Bedrock, Ollama, …) | Claude Code, Gemini CLI, Codex CLI, Pi (Anthropic, OpenAI, DeepSeek, Moonshot, Google, Vertex MaaS, Azure, Bedrock, and any OpenAI-compatible endpoint); any other CLI adapter is straightforward to add |
+| Built-in tools | Read/Edit/Write/Bash/Grep/Glob/WebSearch/Agent/Skill | Hosted (WebSearch, FileSearch, CodeInterpreter, MCP) and Shell/ApplyPatch/Computer | None (exposes provider-native tools only) | Whatever each CLI ships |
 | Loop control | `maxTurns`, `maxBudgetUsd`, effort, permission-mode | `max_turns`, handoffs; no `$` cap | `stopWhen`, `prepareStep` | Per-step budget/timeout; DAG bounds the run |
 | Multi-agent | Subagents via `Agent` tool | First-class handoffs with input filters | Nested `generateText` | Composite step → child `*.process.md` |
 | Context mgmt | Automatic compaction, sessions | Pluggable session stores (SQLite/Redis/SQL/Dapr) | Caller-managed messages | No conversational state across steps; artifacts carry forward |
-| Hooks / guardrails | `PreToolUse`, `PostToolUse`, `Stop`, `PreCompact` | Input/output/tool guardrails with tripwires | Lifecycle callbacks + OpenTelemetry | Post-hoc event parsing, QA plugins |
+| Hooks / guardrails | `PreToolUse`, `PostToolUse`, `Stop`, `PreCompact` | Input/output/tool guardrails with tripwires | Lifecycle callbacks and OpenTelemetry | Post-hoc event parsing, QA plugins |
 | Auth / billing | API key or Claude Max/Pro subscription | OpenAI API key only | Per-provider API keys | API key, interactive login, or Max/Pro OAuth via Secret Manager |
 | Sweet spot | One Claude-style agent in one app | Multi-agent orchestration on OpenAI | Streaming chat UIs in React/Next.js | Long-running, multi-step, multi-model batch processes |
 

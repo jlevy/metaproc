@@ -1297,9 +1297,10 @@ class ClaudeCodeCliAdapter:
         (anthropic/claude-code#19456). When that happens this method
         returns the bootstrap blob unchanged, the pool never observes
         the rotation, and the stored refresh token drifts stale. See
-        ``src/metaproc/docs/arch-authentication.md`` §N.11 for the full failure
-        mode + mitigations (pre-flight probe gate, refresh-race
-        retry-via-failover). Phase 10's centralized OAuth refresh
+        ``src/metaproc/docs/arch-authentication.md`` ("Stale-Slot Behavior on
+        Claude Code Personal Plan" and "Failover Semantics for Refresh Races
+        and API 401/403") for the full failure mode and mitigations (pre-flight
+        probe gate, refresh-race retry-via-failover). Centralized OAuth refresh
         sidesteps this entirely.
         """
         creds_file = slot_dir / self.slot_credential_filename

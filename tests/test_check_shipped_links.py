@@ -61,21 +61,45 @@ def test_missing_in_package_target_is_reported(tmp_path: Path) -> None:
     assert "missing in-package link" in findings[0]
 
 
-def test_absolute_and_anchor_links_are_left_alone(tmp_path: Path) -> None:
+def test_absolute_and_valid_anchor_links_pass(tmp_path: Path) -> None:
     # Absolute URLs are the documented escape hatch; nothing in the repository
     # validates them, which is why rewriting a link away is preferred.
     _shipped(
         tmp_path,
         "a.md",
+        "## Section\n\n"
         "[gh](https://github.com/jlevy/metaproc/blob/main/README.md) "
         "[here](#section) [mail](mailto:someone@example.invalid)\n",
     )
     assert _check(tmp_path) == []
 
 
-def test_anchor_on_a_sibling_link_resolves_to_the_file(tmp_path: Path) -> None:
+def test_anchor_on_a_sibling_link_resolves_to_the_heading(tmp_path: Path) -> None:
     docs = _shipped(tmp_path, "a.md", "See [b](b.md#a-section).\n")
+    (docs / "b.md").write_text("# B\n\n## A Section\n", "utf-8")
+    assert _check(tmp_path) == []
+
+
+def test_broken_same_file_and_sibling_anchors_are_reported(tmp_path: Path) -> None:
+    docs = _shipped(
+        tmp_path,
+        "a.md",
+        "# A\n\nSee [self](#nope) and [b](b.md#missing).\n",
+    )
     (docs / "b.md").write_text("# B\n", "utf-8")
+    findings = _check(tmp_path)
+    assert len(findings) == 2
+    assert "missing heading anchor #nope" in findings[0]
+    assert "missing heading anchor #missing" in findings[1]
+
+
+def test_query_strings_titles_and_schemes_match_local_link_checker(tmp_path: Path) -> None:
+    docs = _shipped(
+        tmp_path,
+        "a.md",
+        '# A\n\n[ok](<b.md?raw=1#A-Section> "title") [tel](tel:+15551234567)\n',
+    )
+    (docs / "b.md").write_text("# B\n\n## A Section\n", "utf-8")
     assert _check(tmp_path) == []
 
 

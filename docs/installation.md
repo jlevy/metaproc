@@ -23,7 +23,7 @@ uv python install 3.14
 Run an exact version without a persistent installation:
 
 ```shell
-uvx metaproc@0.2.1 --help
+uvx metaproc@0.8.0 --help
 ```
 
 For a persistent global tool installation:
@@ -36,19 +36,22 @@ metaproc --help
 Upgrade deliberately by naming the reviewed release:
 
 ```shell
-uv tool install --upgrade metaproc==0.2.1
+uv tool install --upgrade metaproc==0.8.0
 ```
 
-Cloud commands require an optional extra:
+Optional extras isolate browser and Google Cloud dependencies:
 
 ```shell
-uv tool install "metaproc[gcp-batch]"
+uv tool install "metaproc[browser]"     # local Metabrowser UI and plugin host
+uv tool install "metaproc[gcp]"         # GCP auth and lightweight HTTP helpers
+uv tool install "metaproc[gcp-batch]"   # full GCP Batch dispatch and monitoring (`metaproc gcp`)
 metaproc gcp --help
 ```
 
-The base installation remains independent of Google Cloud packages and credentials.
+The base installation remains independent of Metabrowser, Google Cloud packages, and
+cloud credentials.
 
-### Optional YAML C extension
+### Optional YAML C Extension
 
 Metaproc does not install `ruamel.yaml.clib`. When the extension is present, the
 supported frontmatter-format and Softschema releases use their checked C parser on

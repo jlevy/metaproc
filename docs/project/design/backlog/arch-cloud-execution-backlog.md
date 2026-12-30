@@ -28,3 +28,7 @@ Where it might go is a project record and lives here.
   reachability (e.g., can the Batch API be called?
   Is the Filestore server resolvable?). Adding a lightweight API probe could catch
   misconfigured networks before job submission.
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

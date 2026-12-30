@@ -1,8 +1,8 @@
 # Development
 
 The essentials a developer needs to start working on metaproc itself.
-For details about running workflows built on metaproc (research, GCP dispatch,
-credentials), see
+For standalone checkout setup (`.env`, offline smoke, `auth-check`, and dry-run cloud
+preflight), see
 [environment-bootstrap.runbook.md](runbooks/environment-bootstrap.runbook.md).
 
 ## What Metaproc Is
@@ -47,7 +47,7 @@ A merge commit naming a numbered pull request, and a branch named after one, are
 ordinary public convention rather than references to a private tracker, so pull-request
 numbers are accepted in commit text and ref names alike.
 The same number written into a document is still rejected, because there it can name a
-tracker nobody outside the project can read — which is why this paragraph describes the
+tracker nobody outside the project can read—which is why this paragraph describes the
 two examples instead of spelling them.
 Ref names carry a second reason: the scan reads every local branch, so a stricter rule
 would fail the gate on one contributor’s checkout over a name that was never pushed.
@@ -87,7 +87,7 @@ retains historical framework [performance notes](performance-notes.md).
   [conventions.md](../src/metaproc/docs/conventions.md).
   Read this before adding a new module, command, or env var.
   Format-selection rules live in
-  [§File Format Policy](../src/metaproc/docs/conventions.md#file-format-policy).
+  [File Format Policy](../src/metaproc/docs/conventions.md#file-format-policy).
 - **Runtime artifacts:** [artifact-catalog.md](../src/metaproc/docs/artifact-catalog.md)
   lists every file metaproc writes or reads, with format, schema, lifecycle, and
   writer/readers.
@@ -95,26 +95,31 @@ retains historical framework [performance notes](performance-notes.md).
   engine never imports `metaproc.viz`.
 - **Pydantic at every cross-module boundary.** If two modules talk via a dict, lift it
   to a model in `metaproc.models`.
-- **Never hand-write Markdown.** Structured data lives in YAML frontmatter (a Pydantic /
-  softschema model); the Markdown body is presentation rendered from that data.
-  Render tables through the shared Markdown-table utility; never assemble pipes,
-  separator rows, or escaped cells inline, and never parse structured state back out of
-  body text. This is the repo-wide rule in [AGENTS.md](../AGENTS.md); document templates
-  follow [conventions.md](../src/metaproc/docs/conventions.md) § Template files and
-  format status (one `*.template.md` suffix, `{{ }}` placeholders, `template.status`
-  ladder).
+- **Never hand-write Markdown.** Structured data lives in YAML frontmatter (a Pydantic
+  or softschema model); the Markdown body is presentation rendered from that data.
+  Render tables through [`markdown_table.py`](../src/metaproc/io/markdown_table.py);
+  never assemble pipes, separator rows, or escaped cells inline, and never parse
+  structured state back out of body text.
+  See
+  [Frontmatter Document Model](../src/metaproc/docs/conventions.md#frontmatter-document-model)
+  and
+  [Template Files and Format Status](../src/metaproc/docs/conventions.md#template-files-and-format-status)
+  in [conventions.md](../src/metaproc/docs/conventions.md) (one `*.template.md` suffix,
+  `{{ }}` placeholders, `template.status` ladder).
 - **Every file write names its contract.** A write that creates and completes an output
-  file is published atomically — staged in the destination directory, committed in one
-  step — through `metaproc.io`’s `atomic_write_text`, `atomic_output_file`,
+  file is published atomically—staged in the destination directory, committed in one
+  step—through `metaproc.io`’s `atomic_write_text`, `atomic_output_file`,
   `write_secret_text`, `write_yaml_file`, or `fmf_write`. Append logs, live subprocess
   streams, and private staging files are different contracts with their own primitives,
   and routing them through replacement weakens them.
   `devtools/check_atomic_writes.py` enforces this in `make lint`; where a non-atomic
   write is right, say so in place with `# write-contract: <name> -- <reason>`. The
   contracts and their helpers are in
-  [arch-file-io-utilities.md § Write Contracts](../src/metaproc/docs/arch-file-io-utilities.md#write-contracts).
+  [Write Contracts](../src/metaproc/docs/arch-file-io-utilities.md#write-contracts) in
+  `arch-file-io-utilities.md`.
 - **Schema tokens version every persisted artifact.** See
-  [conventions.md](../src/metaproc/docs/conventions.md) §schema-tokens.
+  [Schema Tokens](../src/metaproc/docs/conventions.md#schema-tokens) in
+  [conventions.md](../src/metaproc/docs/conventions.md).
 - **One bead per significant change.** [`tbd`](https://github.com/jlevy/tbd) is the
   issue tracker; agents create beads, not the human.
 
@@ -152,33 +157,37 @@ dependency graph clearing the third-party supply-chain cool-off.
 When you change anything in `logutil/`, `engine/run_status`, `stats/`, or
 `osutils/ignore_filter`, run the focused performance tests and verify the relevant
 numbers in [performance-notes.md](performance-notes.md) still hold.
-The public benchmark harness is tracked as post-preview work in [TODO.md](../TODO.md).
-Browser-side performance work lives in the external
-[metabrowser](https://github.com/jlevy/metabrowser) package and follows that repo’s
+Browser-side benchmarking and performance work live in the external
+[metabrowser](https://github.com/jlevy/metabrowser) package and follow that repository’s
 development docs.
 
-The patterns that produced the current numbers (`metaprocPerf` instrumentation,
-`os.scandir` over `Path.iterdir`, scoped activity discovery, single-pass JSONL, lazy
-serialization) are written up in **[performance-notes.md](performance-notes.md)**. Read
-that before optimizing; it explains *why* each pattern matters and points at the worked
-examples.
+The patterns that produced the current numbers (`window.metabrowser.perf`
+instrumentation, `os.scandir` over `Path.iterdir`, scoped activity discovery,
+single-pass JSONL, lazy serialization) are written up in
+**[performance-notes.md](performance-notes.md)**. Read that before optimizing; it
+explains *why* each pattern matters and points at the worked examples.
 
 ## Agent Adapters
 
-Adding a new adapter is a five-file pattern:
+Adding a new adapter touches these surfaces:
 
-1. `src/metaproc/adapters/<name>.py`: adapter class implementing `BaseAdapter`.
+1. `src/metaproc/adapters/<name>.py` and `src/metaproc/adapters/registry.py`: implement
+   the `Adapter` (and, when applicable, `AuthCapableCliAdapter`) protocols in
+   `src/metaproc/adapters/base.py`, then register the adapter and its metadata in
+   `ADAPTER_REGISTRY` and `ADAPTER_METADATA`.
 2. `src/metaproc/logutil/parsing.py`: register a `<Name>LogParser`.
-3. `src/metaproc/data/pi-models.default.json`: pricing rows for any models the adapter
-   exposes.
+3. `src/metaproc/config/model_catalog.py` and `src/metaproc/data/pricing.md`: add
+   reviewed model IDs and defaults to the model catalog and pricing rows for any models
+   the adapter exposes.
 4. `tests/test_adapters_<name>.py`: happy path and failure modes.
 5. `tests/test_log_parsing.py`: adapter detection and event shape.
 
 See [credential-setup.runbook.md](../src/metaproc/docs/credential-setup.runbook.md) for
 credential resolution and
-[metaproc-design.md §12](../src/metaproc/docs/metaproc-design.md) for the adapter
-contract. [Model Catalog Maintenance](project/model-catalog-maintenance.md) defines how
-model IDs, defaults, aliases, lifecycle evidence, and live compatibility are reviewed.
+[Adapter Contract](../src/metaproc/docs/metaproc-design.md#adapter-contract) for the
+adapter contract. [Model Catalog Maintenance](project/model-catalog-maintenance.md)
+defines how model IDs, defaults, aliases, lifecycle evidence, and live compatibility are
+reviewed.
 
 ## Cloud (GCP) Development
 
@@ -192,7 +201,8 @@ When you do need GCP:
   [cloud-dispatch.runbook.md](../src/metaproc/docs/cloud-dispatch.runbook.md).
 - Credentials and adapter auth: see
   [credential-setup.runbook.md](../src/metaproc/docs/credential-setup.runbook.md).
-- End-to-end run setup (gcloud install, preflight, real mine command): see
+- Standalone Metaproc bootstrap (`.env` setup, offline smoke, `auth-check`, and the
+  dry-run `test-cloud.process.md` preflight): see
   [environment-bootstrap.runbook.md](runbooks/environment-bootstrap.runbook.md).
 
 `metaproc/` Python is baked into the agent image at build time; cloud runs do **not**
@@ -227,8 +237,8 @@ Two rules that shortcut does not know about, both because these documents ship:
 
 - Future work goes in [`docs/project/design/backlog/`](project/design/backlog/), not
   into the document. A shipped document describes the system as it is.
-- A relative link in `src/metaproc/docs/` must resolve inside that directory.
-  Anything else is dead for a reader of the installed package even though
+- A relative link in `src/metaproc/docs/` must resolve inside `src/metaproc/`. Anything
+  else is dead for a reader of the installed package even though
   `devtools/check_links.py` resolves it happily against a checkout.
   `devtools/check_shipped_links.py` enforces this.
 

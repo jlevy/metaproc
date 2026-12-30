@@ -59,7 +59,9 @@ Tracked as `mp-5nko` for the question and `mp-ad60` for the defect.
 The two implementation increments in the adoption path remain the relevant improvements:
 persist attempts and task generations as durable facts, then replace the level walk and
 its aligned-chain bridge with an incremental task-level scheduler.
-The trigger table above defines when the second increment is warranted.
+The trigger table in
+[arch-execution-model.md](../../../../src/metaproc/docs/arch-execution-model.md#adoption-path)
+defines when the second increment is warranted.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

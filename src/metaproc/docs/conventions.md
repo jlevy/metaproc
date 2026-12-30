@@ -1,3 +1,7 @@
+---
+title: Conventions
+description: Framework-level naming, structure, identifier, file-format, template, and logging conventions for Metaproc projects.
+---
 # Conventions
 
 Framework-level conventions for metaproc projects.
@@ -70,7 +74,7 @@ Allocate every ID through `metaproc.ids`; never build one with an f-string.
 | Derived | `rev-3f9a2kx7m1b0c4` | stable child or keyed identity |
 | Readable locator | `run-company-info-aapl-2026-07-31` | resumable, human-browsed runs |
 
-### Readable, not parsable
+### Readable, Not Parsable
 
 Only the prefix is parsed, by splitting once through `parse_typed_id()`. Dashes inside a
 payload are cosmetic word separators, and **no consumer may split a payload on them**.
@@ -195,17 +199,17 @@ phase reports, and status ledgers.
 | `docs/project/specs/active/evidence/<slug>/phase-<N>-*/` | Per-phase evidence subdirs under a long-running epic | `README.md`, dispatch logs, per-worker terminal output |
 | Phase reports | Prose report at the top of a phase’s evidence subdir, summarising what happened | `README.md` |
 | Final reports | Rolled-up report across phases for a whole epic | `final-report.md` (lowercase; see ALL-CAPS rule below) |
-| Status ledgers | Living tables of per-phase state that predate or accompany a final report | `status-ledger.md` (new convention; older dirs carry legacy `STATUS.md` pending migration) |
-| Evidence artifacts | `.md` with YAML frontmatter. Frontmatter is the schema-defined source of truth; the body renders the same data as Markdown tables and narrative context. See §Evidence artifact format. | `scoreboard.md`, `per-field-cand-win.md`, rubric scorecards |
+| Status ledgers | Living tables of per-phase state that predate or accompany a final report | `status-ledger.md` |
+| Evidence artifacts | `.md` with YAML frontmatter. Frontmatter is the schema-defined source of truth; the body renders the same data as Markdown tables and narrative context. See [Evidence Artifact Format](#evidence-artifact-format). | `scoreboard.md`, `per-field-cand-win.md`, rubric scorecards |
 
-### ALL-CAPS filename rule
+### ALL-CAPS Filename Rule
 
 `README.md` is the only filename that uses ALL CAPS as a convention.
 Every other project doc uses lowercase-with-hyphens: `final-report.md`,
 `overnight-plan.md`, `continuity-notes.md`. New evidence files follow the lowercase rule
 on creation.
 
-### Dated-slug convention
+### Dated-Slug Convention
 
 Plan specs and evidence subdirs carry a `YYYY-MM-DD` stamp in the name:
 `plan-2026-04-20-<slug>.md`, `evidence/<slug>-2026-04-20/`. The date is the creation
@@ -213,7 +217,7 @@ date, not the close-out date.
 It remains stable across the spec’s lifetime and supports chronological listing without
 a separate timestamp index.
 
-### Evidence artifact format
+### Evidence Artifact Format
 
 Evidence and reporting artifacts, including scoreboards, per-field breakdowns, rubric
 scorecards, and anything a plan spec publishes under `evidence/`, use `.md` files with a
@@ -248,34 +252,34 @@ The rules below are normative; new artifacts must follow them.
 For the complete list of artifacts Metaproc emits and the format each one uses, see
 [`artifact-catalog.md`](artifact-catalog.md).
 
-### Selection rules
+### Selection Rules
 
 | Role | Format | Why |
 | --- | --- | --- |
 | Streams and many-record append-only files | **JSONL** (always) | Line-recoverable, streamable in chunks, typed via Pydantic discriminated unions. Compressed (`.jsonl.gz` or `.jsonl.zst`) when archived. |
 | Small to moderate machine-readable files | **YAML** (strongly recommended) | State, snapshots, configs. Readable from a terminal, comment-friendly, typed via Pydantic models. |
-| Large, deeply-nested, or complex machine-readable documents | **JSON** | YAML indentation becomes unreadable at depth and slower to parse; JSON wins for tree-shaped or perf-bound machine documents. |
-| Human-readable documents bundling structured and unstructured content | **Softschema MD** (YAML frontmatter with a Markdown body) | One file carries both representations; frontmatter is parsed by tooling, and the body is prose. See §Frontmatter Document Model. |
-| Externally-owned payloads (cached upstream responses) | Whatever the upstream produced | Round-trip fidelity and parse speed. Typically JSON. |
+| Large, deeply nested, or complex machine-readable documents | **JSON** | YAML indentation becomes unreadable at depth and slower to parse; JSON wins for tree-shaped or perf-bound machine documents. |
+| Human-readable documents bundling structured and unstructured content | **Softschema MD** (YAML frontmatter with a Markdown body) | One file carries both representations; frontmatter is parsed by tooling, and the body is prose. See [Frontmatter Document Model](#frontmatter-document-model). |
+| Externally owned payloads (cached upstream responses) | Whatever the upstream produced | Round-trip fidelity and parse speed. Typically JSON. |
 | Raw stream captures (stderr, plain dumps) | `.txt` / `.log` | No structure to enforce. |
 
-### Additional rules
+### Additional Rules
 
-- **Typing is non-negotiable.** Every YAML, JSON, JSONL, or softschema artifact has a
+- **Typing is non-negotiable:** Every YAML, JSON, JSONL, or softschema artifact has a
   paired Pydantic model.
   Bare-dict serialization is not the convention; new artifacts that serialize ad-hoc
   dicts are bugs to clean up, not exemplars to copy.
-- **Format follows role, not size.** A 50 KB `process-status.yaml` stays YAML because
+- **Format follows role, not size:** A 50 KB `process-status.yaml` stays YAML because
   it’s state; a 200-byte invocation sidecar stays YAML for the same reason.
-  A deeply-nested tree is JSON regardless of byte size.
-- **Streams are always JSONL.** Any append-only file that grows with records uses JSONL.
+  A deeply nested tree is JSON regardless of byte size.
+- **Streams are always JSONL:** Any append-only file that grows with records uses JSONL.
   Do not replace a stream with periodic JSON snapshots.
-- **One file per artifact.** Do not emit `*.yaml` and `*.json` siblings for the same
+- **One file per artifact:** Do not emit `*.yaml` and `*.json` siblings for the same
   data. Pick the format the role requires and stick to it.
-- **Sidecars are YAML by default.** The exception is when the sidecar is too large for
-  readable YAML or holds an externally-owned payload, in which case JSON applies.
+- **Sidecars are YAML by default:** The exception is when the sidecar is too large for
+  readable YAML or holds an externally owned payload, in which case JSON applies.
 
-### Why YAML for small-to-moderate machine docs
+### Why YAML for Small-to-Moderate Machine Docs
 
 Operators inspect state files with `cat`, `less`, and `grep` during debugging.
 YAML survives those tools intact (no escaped strings, no flat one-liners), supports
@@ -285,7 +289,7 @@ JSON wins only when depth or size make YAML harder to read than easier.
 
 ## Frontmatter Document Model
 
-### One file with structured and unstructured content
+### One File with Structured and Unstructured Content
 
 Every artifact that mixes structured fields and human prose is a single Markdown file
 with YAML frontmatter.
@@ -301,9 +305,9 @@ The moment a field gets parsed, lift it.
 
 Use sidecars when the structured payload is too large for frontmatter, is
 high-cardinality, or needs to be read or validated outside the Markdown context packet.
-The sidecar format follows §File Format Policy: YAML for small-to-moderate machine
-state, JSONL for streams, JSON for large or deeply-nested machine documents and
-externally-owned payloads.
+The sidecar format follows [File Format Policy](#file-format-policy): YAML for
+small-to-moderate machine state, JSONL for streams, and JSON for large or deeply nested
+machine documents and externally owned payloads.
 
 Pure-YAML files (no body) are appropriate when there’s no human prose to bundle:
 machine-emitted runtime state (`runpool-status.yaml`, `dispatch-manifest.yaml`) or
@@ -312,7 +316,7 @@ schema sidecars produced by `softschema.compile_model`.
 See [AGENTS.md](https://github.com/jlevy/metaproc/blob/main/AGENTS.md) and the
 [File Format Policy](conventions.md#file-format-policy) for the full rule and examples.
 
-### Envelope convention
+### Envelope Convention
 
 Every frontmatter document uses a **self-identifying top-level envelope key**. The first
 (and only) top-level key names the document type; the value is a mapping containing the
@@ -336,7 +340,7 @@ Runtime `.state/` files (`status.yaml`, `attempt.yaml`, `result.yaml`,
 state) are machine-internal records, not authored documents; they do not use the
 envelope convention.
 
-### Pydantic model conventions
+### Pydantic Model Conventions
 
 Each frontmatter document type has a paired Pydantic model:
 
@@ -364,7 +368,7 @@ Rules:
   bug (the token carries the inner name but the Pydantic class has an `Envelope` suffix,
   so the two drift apart).
 
-### Schema tokens
+### Schema Tokens
 
 Schema tokens are compact self-identifying strings embedded in frontmatter to declare
 which model version a document conforms to.
@@ -380,7 +384,7 @@ Examples:
 
 - `metaproc:ProcessSpec/0.1`
 - `metaproc:UsageReport/0.2`
-- `metaproc:Plan/0.4`
+- `metaproc:Plan/0.6`
 - `example_plugin:ScoreboardV2/0.2`
 - `example_plugin:JudgeVerdictsV2/0.2`
 - `example_plugin:RecordDocument/0.1`
@@ -400,7 +404,7 @@ They are separate concerns.
 
 Utilities: `parse_schema_token` and `format_schema_token` in `metaproc.io.schema_token`.
 
-### Schema registry
+### Schema Registry
 
 The framework builds a schema registry from `ENVELOPE_MAP` and explicitly registered
 standalone artifact models by extracting each model’s field aliased to `schema`. Use
@@ -438,15 +442,14 @@ might look similar. A reader should never need to guess which `kind` is meant on
 know which object they’re inspecting.
 The values differ per class by design.
 
-`ProcessDep` has no `role` axis.
-Format, lifecycle, and consumer are each answered by existing signals (filename suffix,
-path prefix, or a step reference like `uses:` / `for_each.over:` / `prompt_paths`), so a
-closed role enum would re-encode three separate questions in one tag.
-See `metaproc-design.md` §11.6 for the full rationale.
+`ProcessDep` has no `role` axis: format, lifecycle, and consumer are each answered by
+existing signals (filename suffix, path prefix, or step references such as `uses:`,
+`for_each.over:`, and `prompt_paths`), so a closed role enum would redundantly encode
+three separate questions in one tag.
 
 ## YAML and Template Rules
 
-### YAML field names
+### YAML Field Names
 
 - Schema keys use `snake_case`.
 - Domain-authored logical keys under process `inputs:`, process `deps:`, step `inputs:`,
@@ -454,7 +457,7 @@ See `metaproc-design.md` §11.6 for the full rationale.
 - Template resolution is case-sensitive.
   The harness does not uppercase or lowercase authored names.
 
-### Template namespaces
+### Template Namespaces
 
 - Template expressions use double curly braces, such as `{{run.id}}` or `{{item}}`.
 - Framework-owned names live only under reserved dotted namespaces: `run.*` and
@@ -467,7 +470,7 @@ See `metaproc-design.md` §11.6 for the full rationale.
   If a value originates from the environment, the harness imports it into context before
   resolution; the authored surface does not rely on resolver-level env fallbacks.
 
-### Framework built-ins
+### Framework Built-Ins
 
 The framework-owned template surface is closed and intentionally small:
 
@@ -488,7 +491,7 @@ built-ins.
 They are ordinary domain bindings and should be declared explicitly where they
 enter scope.
 
-### Template files and format status
+### Template Files and Format Status
 
 A template is a document with `{{ }}` placeholders that is filled to produce an
 artifact. Every template file, strict or loose, uses the single `*.template.md` suffix;
@@ -519,7 +522,7 @@ A `validated` template may be enforced by a softschema binding so its declared
 New code-rendered templates should be `validated`; pre-existing agent-filled forms are
 `unstructured` or `loose` until promoted.
 
-### Path and file suffixes
+### Path and File Suffixes
 
 - Path-valued fields and variables end with `_path`.
 - Directory-valued fields and variables end with `_dir`.
@@ -528,7 +531,7 @@ New code-rendered templates should be `validated`; pre-existing agent-filled for
   For example: `prompt_path`, `packet_dir`, `packet_file`.
 - Output and input paths in authored specs should be explicit and process-local.
 
-### Prompt fields and envelope
+### Prompt Fields and Envelope
 
 - Agent steps use `prompt_prefix: str | None` for short inline bindings.
 - Agent steps use `prompt_paths: list[str]` for prompt files whose contents are inlined
@@ -537,7 +540,7 @@ New code-rendered templates should be `validated`; pre-existing agent-filled for
 - Runtime prompt-file inlining uses `<prompt-file path="..."> ... </prompt-file>`. The
   legacy `<runbook>` envelope is retired.
 
-### Collision rule
+### Collision Rule
 
 - Domain params and fan-out item fields share the same bare identifier namespace.
 - A name that would appear in both process scope and item scope in the same resolution
@@ -549,13 +552,18 @@ New code-rendered templates should be `validated`; pre-existing agent-filled for
 When documenting CLI usage:
 
 - pass runtime variables with repeated `--var KEY=VALUE`
-- pass adapter overrides with `--adapter`
+- select an execution profile on `run-process` (and `plan` or `auth-check`) with
+  `--variant <profile>` (and override a single top-level step with
+  `--step-variant STEP=PROFILE`)
+- use `--adapter <type>` only on lower-level commands that override the adapter type
+  directly (`run-step`, `run-parallel`, `plan`), where `--variant` names the execution
+  profile or variant output directory
 - pass adapter settings with repeated `--adapter-config KEY=VALUE`
 - prefer non-interactive commands in examples
 
 ## Logging Rules
 
-### Policy: every log path lives on persistent storage, never `/tmp/`
+### Policy: Every Log Path Lives on Persistent Storage, Never `/tmp/`
 
 **All framework-owned, workflow-owned, and operator-owned logs (wrapper logs,
 supervision pulse outputs, and ad-hoc diagnostics) must be written under the runs
@@ -570,14 +578,14 @@ This rule applies to every log artifact, regardless of who writes it:
 
 - **Per-run logs:** `<run_dir>/.logs/...` (framework/workflow).
   See path layouts below.
-- **Wrapper/launcher logs** (operator stdout/stderr from `dispatch_control.py start` /
-  `metaproc run-process` / `metabrowser` / etc.)
-  and any other cross-run operator artifact: write under `<RUNS_DIR_ROOT>/.logs/` (the
-  `.logs/` directory at the workflow’s runs-root level, alongside the per-run dirs).
+- **Wrapper/launcher logs** (operator stdout and stderr from `metaproc run-process`,
+  `metab`, and related launchers) and any other cross-run operator artifact: write under
+  `<RUNS_DIR_ROOT>/.logs/` (the `.logs/` directory at the workflow’s runs-root level,
+  alongside the per-run dirs).
   The filename should encode the batch slug, for example,
   `<RUNS_DIR_ROOT>/.logs/wrapper-<batch-slug>.log`. The `**/.logs/` gitignore pattern
   covers these so they persist on disk but aren’t accidentally committed.
-- **Supervision PULSE / status snapshot dumps** that an agent wants to read later: same
+- **Supervision PULSE or status snapshot dumps** that an agent wants to read later: same
   `<RUNS_DIR_ROOT>/.logs/` location, suffixed by what they capture (e.g.
   `pulse-<batch-slug>-<iso>.txt`).
 - **One-shot install/setup downloads** (gcloud tarballs, service-account JSON during
@@ -591,7 +599,7 @@ cross-workflow tooling), choose the most-specific anchor and create the parallel
 The principle is: any path an agent might need to re-read across a process boundary
 lives where the runs live, not in `/tmp/`.
 
-### Path layouts
+### Path Layouts
 
 - framework-owned and workflow-owned logs live under the run-scoped `.logs/` directory
   computed from the process outputs
@@ -618,7 +626,7 @@ lives where the runs live, not in `/tmp/`.
 ## Observability
 
 Three artifacts carry tool-use observability for every workflow run.
-Full contract in [`metaproc-design.md §14.7`](metaproc-design.md).
+Full contract in [Tool-Use Observability](metaproc-design.md#tool-use-observability).
 
 | Artifact | Scope | Owner | Role |
 | --- | --- | --- | --- |
@@ -629,14 +637,13 @@ Full contract in [`metaproc-design.md §14.7`](metaproc-design.md).
 The `tool_profiles` block is the single operator-facing rollup: everything else in the
 three sources is raw event data the rollup consumes.
 
-Partial-closure signal for runbook gap A (native web-search activity) rides on the
-`native_web_search` config-stub flag.
-This presence-only signal is aggregated into `ToolRunProfile.native_web_search_configs`.
-*Native web search* is the provider-neutral term (Vertex grounding, Anthropic
-`web_search_*`, OpenAI `web_search_preview`); reserve *grounding* for Vertex-specific
-references. Per-turn activity is tracked as a known open gap in the
-[tool-use-observability runbook](metaproc-design.md#147-tool-use-observability); closing
-it fully requires per-provider upstream changes outside metaproc scope.
+Native web-search presence rides on the `native_web_search` config-stub flag and is
+aggregated into `ToolRunProfile.native_web_search_configs`. *Native web search* is the
+provider-neutral term (Vertex grounding, Anthropic `web_search_*`, OpenAI
+`web_search_preview`); reserve *grounding* for Vertex-specific references.
+Per-turn activity is a known open gap documented in
+[Tool-Use Observability](metaproc-design.md#tool-use-observability); closing it fully
+requires per-provider upstream changes outside metaproc scope.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.
