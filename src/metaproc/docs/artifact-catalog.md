@@ -70,11 +70,12 @@ makes the destination briefly absent and several of these are polled continuousl
 | `runpool-status.yaml` (worker-scoped) | `<run>/.state/workers/worker-<id>/` | `RunPoolStatus` | atomic, rewritten each tick | `runpool/status.py:write_status` | human, `metaproc pool`, metabrowser |
 | `pool-kill-requested.yaml` | `<run>/.state/` or `<run>/.state/steps/<step>/` | ad-hoc dict | atomic, once | `runpool/kill.py:_write_sentinel` | engine pool loop |
 
-Directory locks (`*.lock/`) managed by `xflock` are transient while mutations are in
-flight (for example `orchestrator-lease.lock/`, `.overrides.lock/`, `.claim.lock/`,
-`.dispatch-manifest.lock/`, and `.metaproc-settings.lock/`); their sibling staging
-directories (`.<name>.locktmp/`, or `<name>.locktmp/` for dotfile locks) remain empty
-beside the lock path after release.
+Directory locks (`*.lock/`) managed by `xflock` are self-contained persistent containers
+(for example `orchestrator-lease.lock/`, `.overrides.lock/`, `.claim.lock/`,
+`.dispatch-manifest.lock/`, and `.metaproc-settings.lock/`). Each container keeps a
+zero-byte `.xflock-f02` marker while idle and holds active owner metadata under `held/`
+while acquired, with no sibling staging directories; use `xflock inspect` to check lock
+state and `xflock clean` to remove idle containers offline.
 
 ## Stream Artifacts (JSONL)
 

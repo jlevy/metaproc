@@ -471,9 +471,9 @@ coordination. Do not introduce `flock(2)`, `fcntl.flock`, `fcntl.lockf`, `filelo
 This rule exists because the coordination surface must work on local disks and shared
 filesystems such as NFS, Filestore, and SMB:
 
-- `mkdir` is the visible state transition.
-  Either the directory exists or it does not, and the lease metadata remains inspectable
-  after process death.
+- Directory-based ownership (`<lock>/held/` inside a self-contained `xflock` container)
+  is a visible filesystem state transition, and owner metadata remains inspectable via
+  `xflock inspect` after process death.
 - Kernel-held advisory locks can disappear after client or process failure in ways the
   application cannot inspect, which makes stale-state recovery harder to reason about.
 - `flock` and `fcntl` semantics differ across platforms and filesystems.

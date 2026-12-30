@@ -196,6 +196,7 @@ class TestCredentialPoolLockContention:
             state=EntryState(status="active", fp="fp1"),
         )
         assert stat.S_IMODE(parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(backend._lock_path.stat().st_mode) == 0o700
         # Same-size overwrite changes content hash even if mtime/size matched.
         etag2 = backend.upsert_entry(
             "claude-code-cli",

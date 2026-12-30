@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from xflock import inspect_xflock
 
 from metaproc.adapters.claude_cli import ClaudeCodeCliAdapter
 from metaproc.adapters.codex_cli import CodexCliAdapter
@@ -332,7 +333,7 @@ class TestPreservationIsBestEffort:
 
         assert not attempt.lease.slot_dir.exists()
         assert attempt.lease.label_lock_path is not None
-        assert not attempt.lease.label_lock_path.exists()
+        assert inspect_xflock(attempt.lease.label_lock_path).status == "unlocked"
         assert "native session log" in caplog.text
         assert not _preserved(attempt, "codex-sessions").exists()
         native_parent = _run_logs_dir(attempt) / "native" / "predict" / "AAPL"

@@ -29,7 +29,14 @@ from typing import Self
 
 from frontmatter_format import read_yaml_file, to_yaml_string
 from strif import atomic_write_text
-from xflock import LockLostError, LockTimeoutError, XfLockError, xflock
+from xflock import (
+    ForeignEntriesPolicy,
+    InvalidLockContainerError,
+    LockLostError,
+    LockTimeoutError,
+    XfLockError,
+    xflock,
+)
 
 from metaproc.errors import CLIError
 from metaproc.io.process_liveness import (
@@ -219,7 +226,7 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
     path = _lease_path(run_dir)
     removed = False
     try:
-        with _lease_write_lock(run_dir, make_parents=False):
+        with _lease_write_lock(run_dir, make_parents=False, on_foreign_entries="warn"):
             raw = _read_yaml_mapping(path)
             if raw is None:
                 return False
@@ -229,7 +236,7 @@ def clear_orchestrator_lease(run_dir: Path, *, owner_token: str | None = None) -
             removed = True
     except FileNotFoundError:
         return False
-    except XfLockError, OSError:
+    except CLIError, XfLockError, OSError:
         log.warning(
             "Orchestrator lease write lock %s failed during lease clear",
             _lease_lock_path(run_dir),
@@ -286,7 +293,12 @@ def _read_yaml_mapping(path: Path) -> dict[str, object] | None:
 
 
 @contextlib.contextmanager
-def _lease_write_lock(run_dir: Path, *, make_parents: bool = True) -> Generator[Path]:
+def _lease_write_lock(
+    run_dir: Path,
+    *,
+    make_parents: bool = True,
+    on_foreign_entries: ForeignEntriesPolicy = "raise",
+) -> Generator[Path]:
     """Serialize lease mutations across hosts using an xflock directory lock."""
     lock_path = _lease_lock_path(run_dir)
     try:
@@ -295,10 +307,14 @@ def _lease_write_lock(run_dir: Path, *, make_parents: bool = True) -> Generator[
             timeout=LEASE_LOCK_TIMEOUT_S,
             poll_interval=LEASE_LOCK_RETRY_S,
             make_parents=make_parents,
+            on_foreign_entries=on_foreign_entries,
         ):
             yield lock_path
     except LockTimeoutError as exc:
         msg = f"Timed out waiting for lease lock: {lock_path}: {exc}"
+        raise CLIError(msg) from exc
+    except InvalidLockContainerError as exc:
+        msg = f"Invalid lease lock container: {lock_path}: {exc}"
         raise CLIError(msg) from exc
 
 
@@ -403,7 +419,7 @@ def release_lease(run_dir: Path) -> None:
     if not _owned_lease_token(path):
         return
     try:
-        with _lease_write_lock(run_dir, make_parents=False):
+        with _lease_write_lock(run_dir, make_parents=False, on_foreign_entries="warn"):
             raw = _read_yaml_mapping(path)
             if raw is None or not _owns_current_lease(path, raw):
                 return
@@ -411,7 +427,7 @@ def release_lease(run_dir: Path) -> None:
             log.info("Released orchestrator lease: %s", path)
     except FileNotFoundError:
         return
-    except XfLockError, OSError:
+    except CLIError, XfLockError, OSError:
         log.warning(
             "Orchestrator lease write lock %s failed during lease release",
             _lease_lock_path(run_dir),

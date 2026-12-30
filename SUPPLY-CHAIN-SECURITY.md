@@ -54,19 +54,24 @@ Six exact first-party releases carry explicit cool-off exemptions in this reposi
 `kpress==0.3.12`, have cleared the 14-day window and no longer carry `uv.toml` package
 exclusions, with their reviewed digests retained below for audit traceability):
 
-- `xflock==0.2.0`, adopted under the owner’s first-party cool-off exemption on
-  2026-12-28 (upgraded from `0.1.1`). MIT license, `jlevy/xflock` source repository (tag
-  `v0.2.0`, verified signed commit `4b0aa1bb8341d8b86232cfeb21dc153d1f4539fb`), Python
-  `>=3.11,<4.0` floor, zero runtime dependencies, zero install hooks, and a
+- `xflock==0.3.0`, adopted under the owner’s first-party cool-off exemption on
+  2026-12-30 (upgraded from `0.2.0`). MIT license, `jlevy/xflock` source repository (tag
+  `v0.3.0`, verified PGP-signed commit `05b7240c27cf1c59633afa096adb69d3d3c19232`),
+  Python `>=3.11,<4.0` floor, zero runtime dependencies, zero install hooks, and a
   zero-dependency `xflock` console script (`xflock._cli:main`). Reviewed against
-  `0.1.1`: unifies lock exceptions under `XfLockError`, switches dotfile lock staging
-  sidecars to single-dot `<name>.locktmp/`, and adds `inspect_xflock`,
-  `is_valid_lock_name`, and the `xflock` CLI (`inspect`, `release`, `run`). Published
-  via PyPI OIDC Trusted Publishing on 2026-12-28T15:06:26Z; the wheel
-  (`9ebf4bfe893dc882ced56ef896692893636a5806986bea04a45e714b3b831d85`) and source
-  distribution (`d9128b25c2b80e3095ec6f4f7c9f349b75650ac7ae7d1baf7f5623579ed2029e`) are
+  `0.2.0`: moves locks to the self-contained `f02` container layout
+  (`<lock>/.xflock-f02`, `<lock>/held/owner-<token>.json`, eliminating sibling
+  `.locktmp/` directories), adds fail-fast `InvalidLockContainerError` for legacy `f01`
+  or non-lock directories, and adds `clean_xflock` / `xflock clean`, cooperative
+  `cancel_event` (`LockCancelledError`), `private=True` owner-only permissions
+  (`0o700`/`0o600`), `on_foreign_entries="warn"`, `format_release_command` /
+  `XfLock.release_command()`, `XfLock.assert_owned()`, context-managed `XfLock`, and
+  `LockTimeoutError.holder_owner`. Published via PyPI OIDC Trusted Publishing on
+  2026-12-30T06:55:15Z; the wheel
+  (`894ff677455fdae8b077521244c2a9cea20da99ac756245d36bd30126bdeafe9`) and source
+  distribution (`0219f4d520f800bfee8fd9d4dfa91dab4470e96cc2674aef9415556009f62cea`) are
   non-yanked and match the GitHub Release `release-manifest.json`, verified commit
-  signature, and `uv.lock`;
+  signature, and `uv.lock`, with zero transitive dependency growth;
 - `frontmatter-format==0.5.1`, adopted under the owner’s first-party exemption in the
   compatibility series required by Softschema 0.9.1+. Reviewed against `0.4.0`: same MIT
   license, `jlevy/frontmatter-format` source repository, Python `>=3.10,<4.0` floor, and

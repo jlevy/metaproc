@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import stat
 import subprocess
 import sys
 import threading
@@ -12,9 +14,13 @@ from pathlib import Path
 
 import pytest
 from xflock import (
+    InvalidLockContainerError,
+    LockCancelledError,
     LockLostError,
     LockTimeoutError,
     acquire_xflock,
+    clean_xflock,
+    format_release_command,
     inspect_xflock,
     release_xflock,
     xflock,
@@ -36,7 +42,7 @@ def spawn_crashed_xflock_holder(lock_path: Path) -> None:
         check=True,
         timeout=15.0,
     )
-    assert lock_path.is_dir()
+    assert inspect_xflock(lock_path).status == "locked"
 
 
 def test_xflock_acquire_release_and_contention(tmp_path: Path) -> None:
@@ -57,32 +63,43 @@ def test_xflock_reclaims_crashed_local_holder(tmp_path: Path) -> None:
     spawn_crashed_xflock_holder(lock_path)
 
     with xflock(lock_path, timeout=5.0):
-        assert lock_path.is_dir()
+        assert inspect_xflock(lock_path).status == "locked"
+    assert inspect_xflock(lock_path).status == "unlocked"
+    assert clean_xflock(lock_path) is True
     assert not lock_path.exists()
 
 
-def test_xflock_fails_closed_on_unowned_lock_dir(tmp_path: Path) -> None:
+def test_xflock_fails_closed_on_unowned_or_legacy_lock_dir(tmp_path: Path) -> None:
     lock_path = tmp_path / "foreign.lock"
     lock_path.mkdir()
     (lock_path / "foreign.txt").write_text("unowned", encoding="utf-8")
 
-    with pytest.raises(LockTimeoutError) as exc_info:
+    with pytest.raises(InvalidLockContainerError) as exc_info:
         acquire_xflock(lock_path, timeout=0.0)
-    assert exc_info.value.holder_state == "invalid"
+    assert exc_info.value.reason == "not_a_lock"
+
+    legacy_path = tmp_path / "legacy.lock"
+    legacy_path.mkdir()
+    (legacy_path / "owner-20261228T000000Z-000001-abcdef0123456789abcd.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    with pytest.raises(InvalidLockContainerError) as legacy_exc:
+        acquire_xflock(legacy_path, timeout=0.0)
+    assert legacy_exc.value.reason == "legacy_f01_lock"
 
 
-def test_xflock_dotfile_lock_uses_single_dot_locktmp(tmp_path: Path) -> None:
+def test_xflock_dotfile_lock_is_self_contained_f02_container(tmp_path: Path) -> None:
     lock_path = tmp_path / ".settings.lock"
     with xflock(lock_path, timeout=1.0):
-        assert lock_path.is_dir()
+        assert inspect_xflock(lock_path).status == "locked"
+    assert inspect_xflock(lock_path).status == "unlocked"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".settings.lock"]
+    assert sorted(p.name for p in lock_path.iterdir()) == [".xflock-f02"]
+    assert clean_xflock(lock_path) is True
     assert not lock_path.exists()
-    assert not (tmp_path / "..settings.lock.locktmp").exists()
-    sidecar = tmp_path / ".settings.lock.locktmp"
-    if sidecar.exists():
-        assert list(sidecar.iterdir()) == []
 
 
-def test_xflock_cli_inspect_and_release(tmp_path: Path) -> None:
+def test_xflock_cli_inspect_release_and_clean(tmp_path: Path) -> None:
     lock_path = tmp_path / "cli.lock"
     lease = acquire_xflock(lock_path, timeout=1.0)
     cli = [sys.executable, "-P", "-m", "xflock"]
@@ -103,6 +120,16 @@ def test_xflock_cli_inspect_and_release(tmp_path: Path) -> None:
         timeout=15.0,
     )
     assert json.loads(released.stdout)["released"] is True
+    assert inspect_xflock(lock_path).status == "unlocked"
+
+    cleaned = subprocess.run(
+        [*cli, "clean", "--json", "--", str(lock_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+    )
+    assert json.loads(cleaned.stdout)["cleaned"] is True
     assert not lock_path.exists()
 
 
@@ -112,14 +139,29 @@ def test_release_xflock_is_token_bound_and_detects_lock_loss(tmp_path: Path) -> 
     other_char = "b" if not lease.token.endswith("b") else "a"
     wrong_token = lease.token[:-1] + other_char
     assert release_xflock(lock_path, token=wrong_token) is False
-    assert lock_path.is_dir()
+    assert inspect_xflock(lock_path).status == "locked"
     assert release_xflock(lock_path, token=lease.token) is True
-    assert not lock_path.exists()
+    assert inspect_xflock(lock_path).status == "unlocked"
     assert lease.release() is False
 
     with pytest.raises(LockLostError):
         with xflock(lock_path, timeout=1.0) as active:
             assert release_xflock(lock_path, token=active.token) is True
+
+
+def test_xflock_v03_ergonomics_cancel_private_and_release_command(tmp_path: Path) -> None:
+    lock_path = tmp_path / "private.lock"
+    with acquire_xflock(lock_path, timeout=1.0, private=True) as lease:
+        lease.assert_owned()
+        assert lease.release_command() == format_release_command(lock_path, token=lease.token)
+        if os.name == "posix":
+            assert stat.S_IMODE(lock_path.stat().st_mode) == 0o700
+            assert stat.S_IMODE((lock_path / ".xflock-f02").stat().st_mode) == 0o600
+        cancel = threading.Event()
+        cancel.set()
+        with pytest.raises(LockCancelledError):
+            acquire_xflock(lock_path, timeout=5.0, cancel_event=cancel)
+    assert inspect_xflock(lock_path).status == "unlocked"
 
 
 def test_jsonl_event_loggers_are_thread_safe(tmp_path: Path) -> None:

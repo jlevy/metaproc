@@ -284,8 +284,8 @@ Per-task state (one runtime task per fan-out item, keyed by for_each.key):
   {run_dir}/.state/tasks/{step_id}/repeat.yaml                        (repeated scalar steps)
   {run_dir}/.state/tasks/{step_id}/collected-inputs.yaml              (steps with collect: inputs)
 
-Transient locks (under {run_dir}/.state/ while mutations are in flight):
-  *.lock/ directories managed by `xflock` (with sibling empty staging dirs after release)
+Locks (under {run_dir}/.state/, self-contained persistent `xflock` containers):
+  *.lock/ directories managed by `xflock` (idle containers keep only `.xflock-f02`; no sibling staging dirs)
 
 Logs use producer and writer scope rather than mirroring every `.state/` branch:
   {run_dir}/.logs/process-events.jsonl

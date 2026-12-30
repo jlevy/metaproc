@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from xflock import LockTimeoutError, xflock
+from xflock import LockTimeoutError, inspect_xflock, xflock
 
 from metaproc.cloud.gcp.worker_dispatch import (
     WorkerDispatchConfig,
@@ -155,9 +155,12 @@ class TestAppendDispatchManifest:
         assert data is not None
         assert data["num_items"] == 0
         assert data["num_workers"] == 1
-        assert not (
-            step_state_dir(tmp_path, "generate-record") / DISPATCH_MANIFEST_LOCK_DIR
-        ).exists()
+        assert (
+            inspect_xflock(
+                step_state_dir(tmp_path, "generate-record") / DISPATCH_MANIFEST_LOCK_DIR
+            ).status
+            == "unlocked"
+        )
 
     def test_concurrent_appends_preserve_all_workers(self, tmp_path: Path) -> None:
         step = "generate-record"
@@ -216,7 +219,10 @@ class TestAppendDispatchManifest:
         assert len(workers) == n_threads + 1
         job_ids = {w["job_id"] for w in workers if isinstance(w, dict)}
         assert job_ids == {f"j{i}" for i in range(n_threads + 1)}
-        assert not (step_state_dir(tmp_path, step) / DISPATCH_MANIFEST_LOCK_DIR).exists()
+        assert (
+            inspect_xflock(step_state_dir(tmp_path, step) / DISPATCH_MANIFEST_LOCK_DIR).status
+            == "unlocked"
+        )
 
     def test_held_lock_blocks_write_and_append(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -240,9 +246,9 @@ class TestAppendDispatchManifest:
             with pytest.raises(LockTimeoutError):
                 append_dispatch_manifest(tmp_path, step, worker_jobs=worker_job)
 
-        assert not lock_path.exists()
+        assert inspect_xflock(lock_path).status == "unlocked"
         write_dispatch_manifest(tmp_path, step, worker_jobs=worker_job, num_items=1)
-        assert not lock_path.exists()
+        assert inspect_xflock(lock_path).status == "unlocked"
 
 
 class TestInspectWorkerJobs:

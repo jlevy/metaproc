@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from xflock import LockTimeoutError, acquire_xflock
+from xflock import LockTimeoutError, acquire_xflock, inspect_xflock
 
 from metaproc.adapters.base import AuthFailureClassification
 from metaproc.dispatch.credential_pool import (
@@ -201,8 +201,7 @@ class TestVehicleBLockAcquired:
     def test_vehicle_b_lease_creates_lock_dir(
         self, coord: tuple[SlotCoordinator, _InMemoryPool, Path]
     ) -> None:
-        # On a V-B acquire, the per-label lock dir must exist on disk
-        # (mkdir_lock represents "held" by directory presence).
+        # On a V-B acquire, the per-label xflock container must be held.
         c, _pool, runs_dir = coord
         lease = c.acquire_slot(
             "claude-code-cli",
@@ -223,7 +222,7 @@ class TestVehicleBLockAcquired:
         assert lease is not None
         assert lease.label_lock_path is not None
         assert lease.label_lock_path == vehicle_b_label_lock_path("claude-code-cli", "alt1")
-        assert lease.label_lock_path.is_dir()
+        assert inspect_xflock(lease.label_lock_path).status == "locked"
         c.teardown(lease, failure=None)
 
     def test_vehicle_a_lease_skips_lock(
@@ -266,10 +265,10 @@ class TestVehicleBLockReleased:
         )
         assert lease is not None
         assert lease.label_lock_path is not None
-        assert lease.label_lock_path.is_dir()
+        assert inspect_xflock(lease.label_lock_path).status == "locked"
         c.teardown(lease, failure=None)
-        # Lock dir gone — the next V-B acquire on this label proceeds.
-        assert not lease.label_lock_path.exists()
+        # Lock released — the next V-B acquire on this label proceeds.
+        assert inspect_xflock(lease.label_lock_path).status == "unlocked"
 
     def test_second_acquire_after_teardown_succeeds(
         self, coord: tuple[SlotCoordinator, _InMemoryPool, Path]
@@ -322,7 +321,7 @@ class TestVehicleBLockBlocksParallel:
         )
         assert l1 is not None
         try:
-            with pytest.raises(LockTimeoutError, match="V-B safe-mode"):
+            with pytest.raises(LockTimeoutError, match="V-B safe-mode") as exc_info:
                 c.acquire_slot(
                     "claude-code-cli",
                     runs_dir=runs_dir,
@@ -332,6 +331,7 @@ class TestVehicleBLockBlocksParallel:
                     attempt=0,
                     strategy=strategy,
                 )
+            assert exc_info.value.holder_owner is not None
         finally:
             c.teardown(l1, failure=None)
 
@@ -391,8 +391,10 @@ class TestVehicleBLockReleasedOnMaterializeFailure:
                 attempt=0,
                 strategy=SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",)),
             )
-        # Lock dir must be gone — next acquire isn't blocked.
-        assert not vehicle_b_label_lock_path("claude-code-cli", "alt1").exists()
+        # Lock must be released — next acquire isn't blocked.
+        assert inspect_xflock(vehicle_b_label_lock_path("claude-code-cli", "alt1")).status == (
+            "unlocked"
+        )
 
 
 class TestVehicleBXflockEdgeCases:
@@ -401,7 +403,7 @@ class TestVehicleBXflockEdgeCases:
         lock_path = vehicle_b_label_lock_path("claude-code-cli", label)
         lease = acquire_xflock(lock_path, timeout=1.0, make_parents=True)
         try:
-            assert lock_path.is_dir()
+            assert inspect_xflock(lock_path).status == "locked"
         finally:
             assert lease.release() is True
 
@@ -442,11 +444,11 @@ class TestVehicleBXflockEdgeCases:
         try:
             monkeypatch.setattr("os.getpid", lambda: 999999)
             c.teardown(lease, failure=None)
-            assert lease.label_lock_path.is_dir()
+            assert inspect_xflock(lease.label_lock_path).status == "locked"
         finally:
             monkeypatch.undo()
             c.teardown(lease, failure=None)
-        assert not lease.label_lock_path.exists()
+        assert inspect_xflock(lease.label_lock_path).status == "unlocked"
 
     def test_default_home_lock_parent_is_private_0700(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -475,7 +477,9 @@ class TestVehicleBXflockEdgeCases:
             strategy=SelectionStrategy(SelectionPolicy.PRIORITY_ORDER, ("alt1",)),
         )
         assert lease is not None
+        assert lease.label_lock_path is not None
         try:
             assert stat.S_IMODE((tmp_path / ".metaproc").stat().st_mode) == 0o700
+            assert stat.S_IMODE(lease.label_lock_path.stat().st_mode) == 0o700
         finally:
             c.teardown(lease, failure=None)
