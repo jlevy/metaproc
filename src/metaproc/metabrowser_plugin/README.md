@@ -11,19 +11,23 @@ factory in the `metabrowser.plugins` entry-point group.
 
 ## Capabilities
 
-The manifest claims five Metaproc-owned file kinds at higher priority than Metabrowser’s
-generic fallbacks:
+The manifest targets SDK `0.9`, declares `requires = ["markdown", "agents"]` for
+cross-plugin providers, and claims five Metaproc-owned file kinds at higher priority
+than Metabrowser’s generic fallbacks:
 
 | File kind | Views |
 | --- | --- |
-| `process-spec` | Visual DAG, Data Flow lineage tables, rendered document, source, and steps |
-| `resource-report` | Resource table with meters/budgets/outcome, treemap, and raw JSON |
+| `process-spec` | Visual DAG (with Execution Timeline overlay via `?run_dir=...`), Data Flow lineage tables, rendered document, source, and steps |
+| `resource-report` | Resource table with meters, budgets, and outcome, treemap, and raw JSON |
 | `runpool-log` | Charts, statistics, normalized log, and raw JSON |
 | `process-log` | Normalized log and raw JSON |
 | `structure-report` | Summary, artifacts, graph, and source |
 
 The plugin also provides:
 
+- cross-plugin dependencies declared via `requires = ["markdown", "agents"]` (loaded
+  through `mb.plugins.load(...)`) and Python dependencies
+  `python_requires = ["pydantic", "starlette"]`
 - data hooks under `/api/plugin/metaproc/<route>` for process visualization, charts,
   statistics, resource snapshots, structure reports, and diagnostics
 - `runpool` and `process` JSONL adapters registered through Metabrowser’s public adapter
@@ -36,7 +40,7 @@ or JSONL fallbacks.
 
 ## Discovery and Public APIs
 
-`metaproc/pyproject.toml` registers the plugin factory:
+`pyproject.toml` registers the plugin factory:
 
 ```toml
 [project.entry-points."metabrowser.plugins"]
@@ -65,12 +69,12 @@ of generic Metabrowser and makes the renderer work without a CDN dependency.
 The vendored bundle’s SHA-256 digest is
 `48d338d5aeddd9503ccf1d12661c11b5d7d43c6afc5f66c7ddb2ea4170c0f6bf`.
 
-From the consumer workspace, inspect the discovered plugin with:
+From a Metaproc checkout, inspect the discovered plugin with:
 
 ```shell
-uv sync --all-packages --all-groups --locked
-uv run --frozen --package metaproc metab --plugin metaproc --json
-uv run --frozen --package metaproc metab --doctor --json
+uv --config-file uv.toml sync --all-extras --all-groups --locked
+uv --config-file uv.toml run --frozen metab plugins show metaproc --json
+uv --config-file uv.toml run --frozen metab doctor --json
 ```
 
 ## Package Layout
@@ -109,17 +113,15 @@ The focused test boundary includes:
 - integration coverage under the other `test_metabrowser_*.py` modules for file kinds,
   server hooks, KPress rendering, charts, visualizations, and CSS contracts
 
-An isolated wheel environment containing released Metabrowser and the historical
-implementation plugin wheels must report every discovered plugin as healthy through
-`metab --doctor`.
+An isolated wheel environment containing released Metabrowser and the built Metaproc
+wheel must report every discovered plugin as healthy through `metab doctor --json`.
 
-The consumer repository also owns the browser-asset quality gate after extraction.
-`npm run check:metaproc-browser` runs Biome and TypeScript `checkJs` over the packaged
-plugin and its DOM test harness.
+This repository owns the browser-asset quality gate: `npm run check:browser` (run by
+`make lint-check` and `make verify`) runs Biome and TypeScript `checkJs` over the
+packaged plugin and its DOM test harness.
 
-The completed
-[standalone extraction plan](../../../docs/project/provenance/extraction.md) records the
-publication evidence and final deletion checklist.
+[Standalone extraction](../../../docs/project/provenance/extraction.md) records how the
+repository was derived and verified.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

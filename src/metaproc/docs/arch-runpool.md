@@ -4,12 +4,12 @@ description: Local agent process manager with adaptive concurrency and host coor
 author: metaproc team
 status: Approved
 ---
-# RunPool Design
+# Architecture: RunPool
 
 Module-level notes, including using RunPool as a library, are in
 [`runpool/README.md`](../runpool/README.md).
 
-**Date:** 2026-04-06 (last updated 2026-12-28) **Status:** Approved
+**Date:** 2026-04-06 (last updated 2026-12-30) **Status:** Approved
 
 RunPool is Metaproc’s local agent process manager.
 It owns subprocess lifecycle, adaptive concurrency, host-level coordination, health
@@ -165,11 +165,8 @@ available for starting applications without swapping.
 When `/proc/pressure/memory` exists, RunPool also reads PSI. Kernel PSI reports recent
 stall percentages over 10, 60, and 300 second windows and is intended for dynamic
 workload management under resource contention.
-PSI should refine memory pressure; it does not replace required `MemAvailable` and swap
+PSI refines memory pressure; it does not replace required `MemAvailable` and swap
 counters.
-
-Future Linux work should add cgroup-aware readings for containerized workers when
-Metaproc runs under cgroup limits that differ materially from host limits.
 
 ## Swap Policy
 
@@ -558,6 +555,7 @@ live telemetry cannot be collected.
 | `events.py` | Append-only JSONL event writer for pool events |
 | `event_models.py` | Typed pool event schemas |
 | `event_reader.py` | Shared JSONL reader for pool event files |
+| `log_files.py` | Discovers RunPool event and health streams across a run and its nested composite scopes |
 | `process_events.py` | Append-only JSONL event writer for DAG lifecycle events |
 | `process_event_models.py` | Typed process/step/item event schemas |
 | `status.py` | Pydantic status models and atomic status I/O |
@@ -583,8 +581,8 @@ RunPool tests should be deterministic by default:
 - mock macOS `sysctl` and `vm_stat`, Linux `/proc/meminfo`, and Linux PSI inputs
 - gate live historical smoke tests behind explicit environment variables
 
-End-to-end analysis-arb tests should include a RunPool status check that verifies
-component levels, swap growth, and active count are visible before and after a fan-out.
+End-to-end workflow tests should include a RunPool status check that verifies component
+levels, swap growth, and active count are visible before and after a fan-out.
 
 ## Per-Adapter RSS Benchmarks (macOS, 2026-05-23)
 
@@ -592,8 +590,8 @@ Measurements taken during a 2026-05-25 production ensemble batch on macOS 25.2.0
 Silicon, 32 GB RAM. Methodology: read `active_rss_bytes` from
 `runpool/steps/*/health.jsonl` and divide by `active_count` to get per-process-tree RSS
 at 10s sample intervals.
-This includes all `psutil.children(recursive=True)` per
-`src/metaproc/runpool/backend.py` lines 350-358.
+This includes all `psutil.children(recursive=True)` as implemented in
+`src/metaproc/runpool/backend.py`.
 
 **These are RSS figures, and RSS is the wrong metric on this platform.** It errs in both
 directions at once: it excludes compressed pages, so it understates each process, and it
@@ -604,51 +602,42 @@ A live process measured while writing
 read 58.4 MB RSS against a 91 MB `phys_footprint`, and its peak footprint was 361 MB
 against a 91 MB steady state.
 
-Treat the recommended values below as a floor rather than a measurement.
-They are almost certainly low for the compression reason, and by an amount that grows
-with how much the host is compressing, which is exactly when the number matters.
-Re-measure against `phys_footprint` before trusting any of them for sizing; that work is
-tracked with the per-process cost row in the reference.
+Treat the profile values below as a floor rather than a complete measurement.
+They are likely low under compression by an amount that grows with how much the host is
+compressing, which is exactly when the number matters.
+Re-measure against `phys_footprint` before raising profile or host caps.
 
-| Adapter | Old `estimated_process_rss_mb` | Observed P50 | Observed P95 | Recommended | Sample size |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `claude-opus` | 1536 | 384 MB | 748 MB | **500** | 5,714 samples, 1-8 concurrent, 3 days |
-| `claude-sonnet` | 1536 | (same binary as `claude-opus`) | (same) | **500** | — |
-| `pi-glm5` | 768 | 176 MB | 989 MB | **500** | 3,324 samples, 1-7 concurrent, 3 days |
-| `codex-gpt55` | 4096 | 33 MB (idle) | 53 MB (idle) | **no change** | idle snapshots only; needs active-run telemetry |
+| Profile | Shipped `estimated_process_rss_mb` | Observed P50 | Observed P95 | Sample basis |
+| --- | ---: | ---: | ---: | --- |
+| `claude-opus` | **500** | 384 MB | 748 MB | 5,714 samples, 1–8 concurrent, 3 days |
+| `claude-sonnet` | **500** | (same binary as `claude-opus`) | (same) | Same binary as `claude-opus` |
+| `pi-glm52` | **500** | 176 MB | 989 MB | 3,324 samples on `pi-cli` Vertex MaaS, 1–7 concurrent, 3 days |
+| `codex-gpt55` (and `codex-gpt61`, `codex-gpt63`) | **1024** | ~0.8–1.2 GB (active load) | — | Active multi-lane research load (`execution-profiles.default.yaml`) |
 
-**Concurrency impact**: at `kern.memorystatus_level=44` (typical desktop), 32 GB RAM,
-`budget_fraction=0.25`, the formula
-`initial = (32 × 0.44 × 0.25 × 1024) // estimated_process_rss_mb` gives:
+**Concurrency impact:** RunPool sizes startup concurrency from `vm_stat` reclaimable
+pages (`available_pct`, counting free, inactive, and purgeable pages), never from
+`kern.memorystatus_level`. On a 32 GB host with 25% reclaimable memory
+(`available_memory = 8 GB`) and `initial_memory_budget_fraction = 0.25`, the budget is
+2,048 MB (`initial = available_memory * budget_fraction / estimated_process_rss_bytes`):
+a 500 MB estimate opens at 4 concurrent processes, and a 1,024 MB Codex estimate opens
+at 2; on a quieter host at 44% reclaimable memory, a 500 MB estimate opens at 7.
 
-| Adapter | Old initial concurrency | With 500 MB estimate |
-| --- | --- | --- |
-| `claude-opus` | 2 | 7 |
-| `claude-sonnet` | 2 | 7 |
-| `pi-glm5` | 4 | 7 |
+**Caveats:**
 
-**Caveats**:
-
-- The naive 1.5× P95 = 1122 MB for `claude-opus` is inflated by single-process samples
-  where `active_count=1`. At `active≥3`, P95 drops to 530-641 MB. 500 MB sits at ~1.3×
-  P95 in the multi-process regime, which is where concurrency decisions matter.
-- The `active=1` P95 of 1303 MB for `pi-glm5` is a single-process spike, likely heavy
-  I/O buffering. At `active≥4`, P95 drops to 629-635 MB. The adaptive controller still
-  ratchets down under genuine pressure; the estimator need not prevent every possible
-  overcommit.
-- The idle `ps -o rss` snapshot of the bare claude binary shows ~87 MB. That is the
-  **root process only** and excludes the child-process tree that runs Bash, fetch, MCP
-  servers, and the agent’s tool subprocesses.
-  Use the health jsonl per-tree value (380+ MB) for the estimator.
-- **macOS-only measurement.** Linux measurement requires a separate sampling pass on a
+- The naive 1.5× P95 (1,122 MB) for `claude-opus` is inflated by single-process samples
+  where `active_count=1`. At `active≥3`, P95 drops to 530–641 MB; 500 MB sits near the
+  multi-process P95 where concurrency decisions matter.
+- The `active=1` P95 of 1,303 MB for `pi-cli` Vertex MaaS is a single-process I/O
+  buffering spike. At `active≥4`, P95 drops to 629–635 MB. The adaptive controller
+  ratchets down under genuine pressure, so the startup estimate does not need to prevent
+  every peak.
+- The idle `ps -o rss` snapshot of the bare `claude` binary (~87 MB) measures the root
+  process only and excludes the child-process tree (Bash, fetch, MCP servers, and tool
+  subprocesses). Always use per-tree values from `health.jsonl`.
+- **macOS-only measurement:** Linux workloads require a separate sampling pass on a
   representative host.
-  Per the macOS section above, `kern.memorystatus_level` already accounts for inactive
-  (reclaimable) pages, so the estimator does not need to add an inactive-page heuristic
-  on top.
-
-This closes the prior Open Design Item “Build a stable benchmark for Codex and Claude
-RSS by profile and model” for the Claude and pi-cli adapters on macOS. The `codex-gpt55`
-and Linux benchmarks remain open.
+  As described in [macOS](#macos), RunPool computes macOS memory headroom from `vm_stat`
+  reclaimable pages and records `kern.memorystatus_level` as an alarm only.
 
 ## References
 

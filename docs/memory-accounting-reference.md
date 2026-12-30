@@ -17,14 +17,14 @@ with the commands given.
 
 | Question | Wrong answer that looks right | Correct source |
 | --- | --- | --- |
-| How much host memory is free? (macOS) | `kern.memorystatus_level` | `vm_stat` free + inactive + purgeable |
+| How much host memory is free? (macOS) | `kern.memorystatus_level` | `vm_stat` (`free + inactive + purgeable`) |
 | How much host memory is free? (Linux) | `MemFree` | `MemAvailable` |
 | What does one process cost? (macOS) | `ps` RSS | `phys_footprint` |
 | What does one process cost? (Linux) | RSS | `smaps_rollup` PSS |
 | What does a fan-out cost? | sum of per-process RSS | sum of footprint or PSS over each process tree |
 | Is the host degrading? | any memory level | stall time, or paging rate |
 
-## macOS: the Pressure Gauge Counts Other Processes’ Working Sets
+## macOS: The Pressure Gauge Counts Other Processes’ Working Sets
 
 `kern.memorystatus_level` is the number `memory_pressure` prints as a free percentage,
 and it is the natural thing to reach for.
@@ -47,9 +47,10 @@ currently using.
 Two consequences, and the second is the one that bites:
 
 - **It reads about twice the reclaimable figure.** Solving for which `vm_stat` buckets
-  reproduce the gauge on a live host: free + inactive + active + speculative + purgeable
-  came to 47.43% against a gauge reading of 48.0%, while free + inactive + purgeable
-  came to 22.60%. The kernel macro and the arithmetic on live counters agree.
+  reproduce the gauge on a live host: free plus inactive plus active plus speculative
+  plus purgeable came to 47.43% against a gauge reading of 48.0%, while free plus
+  inactive plus purgeable came to 22.60%. The kernel macro and the arithmetic on live
+  counters agree.
 - **It falls late.** Nothing moves it until the compressor has already grown, because
   compression happens before the page counts it sums are disturbed.
   A host reading a comfortable 48% was holding 67 MB free and 12.07 GB compressed.
@@ -197,7 +198,7 @@ Read the correct source every time, including when the answer seems obvious.
 
 | Concern | Implementation | Status |
 | --- | --- | --- |
-| Budget, macOS | `vm_stat` free + inactive + purgeable over `hw.memsize` | correct |
+| Budget, macOS | `vm_stat` (`free + inactive + purgeable`) over `hw.memsize` | correct |
 | Budget, Linux | `MemAvailable` from `/proc/meminfo` | correct |
 | Pressure alarm, macOS | `kern.memorystatus_level` as `alarm_pct` | correct, and never used as a budget |
 | Degradation, Linux | PSI `some avg10`, plus swap-rate grading | correct |

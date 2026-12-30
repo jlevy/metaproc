@@ -179,10 +179,11 @@ def classify_failure_for_slot(
     at lease time; this resolution is a second lookup so the teardown
     path doesn't need the coordinator handle).
 
-    Reads slot-local ``claude-code-debug.log`` when it exists and prepends
-    its content to ``error_str`` so the adapter's
-    ``classify_failure`` sees the OAuth refresh boundaries + per-attempt
-    API errors that would otherwise be lost on subprocess stderr.
+    Reads slot-local ``claude-code-debug.log`` when it exists and appends
+    its content after ``error_str`` so the adapter's
+    ``classify_failure`` sees the OAuth refresh boundaries and per-attempt
+    API errors that would otherwise be lost on subprocess stderr without
+    breaking forward-only lookaheads on ``error_str``.
 
     Returns ``AuthFailureClassification(status="unknown")`` when the
     adapter is somehow no longer resolvable — the generic retry path

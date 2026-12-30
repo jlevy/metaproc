@@ -102,10 +102,10 @@ _PI_ALLOWED_KEYS = frozenset(
 )
 
 # FIXME: Replace per-adapter tool maps with abstract capability definitions
-# (fs.read, fs.write, shell, web.search, etc.) as proposed in rev3 design
-# Section 13.1. Process specs should declare capabilities; adapters declare
-# which capabilities they support and how they map to vendor tool names.
-# See: src/metaproc/docs/metaproc-design.md
+# (fs.read, fs.write, shell, web.search, etc.). Process specs should declare
+# capabilities; adapters declare which capabilities they support and how they
+# map to vendor tool names.
+# See: docs/project/design/metaproc-design-proposals.md
 
 # Map canonical (Claude-style) tool names to Pi equivalents.
 # Tools without a Pi equivalent are silently dropped.

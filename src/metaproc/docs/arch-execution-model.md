@@ -2,37 +2,38 @@
 title: "Architecture: Execution Model"
 description: Executable reference model for the task-level execution contracts
 author: metaproc team
-status: Draft
+status: Approved
 ---
-# Execution Model Reference Implementation
+# Architecture: Execution Model
 
 > **This document owns the *implementation*.** The executable reference model: durable
 > facts, the pure reducer, the status projection, invariant tests, and the scale
-> envelope. For why the contracts are shaped this way, and what was deliberately left
-> out, see [execution-model-design.md](execution-model-design.md)
+> envelope. For why the contracts are shaped this way and what was deliberately left out,
+> see [execution-model-design.md](execution-model-design.md)
 > (`metaproc help execution-contracts`). Readable as `metaproc help arch-execution`.
 
-**Date:** 2026-08-16 (last updated 2026-11-18) **Status:** Draft
+**Date:** 2026-08-16 (last updated 2026-12-30) **Status:** Approved
 
 `src/metaproc/execution_model/` is the executable form of the
-[execution model design](execution-model-design.md): the durable facts a run is made of,
+[execution model design](execution-model-design.md): the durable facts a run is made of
 and a pure reducer over them.
-It performs no I/O and reads no clock, so scheduler semantics are testable without
-processes, files, or timing.
+The core modules perform no I/O and read no clock, so scheduler semantics are testable
+without processes, files, or timing.
 The production engine is checked against it; it does not replace the engine, and the
-engine must not copy its shape (see § Scale).
+engine must not copy its whole-state recomputation shape (see [Scale](#scale)).
 
 ## Package Layout
 
 | Module | Owns |
 | --- | --- |
 | `model.py` | Durable facts as frozen dataclasses (`TaskKey`, `TaskRecord`, `AttemptRecord`, `CommitRecord`, `ExpansionRecord`, `StepTemplate`, `DependencyClause`), their enums, and `RunState` with indexed lookups |
-| `reducer.py` | `reduce(state, event, now) -> (state, commands)`, clause evaluation, task-state projection, the force cascade, retry backoff |
-| `projection.py` | The typed status view: `ProcessStatus` / `StepView` / `TaskView`, and the per-task blocker vocabulary |
+| `reducer.py` | `reduce(state, event, now) -> (state, commands)`, clause evaluation, task-state projection, the force cascade, and retry backoff |
+| `projection.py` | The typed status view: `ProcessStatus`, `StepView`, `TaskView`, and the per-task blocker vocabulary |
+| `trace.py` | Replays a completed run’s durable attempt facts (with legacy status fallback) through `reduce` to check terminal-state agreement against the engine; kept out of `__init__.py` so the model surface stays pure |
 
-Facts versus projections is the load-bearing distinction: generations, attempts,
-commits, expansions, and cancellations are *facts*; readiness, blocking, and aggregate
-status are *projections* of them and are never stored as truth.
+Facts versus projections is the central distinction: generations, attempts, commits,
+expansions, and cancellations are *facts*; readiness, blocking, and aggregate status are
+*projections* of them and are never stored as truth.
 
 ## The Reducer Surface
 
@@ -45,18 +46,17 @@ Commands are what the runtime should do next: `MaterializeExpansion`, `DispatchA
 
 Three contracts of this surface are easy to miss:
 
-- **Commands are idempotent proposals, re-derived from state.** An un-acted command is
+- **Commands are idempotent proposals, re-derived from state:** An unacted command is
   emitted again on every event until the corresponding fact arrives.
   The runtime deduplicates; the reducer never remembers what it already proposed,
   because remembering is state and all state is in `state`.
-- **There is no accept-commit command.** A commit is applied as a fact when a current,
+- **There is no accept-commit command:** A commit is applied as a fact when a current,
   unfenced attempt ends successfully.
   An engine that needs a distinct acceptance step (validation, quarantine) owns that
   step in the runtime and reports its outcome as the attempt’s disposition.
-- **The reference model interprets only the new semantics.** The legacy barrier
-  interpretation of `needs` lives in the production engine, and the
-  degenerate-equivalence suite planned for the scheduler bring-up is what ties the two
-  together.
+- **The reference model interprets only the task-level semantics:** The step-scoped
+  barrier interpretation of `needs` lives in the production engine, and
+  `test_engine_equivalence.py` ties the two together for degenerate step-scoped graphs.
 
 ## Task States, as Implemented
 
@@ -74,9 +74,9 @@ Recomputation after a force is **not** a scheduler state: the task reads `ready`
 `waiting_dependencies` and is dispatched normally, and the projection reports the
 superseded commit as an `upstream_generation_changed` blocker so a post-force status
 does not read like a stall.
-The states the design names but the reducer does not yet model (`budget_wait`,
-`admission_wait`, `dispatching`, `waiting_external`) are listed under § Future
-Considerations.
+Admission and external waits (`budget_wait`, `admission_wait`, `dispatching`,
+`waiting_external`) live outside the reducer because admission is separate from
+readiness (see [Admission](execution-model-design.md#admission)).
 
 Clause evaluation is a small relational core: the mapping selects related upstream tasks
 over a *closed* expansion (an open roster answers “unknowable”, never “empty”);
@@ -91,9 +91,10 @@ This section is the execution model’s `project(state)`, which answers *what sh
 next* from the reducer’s in-memory state.
 The other is `runtime_projection.scan_task_output_projection`, which answers *what an
 existing run tree contains and which of its outputs are consumable* by reading durable
-`.state/` records (design §10.6). Both are rebuildable and neither is authoritative, but
-they have different inputs, different schema tokens (`metaproc:ProcessStatus/0.1` versus
-`metaproc:TaskOutputProjection/0.1`), and different readers.
+`.state/` records ([Consumable Outputs](metaproc-design.md#consumable-outputs)). Both
+are rebuildable and neither is authoritative, but they have different inputs, different
+schema tokens (`metaproc:ProcessStatus/0.1` versus `metaproc:TaskOutputProjection/0.1`),
+and different readers.
 Where this document says “the projection” unqualified, it means `project(state)`.
 
 `project(state)` builds `metaproc:ProcessStatus/0.1` as a pure function of durable
@@ -128,8 +129,6 @@ nothing about whether the model describes Metaproc.
 spec under `examples/` through the engine’s own `build_plan`, translates the resulting
 steps into model templates, and asserts the model’s ready-set waves equal `topo_sort`’s
 levels and that a failed step settles exactly the set `graph.downstream` blocks.
-Step-scoped edges are the point of the comparison, because before item-aligned semantics
-can replace the level walk, the model has to reproduce it.
 
 ## Scale
 
@@ -146,30 +145,28 @@ declared envelope.
 The reference model recomputes projections and commands from whole state on every event,
 which is O(n) per event and quadratic over a full drain.
 That is the right trade for an executable specification and the wrong one for the
-engine: the production scheduler must maintain its ready set incrementally against these
-semantics, not copy this shape.
-The durable side of the envelope is unmeasured: filesystem metadata load, per-task
-status writes, event-log volume, and resume time.
+engine: a production task scheduler must maintain its ready set incrementally against
+these semantics rather than copy this shape.
+The durable side of the envelope (filesystem metadata load, per-task status writes,
+event-log volume, and resume time) is unmeasured at this scale.
 
 ## Adoption Path
 
-The model is an oracle, not a future implementation, and its value is realized in two
-steps that this repository owns.
-Consumers may schedule them inside larger plans under their own phase names; the
-framework states here what they are, so the steps mean the same thing regardless of who
-schedules them.
+The model serves as a behavioral oracle for the production engine.
 
-**What is live today.** Some item-scoped semantics from this design already run in the
-engine, bridged into the level walk rather than managed by a task-level scheduler:
+**What runs in the engine today.** Several item-scoped and durability semantics from
+this design run in the production engine, bridged into the topological level walk:
 [item-aligned chains](metaproc-design.md#item-aligned-chains)
-(`graph.item_aligned_chains` plus `engine/item_runner.py`), fan-in collections with
-`require: finished`, per-step ceilings, declared retry on the code path, and a
-content-failure retry loop on the non-fan-out agent path.
-Each is unit-tested.
-The chain, fan-in, and declared-retry semantics are also replay-checked against this
-model by `test_replay_equivalence`; per-step ceilings are a concurrency width the
-replayed state does not observe, and the agent loop’s budget is resolved from step
-defaults the trace translation does not yet read.
+(`graph.item_aligned_chains` and `engine/item_runner.py`), fan-in collections with
+`require: finished`, per-step ceilings, declared retry on the code path, a
+content-failure retry loop on the non-fan-out agent path, and append-only attempt
+history (`TaskAttemptRecord`). The chain, fan-in, and declared-retry semantics are
+replay-checked against this model by `test_replay_equivalence` through
+`execution_model/trace.py`, which translates a completed run’s durable attempt facts
+(with a status fallback for older runs) into the reducer’s six events and asserts
+terminal-state agreement.
+Per-step ceilings are a concurrency width the replayed state does not observe, and the
+agent loop’s budget is resolved from step defaults that `trace.py` does not read.
 
 ### How Item-Aligned Resume Works Today
 
@@ -183,8 +180,8 @@ It does not depend on the other items in that step.
 A **resume** is another invocation with the same run ID. It reads the durable records
 left by the earlier invocation and reuses work recorded as complete.
 
-The production engine still schedules topological levels of steps.
-It implements a linear item-aligned chain through three pieces of control flow:
+The production engine schedules topological levels of steps and implements a linear
+item-aligned chain through three pieces of control flow:
 
 1. `graph.item_aligned_chains` identifies a maximal linear `same_key` chain over one
    item source. The orchestrator accepts the chain only when every member uses
@@ -225,92 +222,63 @@ removes one later task’s status and output for a completed item, resumes witho
 reused. `--force` has different semantics: it explicitly invalidates a step and
 downstream work rather than recovering work that has no completed task record.
 
-Aligned execution remains limited to linear `mode: code` chains.
-Agent-mode alignment, item-scoped forks, and general mapped dependencies require the
-task-level scheduler described below.
+Aligned execution is limited to linear `mode: code` chains.
 
-**Step one, durability: the engine’s durable facts adopt the model’s vocabulary.** This
-is landing as independent reviewable slices.
-The first slice is live on orchestrated and waited task paths: each launch creates a
-typed `TaskAttemptRecord` under the task’s `attempts/` subtree before execution and
-finalizes it once with the disposition and failure class.
-The `metaproc:TaskAttemptRecord/0.1` payload remains readable by the release that first
-wrote it: additive attempt evidence cannot be placed inside that strict, versioned
-model. Accepted anomalies use a separately versioned `accepted-anomalies.yaml` in the
-same attempt directory and project onto `TaskAttemptRecord.anomalies` in memory.
+### Durable Attempt Facts
+
+On orchestrated and waited task paths, each launch creates a typed `TaskAttemptRecord`
+(`metaproc:TaskAttemptRecord/0.1`) under the task’s `attempts/<attempt-id>/attempt.yaml`
+before execution and finalizes it once with the disposition and failure class.
+Accepted irregularities—such as an agent whose declared outputs validate despite a
+nonzero exit—are stored in a separately versioned `accepted-anomalies.yaml` sidecar
+(`metaproc:TaskAttemptAnomalies/0.1`) in the same attempt directory and projected onto
+`TaskAttemptRecord.anomalies` in memory.
 The sidecar is published before a successful terminal attempt fact and ignored while the
 attempt is live, so an interrupted write remains recoverable without reporting a false
-success. The reader also migrates the short-lived pre-release payload that placed the
-field inline, without rewriting its source artifact.
-`status.yaml` points to the current attempt, replay prefers the exact history, and
-historical runs fall back to the legacy status and latest-launch records.
+success. `status.yaml` points to the current attempt, replay prefers the exact attempt
+history, and older runs without attempt histories fall back to `status.yaml` and the
+direct per-task `attempt.yaml` compatibility snapshot.
+
 Success is terminal only after the validators owned by that execution path have run.
 In particular, a local fan-out keeps successful attempts live until its step-wide write
 boundary check finishes; outputless tasks still receive a completed result.
 If valid output is discovered after a durable attempt has already ended as failed, the
-framework refuses to rewrite history.
-A later commit/adoption fact must explain why that artifact is accepted.
+framework does not rewrite that attempt’s history.
 
-The remaining slices add task-generation state and fenced commit manifests,
-attempt-private staging and publication, and explicit mixed-generation compatibility
-tests. The direct per-task `attempt.yaml` remains a compatibility snapshot while those
-readers exist; it is not attempt history.
-Admission waits and class-specific resource retry budgets still need to become first-
-class scheduler facts; until then, credential-capacity waits remain a known production-
-to-reference-model gap tracked with the admission work.
-This step exists on its own operational merits, because the corruption class it removes
-is already observed on a single host: a step recording a timeout over an attempt that
-later succeeded, and completed-but-invalid outputs reused forever by resume.
-The replay harness already exists in walking-skeleton form: `execution_model/trace.py`
-reads a completed run’s attempt facts, with a historical status fallback, as the
-reducer’s six events (`ExpansionClosed`, `ExpansionFailed`, `AttemptStarted`,
-`AttemptEnded`, `ForceIssued`, `Tick`) and `test_replay_equivalence` asserts
-terminal-state agreement on a real engine run in CI, which is what retired the “checked
-only against itself” caveat for the live semantics.
-The first slice retires the replay skeleton’s concrete undercount: a task launched three
-times now persists and replays three records with their actual dispositions.
-Durable expansion records still have to replace roster reconstruction from task
-directories; durable `ProcessStatus` rides the same broader increment.
-Tracked as `mp-f07i`, `mp-rfnm`, `mp-2wtc`, and `mp-g315` under `mp-82ls`.
+### Reference Model Semantics Outside the Production Engine
 
-**Step two, the task-level scheduler: demand-driven, never speculative.** The remaining
-gap between the graft and the model is exactly the semantics the level walk cannot
-express, and each names its own trigger:
+The following semantics are modeled and tested in `src/metaproc/execution_model/` but
+are not implemented in the production engine’s level walk:
 
-| Model semantics absent from the engine | Trigger that justifies building it |
-| --- | --- |
-| Item streaming across forks (aligned chains are linear, single-consumer) | two consumers need the same producer’s items without a barrier |
-| Closed dynamic expansions and re-expansion generations | an upstream expansion produces additional items while consumers run |
-| Derived-subset lineage | a promoted subset must stay item-aligned to its parent roster instead of re-barriering |
-| Per-item causal force with mapped invalidation | an operator needs to re-run one item through a chain without invalidating siblings |
-| Deterministic fair admission across step scopes | starvation is observed between concurrently expanding steps |
-
-Each increment, when triggered, lands against the replay harness from step one, so the
-model checks it on arrival.
-Building the scheduler before a trigger fires would be speculative; the design is done,
-the price of waiting is low, and the price of building unused machinery is the
-machinery.
+- **Fenced commits and attempt-private staging:** per-generation commit manifests and
+  fenced publication across distributed or stale attempts.
+- **Closed dynamic expansion records:** durable expansion generations replacing roster
+  reconstruction from task directories during replay.
+- **Cross-fork item streaming and agent/composite alignment:** item-aligned execution
+  beyond linear `mode: code` chains.
+- **Derived-subset lineage and per-item causal force:** item-aligned subset rosters and
+  forcing one item through a chain without invalidating siblings.
+- **Durable `ProcessStatus` projection and admission facts:** persisting
+  `metaproc:ProcessStatus/0.1` and modeling credential-capacity or admission waits as
+  first-class scheduler facts.
 
 ## Relationship to the Engine’s Own Records
 
-The model’s records are a parallel vocabulary, not a replacement, and two of them meet
-engine types that the durability step below has to reconcile.
+The model’s records are a parallel vocabulary, not a drop-in replacement for the
+engine’s runtime files.
 
 `execution_model.model.AttemptRecord` and `metaproc.models.runtime.TaskAttemptRecord`
 describe the same real-world fact: one execution try with an identity, generation, fence
 epoch, and disposition.
-Trace maps the runtime disposition by value and maps its `failure_class` to the model’s
-`failure_category`. `metaproc.models.runtime.AttemptRecord` is the older
-`.state/attempt.yaml` launch snapshot; it lacks terminal history and is no longer the
-source replay prefers.
+`execution_model/trace.py` maps the runtime disposition by value and maps its
+`failure_class` to the model’s `failure_category`.
+`metaproc.models.runtime.AttemptRecord` is the older `.state/attempt.yaml` launch
+snapshot; it lacks terminal history and is only a compatibility fallback for replay.
 
 `ProcessStatus` declares `metaproc:ProcessStatus/0.1` and follows the repo’s
-schema-token field naming, but it is a frozen dataclass rather than a Pydantic model, so
-the schema registry cannot resolve the token yet.
-That is correct while the projection is in-memory only: the registry indexes artifacts
-that reach disk. The durability step, which makes the projection durable, is also what
-gives it a Pydantic model and a registry entry, and the token is chosen now so that step
-is a registration rather than a rename.
+schema-token field naming, but it is an in-memory frozen dataclass rather than a
+Pydantic model, so the schema registry (which indexes on-disk artifacts) does not
+register it.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

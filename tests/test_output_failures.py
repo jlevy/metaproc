@@ -1,7 +1,8 @@
 """Contract failure primitives: structured records, representation, retry verdicts.
 
 What a contract failure records and what it costs, per ``metaproc-design.md``
-§6 (the `contract` and `on_invalid` declarations) and §14.1 (the retry chain).
+("Authored Process Model" for ``contract`` and ``on_invalid`` declarations, and
+"Retry System" for the retry chain).
 """
 
 from __future__ import annotations

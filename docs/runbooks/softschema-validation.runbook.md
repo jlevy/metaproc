@@ -8,12 +8,12 @@ runbook:
 
 Reusable `softschema` validation guidance lives in the standalone package docs:
 
-- [softschema-guide.md](https://github.com/jlevy/softschema/blob/main/docs/softschema-guide.md)
-  — adoption guide and validation playbooks.
-- [softschema-spec.md](https://github.com/jlevy/softschema/blob/main/docs/softschema-spec.md)
-  — artifact format and validation semantics.
-- [softschema-python-design.md](https://github.com/jlevy/softschema/blob/main/docs/softschema-python-design.md)
-  — Python package design decisions, including the validation pipeline.
+- [softschema-guide.md](https://github.com/jlevy/softschema/blob/main/docs/softschema-guide.md):
+  adoption guide and validation playbooks.
+- [softschema-spec.md](https://github.com/jlevy/softschema/blob/main/docs/softschema-spec.md):
+  artifact format and validation semantics.
+- [softschema-python-design.md](https://github.com/jlevy/softschema/blob/main/docs/softschema-python-design.md):
+  Python package design decisions, including the validation pipeline.
 
 You can read these locally without leaving the terminal:
 
@@ -27,9 +27,9 @@ softschema docs --list
 Metaproc still owns the commands that load process specs and plugins:
 
 ```bash
-uv run metaproc structure-report path/to/workflow.process.md
-uv run metaproc softschema validate path/to/artifact.md --schema example:Record/v1
-uv run metaproc softschema compile module:Model --out schemas/model.schema.yaml --contract example:Model/v1 --check
+uv --config-file uv.toml run --frozen metaproc structure-report path/to/workflow.process.md
+uv --config-file uv.toml run --frozen metaproc softschema validate path/to/artifact.md --schema example:Record/v1
+uv --config-file uv.toml run --frozen metaproc softschema compile module:Model --out schemas/model.schema.yaml --contract example:Model/v1 --check
 ```
 
 Use the package docs for reusable behavior and this path as a compatibility pointer for

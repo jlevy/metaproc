@@ -11,7 +11,7 @@ The design intent is that the **provider registry** in
 source of truth: edit one entry there and the rest of the codebase picks it up
 automatically or the parity tests fail loudly.
 
-## When to use this runbook
+## When to Use This Runbook
 
 - You have a provider with a first-party API (OpenAI-compatible or similar) and want
   pi-cli to dispatch directly to it (not via Vertex MaaS).
@@ -23,7 +23,7 @@ Add a custom Pi provider model to `pi-models.default.json`; its accepted ID is d
 from that packaged catalog.
 Add a native CLI model to `model_catalog.py`. Review pricing separately.
 
-## The contract
+## The Contract
 
 A new provider touches these surfaces.
 The registry collapses most of them into a single edit; the rest are data files and
@@ -31,11 +31,11 @@ tests.
 
 | Surface | File | Source of truth |
 | --- | --- | --- |
-| Provider name + label + env var + GCP secret + name-prediction | [providers.py](../../src/metaproc/config/providers.py) `PROVIDERS` | **Edit here first** |
+| Provider name, label, env var, GCP secret, and name prediction | [providers.py](../../src/metaproc/config/providers.py) `PROVIDERS` | **Edit here first** |
 | Env var declaration | [env_vars.py](../../src/metaproc/config/env_vars.py) `MetaprocEnv` | Add `<NAME>_API_KEY` and `METAPROC_GCP_SECRET_<NAME>_API_KEY` |
 | `.env.example` | repo root `.env.example` | Regenerate: `metaproc env --template > .env.example` |
-| pi-cli model catalog | [pi-models.default.json](../../src/metaproc/data/pi-models.default.json) | Add provider block + at least one model |
-| Pricing rows | [pricing.md](../../src/metaproc/data/pricing.md) | Add provider block + comparison-table rows |
+| pi-cli model catalog | [pi-models.default.json](../../src/metaproc/data/pi-models.default.json) | Add provider block and at least one model |
+| Pricing rows | [pricing.md](../../src/metaproc/data/pricing.md) | Add provider block and comparison-table rows |
 | Cloud dispatch | [secret_refs.py](../../src/metaproc/dispatch/secret_refs.py) `SecretRefSet` | Auto-derived from provider registry |
 | pi-cli auth detection | [pi_cli.py](../../src/metaproc/adapters/pi_cli.py) `check_auth` / `auth_info` | Auto-derived from registry |
 | `auth-check --live` provider inference | [auth_check.py](../../src/metaproc/commands/auth_check.py) `_infer_pi_provider` | Auto-derived from registry |
@@ -43,7 +43,7 @@ tests.
 | Accepted model IDs | [model_catalog.py](../../src/metaproc/config/model_catalog.py) | Native IDs plus models derived from the packaged Pi catalog |
 | Operator-side pi catalog | `~/.pi/agent/models.json` | Mirror the new block from `pi-models.default.json` (operator setup, not committed) |
 
-## Step-by-step
+## Step-by-Step
 
 ### 1. Add the registry entry
 
@@ -115,8 +115,8 @@ Pi does not ship, mirror the `moonshot` block:
 }
 ```
 
-> **`apiKey` syntax** (per pi-mono
-> [custom-provider docs](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/custom-provider.md)):
+> **`apiKey` syntax** (per pi’s
+> [custom-provider docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/custom-provider.md)):
 > reference an environment variable as `"$EXAMPLE_API_KEY"` or `"${EXAMPLE_API_KEY}"`.
 > Pi treats a bare string such as `"EXAMPLE_API_KEY"` as the literal key and the
 > provider answers 401. The `!` prefix is for shell commands (e.g.
@@ -177,7 +177,7 @@ uv --config-file uv.toml run --frozen metaproc auth-check \
 `model-not-found`, `timeout`, `network`, `upstream-5xx`. A clean run with the key set
 should report `[+] pi-cli (<model>): live check passed`.
 
-## What goes wrong if you skip a step
+## What Goes Wrong If You Skip a Step
 
 | Skipped step | Symptom |
 | --- | --- |

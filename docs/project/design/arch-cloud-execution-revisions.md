@@ -5,8 +5,9 @@ Authoring revisions of
 project record. These are not releases; for what shipped when, see
 [CHANGELOG.md](../../../CHANGELOG.md) and [the release notes](../releases/).
 
-Approximate mapping: rev2i and earlier predate v0.2.0; rev2j through rev2l correspond to
-v0.2.1; rev2m and rev2n to v0.3.0; rev2o was unreleased when the history was moved here.
+Approximate mapping: rev1 through rev5 predate v0.2.0; rev6 and rev7 correspond to
+v0.2.1; rev8 through rev10 correspond to v0.3.0; rev11 was recorded after v0.3.0, ahead
+of v0.4.0.
 
 ## Revisions
 
@@ -96,7 +97,7 @@ Runtime/doc sync refresh for the current branch:
 - documented the filesystem-first resume contract beyond `run-config.yaml`, including
   orchestrator leases, dispatch manifests, claim registries, and scale files
 - updated container bootstrap to describe bundled `example_plugin`, sparse clone
-  fallback, editable install, and optional `arena` bootstrap
+  fallback, editable install, and optional consumer-tool bootstrap
 - refreshed worker/orchestrator sections to match current GCP behavior and command
   surface, including `gcp scale`, `gcp remote-run`, and the broader operator tooling
 - corrected secret-handling and auth-token details: Secret Manager is required for
@@ -106,27 +107,27 @@ Runtime/doc sync refresh for the current branch:
 
 Claude Code CLI Personal-Plan auth on GCP Batch (the original design):
 
-- **§2.8 Container Bootstrap Contract**: added step 7, the adapter `bootstrap(home)`
+- **§2.8 Container Bootstrap Contract:** added step 7, the adapter `bootstrap(home)`
   hook for credential files not safe to keep as env vars for the job lifetime.
-- **§3.1 Infrastructure Components**: Secrets bullet now cites the Claude Code CLI
+- **§3.1 Infrastructure Components:** Secrets bullet now cites the Claude Code CLI
   Personal-Plan OAuth blob alongside `GH_TOKEN`.
-- **§3.2 Container Bootstrap**: documents the adapter-bootstrap invocation (Claude Code
+- **§3.2 Container Bootstrap:** documents the adapter-bootstrap invocation (Claude Code
   CLI writes `~/.claude/.credentials.json` from `CLAUDE_CODE_CREDS_JSON` and unsets the
   env var).
-- **§3.10 Secret Manager Integration**: generalized from GH_TOKEN-only to the typed
+- **§3.10 Secret Manager Integration:** generalized from GH_TOKEN-only to the typed
   secret-reference registry; added the two-hop Keychain → Secret Manager →
   adapter-bootstrap flow for the Claude credential; cross-links to credential-setup.md
   and cloud-dispatch.runbook.md.
-- **§3.11 GCP Configuration Environment Variables**: added
+- **§3.11 GCP Configuration Environment Variables:** added
   `METAPROC_GCP_SECRET_CLAUDE_CREDS`.
 
 ### rev4 (2026-04-19)
 
 `metaproc gcp run` arbitrary-command dispatch primitive:
 
-- **§3.14 Module Summary**: added `dispatch_artifacts.py`, `gcp_run_dispatch.py`,
+- **§3.14 Module Summary:** added `dispatch_artifacts.py`, `gcp_run_dispatch.py`,
   `gcp_run_entrypoint.py`, `gcp_run_logs.py`.
-- **§3.15 `metaproc gcp run`**: new section documenting the primitive alongside the
+- **§3.15 `metaproc gcp run`:** new section documenting the primitive alongside the
   orchestrator/worker model: pipeline, blocking semantics, and why it’s a separate
   primitive (no lease, no claims, no dispatch manifest).
 

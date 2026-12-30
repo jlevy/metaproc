@@ -7,13 +7,15 @@ description: The runtime command and recovery reference for operators (human or 
 > **READ THIS FIRST.** If you are an operator agent (human or AI) about to launch,
 > monitor, or recover a metaproc workflow, the rules in this doc are not optional.
 > They are derived from concrete failures where an operator skipped them and lost hours.
-> The CLI surfaces this doc via `metaproc help operator`. If you have NOT read § Top
-> mistakes to avoid + § Operating Rules below, stop and read them before touching a run.
+> The CLI surfaces this doc via `metaproc help operator`. If you have NOT read
+> [Top Mistakes to Avoid](#top-mistakes-to-avoid) and
+> [Operating Rules](#operating-rules) below, stop and read them before touching a run.
 
-Related docs: [concepts](metaproc-concepts.md) (first principles) ·
+Related docs: [concepts](metaproc-concepts.md) (first principles) and
 [developer guide](metaproc-developer-guide.md) (extending metaproc).
 This reference and the other bundled docs are served at runtime via
-`metaproc help <operator|concepts|developer>`.
+`metaproc help <topic>` (run `metaproc help` to list all 18 topics with descriptions and
+sizes).
 
 ## Top Mistakes to Avoid
 
@@ -96,7 +98,7 @@ For procedural how-tos, see the runbooks under
 | Runbook | Use when |
 | --- | --- |
 | [`environment-bootstrap.runbook.md`](https://github.com/jlevy/metaproc/blob/main/docs/runbooks/environment-bootstrap.runbook.md) | First-time setup on a new machine or fresh shell; tool installs; `auth-check` preflight. |
-| [`credential-setup.runbook.md`](credential-setup.runbook.md) | Wiring per-adapter credentials (Claude OAuth pool, Codex ChatGPT-plan, Gemini modes, GCP infra + Secret Manager). |
+| [`credential-setup.runbook.md`](credential-setup.runbook.md) | Wiring per-adapter credentials (Claude OAuth pool, Codex ChatGPT-plan, Gemini modes, GCP infrastructure and Secret Manager). |
 | [`cloud-dispatch.runbook.md`](cloud-dispatch.runbook.md) | Running, monitoring, and recovering jobs on GCP Batch (`--backend gcp-worker`). |
 | [`adapter-compatibility.runbook.md`](https://github.com/jlevy/metaproc/blob/main/docs/runbooks/adapter-compatibility.runbook.md) | Adapter-routing pitfalls (pi-cli API matrix, Gemini 3 `thought_signature`, ADC on Batch, `derive_variant` cascade). |
 | [`adding-a-new-llm-provider.runbook.md`](https://github.com/jlevy/metaproc/blob/main/docs/runbooks/adding-a-new-llm-provider.runbook.md) | Onboarding a new model or provider into the dispatch matrix. |
@@ -193,7 +195,7 @@ behavior [`arch-runpool.md`](arch-runpool.md), and for naming rules
 Use **item** for workflow data and **task** for the harness-owned execution record.
 The `tasks/` path segment is about execution state, not the input data by itself.
 
-### Mapped composite scopes
+### Mapped Composite Scopes
 
 A composite step may declare `for_each` to run one child process per roster item.
 The child evaluator runs in the parent process; it does not start a child Metaproc
@@ -303,11 +305,11 @@ or Codex profile needs those resources aligned in its own profiles.
 A leaf whose profile differs in any of them fails before launch with an error naming
 both values; align the resources or run those steps as separate runs.
 `metaproc pool status <run-dir>` lists one lane per profile served.
-See [arch-runpool.md](arch-runpool.md) § Several Execution Profiles in One Run.
+See [arch-runpool.md](arch-runpool.md#several-execution-profiles-in-one-run).
 
 For the common “I edited one step, rerun and reuse the rest” loop, you usually do
 **not** pass any of these flags; rerun with the same `RUN_ID` and let the fingerprint
-cascade decide. See [§Iterating on a Single Step](#iterating-on-a-single-step).
+cascade decide. See [Iterating on a Single Step](#iterating-on-a-single-step).
 
 For exact semantics and current flag names, run:
 
@@ -534,7 +536,7 @@ The orchestrator decides what to reuse from fingerprints; you do not pass
 4. **Rerun with the same `RUN_ID`**. Upstream stays cached; the edited step and its
    descendants re-execute.
 
-### When fingerprint reuse fires
+### When Fingerprint Reuse Fires
 
 Each completed step records a 16-character fingerprint covering the step’s contract (id,
 declared inputs/outputs, adapter config) plus the bytes of any runbook file referenced
@@ -567,15 +569,15 @@ A process that is not inside a checkout has its paths counted as they are.
 One class of runbook is deliberately outside the fingerprint: a file the run itself
 produces, referenced through a dep that declares `produced_by`. A step may load a
 runbook an earlier step generates, and that file does not exist yet when the plan is
-built, so hashing its bytes would give the same step two different fingerprints — one at
-planning and one at execution — and nothing could be compared against a recorded value.
+built, so hashing its bytes would give the same step two different fingerprints—one at
+planning and one at execution—and nothing could be compared against a recorded value.
 Editing such a file by hand therefore does not re-run its consumer; changing the step
 that *produces* it does, and the cascade carries that downstream.
 Use `--from <step> --force` to re-run the consumer and its downstream after editing a
 generated runbook in place.
 `--from` alone only narrows the walk: a completed step it selects is still reused.
 
-### Resuming a loop
+### Resuming a Loop
 
 Run `run-process` with the same run ID to resume a
 [repeated step](metaproc-design.md#sequential-iterations).
@@ -629,7 +631,7 @@ If a composite’s collected inputs change, its child loops restart with the new
 Use a version of Metaproc that supports `repeat` to inspect or resume a run containing
 loops. Older runs and ordinary steps need no migration.
 
-### When a collected input changes
+### When a Collected Input Changes
 
 A step that declares a `collect:` input is handed a fan-in document that the
 orchestrator rebuilds from the collected mapped step’s per-item state just before the
@@ -703,7 +705,7 @@ items whose content changed under the same key, and the downstream of a composit
 own child collector re-ran.
 Use `--from <step> --force` for those.
 
-### When a mapped code item’s inputs change
+### When a Mapped Code Item’s Inputs Change
 
 A step fingerprint covers the step’s contract, not the items it maps over, so an item
 whose roster row or input file changes while its key stays the same would otherwise be
@@ -732,7 +734,7 @@ Agent and manual mapped steps do not record item digests.
 `metaproc status --steps` does not predict these re-runs, because the orchestrator
 decides them at resume from per-item state.
 
-### When to reach for a flag
+### When to Reach for a Flag
 
 The fingerprint covers runbook bytes and the declared step contract.
 It does **not** cover Python handler code.
@@ -741,8 +743,8 @@ decision:
 
 | Situation | Flag |
 | --- | --- |
-| Pure runbook / prompt edit | none — rerun with same `RUN_ID` |
-| Failed mapped items finished, feeding a `collect:` consumer | none — rerun with same `RUN_ID` |
+| Pure runbook or prompt edit | none (rerun with same `RUN_ID`) |
+| Failed mapped items finished, feeding a `collect:` consumer | none (rerun with same `RUN_ID`) |
 | Edited a `mode: code` handler (fingerprint-blind) | `--from <step> --force` |
 | Want to rerun only one step in isolation, ignore the cascade | `--only <step> --force` |
 | Skip a step you know is fine, override caching | `--skip <step>` |
@@ -807,7 +809,7 @@ Four launch-config findings refuse the resume, each before anything is recorded:
   how a run executed, such as the code revision it launched from, is recorded like any
   other change. `run-step` and `run-parallel` make the same check against the run they
   target before they touch task state, and a composite child scope holds its own
-  bindings (`metaproc help design`, §9.8).
+  bindings ([input-bindings.yaml](metaproc-design.md#input-bindingsyaml)).
 - A run directory that differs from the recorded one, because result records are
   anchored to the recorded directory.
   A moved run would re-run every step whose outputs sit under `{{run.dir}}`, since those
@@ -826,7 +828,7 @@ Nothing about the run changes when a resume stops this way: its config, its task
 and its summaries (`operations-summary.md` and `resource-usage-summary.md`) stay as they
 were.
 
-### Worked example
+### Worked Example
 
 ```bash
 # Initial run — every step executes.
@@ -895,7 +897,7 @@ uv run metaproc variants <process.process.md>
 uv run metaproc auth-check --live --variant <execution-profile>
 ```
 
-### Compare execution profiles
+### Compare Execution Profiles
 
 Run each profile against the same inputs with its own run ID. If the process pins the
 agent step to a profile, pass both `--variant` and `--step-variant` so the run label and
@@ -908,7 +910,7 @@ export GOOGLE_GENAI_USE_VERTEXAI=true GOOGLE_GENAI_USE_GCA=false
 export GOOGLE_CLOUD_LOCATION=global GOOGLE_API_KEY= GEMINI_API_KEY=
 
 pids=()
-for profile in gemini-flash-36 gemini-flash-38 gemini-hydrogen gemini-neon gemini-argon gemini-carbon; do
+for profile in gemini-flash-36 gemini-flash-38 gemini-hydrogen gemini-helium gemini-neon gemini-argon gemini-carbon; do
   run_id=$(uv run python -c 'from metaproc.ids import new_timestamped_typed_id; print(new_timestamped_typed_id("run"))')
   uv run metaproc run-process "$PROCESS_SPEC" \
     --variant "$profile" --step-variant "$MODEL_STEP=$profile" \
@@ -1087,7 +1089,7 @@ Use the `auth` subcommands to inspect and maintain labels:
 ```bash
 uv run metaproc auth status
 uv run metaproc auth list --adapter claude-code-cli
-uv run metaproc auth probe claude-code-cli <label>
+uv run metaproc auth probe --adapter claude-code-cli --label <label>
 uv run metaproc auth usage <run-dir>
 uv run metaproc auth doctor --run-dir <run-dir>
 ```
@@ -1146,6 +1148,7 @@ plus `pool events` to inspect contention.
 | Why did a cloud job fail before starting its console wrapper? | `uv run --frozen metaproc gcp logs <job> --cloud-logging --include-agent-logs` |
 | What do the declared-output checks report? | `uv run --frozen metaproc validate <process.process.md> --step <step-id> --run-root <run-dir> --var KEY=value` |
 | What does one artifact’s registered contract report? | `uv run --frozen metaproc softschema validate <artifact> --schema <contract-id>` |
+| Inspect process DAG, Data Flow lineage, structure reports, resource reports, and runpool logs visually | `uv run metaproc structure-report <process.process.md>` and `metab <path>` (Metabrowser with the packaged Metaproc plugin) |
 
 For a live run, prefer `status`, `wait`, `tail`, `pool`, `auth usage`, `stats`, and
 `gcp` commands over raw `tail`, `find`, Cloud Logging queries, or private parsers.
@@ -1185,7 +1188,7 @@ Retained reports without execution fields have unknown execution.
 Preserve that absence of evidence or revalidate the artifact, and identify any new
 result as a review-time check rather than evidence of what ran originally.
 
-#### Built-in contract checks
+#### Built-In Contract Checks
 
 Metaproc’s built-in contracts validate payloads with their bound Python models.
 The models check types and declared invariants, including cross-field rules; each
@@ -1206,31 +1209,31 @@ Do not change maturity metadata to imply a stronger guarantee.
 Adding compiled schemas requires reviewing the accepted payloads and the models’
 policies as a contract change.
 
-### Steps section in `metaproc status`
+### Steps Section in `metaproc status`
 
 `status` renders a per-step Steps table whenever it can rebuild the resolved plan from
 `<run>/.state/run-config.yaml`. The table shows each step’s `StepState` plus its
 `recorded → current` fingerprint:
 
-- `current` — completed, fingerprint matches the current process definition.
-- `stale` — completed, but the step’s runbook or contract changed since the last
-  completion. Re-running against this RUN_ID will re-execute the step plus its
+- **`current`:** completed, fingerprint matches the current process definition.
+- **`stale`:** completed, but the step’s runbook or contract changed since the last
+  completion. Rerunning against this `RUN_ID` will re-execute the step and its
   downstream.
-- `invalidated` — a prior `status.yaml` was renamed `.stale` by `--force`, the
+- **`invalidated`:** a prior `status.yaml` was renamed `.stale` by `--force`, the
   fingerprint cascade, or a changed collected input.
   The step will rerun.
   A `status.yaml.stale` counts only while no `status.yaml` exists beside it, so after
-  the re-run completes the step reads `current` or `stale` by its new completion, and
-  the leftover `.stale` file is only the record of the earlier invalidation.
-- `missing` — never started, or started and failed without a recorded completion.
-- `in_flight` — actively running.
+  the rerun completes the step reads `current` or `stale` by its new completion, and the
+  leftover `.stale` file is only the record of the earlier invalidation.
+- **`missing`:** never started, or started and failed without a recorded completion.
+- **`in_flight`:** actively running.
 
 Above the table, a one-line summary tells you whether anything needs attention:
 
-- `Process: current` — every step is `current` or `missing`.
-- `Process: stale (N steps need rerun)` — at least one step is `stale` or `invalidated`.
-  `N` counts those two states (running steps are excluded — the orchestrator is already
-  on them).
+- **`Process: current`:** every step is `current` or `missing`.
+- **`Process: stale (N steps need rerun)`:** at least one step is `stale` or
+  `invalidated`. `N` counts those two states (running steps are excluded because the
+  orchestrator is already on them).
 
 The top `Status:` label reports execution, while `Process:` reports definition
 freshness. A terminal code-step failure therefore renders `Status: FAILED` with its
@@ -1248,13 +1251,13 @@ Useful flags:
 - `--stale-only` filters the Steps table to rows that are already `stale`,
   `invalidated`, or `in_flight`. The same filter applies to JSON output.
   Note that this lists steps whose recorded state currently disagrees with the process
-  definition; it does *not* project the cascade — descendants of a stale step will rerun
+  definition; it does *not* project the cascade—descendants of a stale step will rerun
   on the next launch but only become `invalidated` once their `status.yaml` is renamed
   `.stale`. To preview the cascade, run `metaproc deps <run>` or invoke
   `run-process --dry-run`.
 
 When `run-config.yaml` is missing, the spec has moved, or the plan no longer builds
-under the captured params, the Steps section is omitted silently — the rest of
+under the captured params, the Steps section is omitted silently; the rest of
 `metaproc status` still works because execution state comes directly from
 `process-status.yaml`. `status --check` and `wait` treat a terminal process failure as
 failed even when the process had no fan-out items.
@@ -1494,9 +1497,8 @@ configuration enforces a cool-off window).
 
 `xflock release` returns exit code `0` when the token was retired and the lock directory
 removed, `1` if the lock was already free or held by a different token, and `73` if the
-token was retired but unexpected foreign files remain inside the lock directory —
-confirm no process is using those files and remove them before removing the lock
-directory.
+token was retired but unexpected foreign files remain inside the lock directory; confirm
+no process is using those files and remove them before removing the lock directory.
 
 ### Spend Cap and Breaker Stops
 
@@ -1579,10 +1581,14 @@ input.
 
 ### Reading Accepted and Unaccepted Outputs
 
-The browser’s run view splits a task’s recorded outputs into **accepted** and
-**unaccepted**. Accepted means the artifact is safe to consume: the task succeeded, the
-result belongs to the task’s latest attempt, the step fingerprint still matches
-`run-plan.yaml`, the port is declared, and the file or directory is present locally.
+Metabrowser (`metab`) ships with the packaged Metaproc plugin, rendering `process-spec`
+files with Visual DAG and Data Flow lineage views, generated `structure-report` files
+with Summary, Artifacts, and Graph views, `resources.json` reports with tables and
+treemaps, and runpool logs with charts and statistics.
+Its run view splits a task’s recorded outputs into **accepted** and **unaccepted**.
+Accepted means the artifact is safe to consume: the task succeeded, the result belongs
+to the task’s latest attempt, the step fingerprint still matches `run-plan.yaml`, the
+port is declared, and the file or directory is present locally.
 
 An unaccepted output carries a reason, and the reason is the diagnosis:
 
@@ -1590,7 +1596,7 @@ An unaccepted output carries a reason, and the reason is the diagnosis:
 | --- | --- |
 | `task-not-successful`, `result-not-validated` | The step did not finish cleanly. Read the task’s status and logs. |
 | `attempt-mismatch` | The artifact belongs to an earlier attempt. A later attempt superseded it; the current attempt’s result is what counts. |
-| `step-mismatch` | The artifact is real but stale: the step definition changed after it was written. Rerun the step (§Iterating on a Single Step) or accept it as historical. |
+| `step-mismatch` | The artifact is real but stale: the step definition changed after it was written. Rerun the step ([Iterating on a Single Step](#iterating-on-a-single-step)) or accept it as historical. |
 | `legacy-unbound-result`, `legacy-unbound-step` | Written before attempt or fingerprint binding existed. Old run, not a fault. |
 | `undeclared` | The step wrote a port its spec does not declare. Fix the spec’s `outputs`. |
 | `external` | The recorded path lies outside the run tree, so it cannot be rebased onto this host. |
@@ -1601,10 +1607,9 @@ A **coverage gap** is different from an unaccepted output: the gap means a task 
 scope the plan declared has no durable state at all, so nothing ran or the state was
 lost. On a run still in progress, not-yet-started work appears here too.
 
-None of this is an execution authority — it describes an existing run tree and never
+None of this is an execution authority—it describes an existing run tree and never
 decides what runs next.
-For the full rule set see [metaproc-design.md](metaproc-design.md) §10.6 Consumable
-Outputs.
+For the full rule set see [Consumable Outputs](metaproc-design.md#consumable-outputs).
 
 ## Trace Workflow
 
@@ -1640,27 +1645,11 @@ regenerate it.
 Old run directories are not rewritten.
 For unmarked runs, readers fall back to exact legacy paths such as
 `.logs/steps/<step>/runpool-events.jsonl`, `.logs/worker-<id>/runpool-events.jsonl`,
-`.state/worker-<id>/runpool-status.yaml`, `.logs/trace.jsonl`, and
-`.logs/arena-tools.jsonl`. New runs should not write those paths.
+`.state/worker-<id>/runpool-status.yaml`, and `.logs/trace.jsonl`. New runs do not write
+those paths.
 
 If a current command cannot read an old run, fix the shared path helper or command
 reader rather than adding a one-off parser.
-
-## Design Sync
-
-When runtime paths change, update these documents in the same PR:
-
-- this operator reference
-- [artifact-catalog.md](artifact-catalog.md)
-- [conventions.md](conventions.md)
-- [metaproc-design.md](metaproc-design.md)
-- [arch-runpool.md](arch-runpool.md)
-- [../README.md](https://github.com/jlevy/metaproc/blob/main/README.md)
-- active specs that name source log paths
-- workflow runbooks or process specs that pin tool-specific environment variables
-
-The operator reference owns command sequences and current paths.
-Design docs should explain the underlying contracts and link here for operator flows.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

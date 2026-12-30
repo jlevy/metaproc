@@ -6,7 +6,7 @@ status: Approved
 ---
 # Metaproc Design
 
-**Date:** 2026-03-23 (last updated 2026-12-29) **Status:** Approved
+**Date:** 2026-03-23 (last updated 2026-12-30) **Status:** Approved
 
 Also readable as `metaproc help design`.
 
@@ -32,31 +32,25 @@ Metaproc does not ship that package or its domain behavior.
 
 ## Reading Guide
 
-This document has more than twenty numbered sections.
-Almost nobody needs all of them at once, so start from what you are doing:
+Start from the task you are working on:
 
 | You are… | Read |
 | --- | --- |
-| **authoring a process spec** | §6 Authored Process Model: the envelope, step modes, inputs and outputs, `for_each`, template resolution, and the step field reference in §6.13 |
-| **running or debugging a run** | §9 Runtime Model (what each artifact means), then §10 Resumability and Publication Semantics (why a step did or did not re-run, and in §10.6 why an output was or was not accepted). [metaproc-operator-reference.md](metaproc-operator-reference.md) is the task-oriented version |
-| **implementing an adapter** | §12 Adapter Contract, then §14 Robustness Subsystems for failure classification, and §15 for usage and cost attribution |
-| **contributing to the framework** | §5 Implementation Inventory for the map, then §8 Resolved Plan Model and §19 Process Orchestration for the execution path |
-| **reviewing a design decision** | §8.1 Why the Plan Is Data, §10 Resumability, and §11.1 on why an items file is a candidate source rather than completion state |
+| **authoring a process spec** | [Authored Process Model](#authored-process-model): the envelope, step modes, inputs and outputs, `for_each`, template resolution, and the [Step Fields Reference](#step-fields-reference) |
+| **running or debugging a run** | [Runtime Model](#runtime-model) (what each artifact means), then [Resumability and Publication Semantics](#resumability-and-publication-semantics) (why a step did or did not re-run, and in [Consumable Outputs](#consumable-outputs) why an output was or was not accepted). [metaproc-operator-reference.md](metaproc-operator-reference.md) is the task-oriented version |
+| **implementing an adapter** | [Adapter Contract](#adapter-contract), then [Robustness Subsystems](#robustness-subsystems) for failure classification, and [Usage and Cost Tracking](#usage-and-cost-tracking) for usage and cost attribution |
+| **contributing to the framework** | [Implementation Inventory](#implementation-inventory) for the map, then [Resolved Plan Model](#resolved-plan-model) and [Process Orchestration (`run-process`)](#process-orchestration-run-process) for the execution path |
+| **reviewing a design decision** | [Why the Plan Is Data](#why-the-plan-is-data), [Resumability and Publication Semantics](#resumability-and-publication-semantics), and [Candidate Source, Not Authoritative Completion State](#candidate-source-not-authoritative-completion-state) |
 
-Two conventions worth knowing before you start.
-Section numbers are stable identifiers, not an outline: numbering begins at 5 because
-the first four sections became [metaproc-concepts.md](metaproc-concepts.md), and a
-section that moves out keeps its number reserved rather than renumbering the rest.
-Subsystems with their own document (the run pool, cloud execution, authentication, the
-Claude Code harness, file IO, the execution model, and testing) are summarized here and
-specified there; where the two differ, the companion document wins.
+Subsystems with their own companion document (the run pool, cloud execution,
+authentication, the Claude Code harness, file IO, the execution model, and testing) are
+summarized here and specified in full there; where the two differ, the companion
+document wins.
 
 ## Scope and Imported Concepts
 
 Terminology and principles live in [metaproc-concepts.md](metaproc-concepts.md); read it
 first for the definitions assumed below.
-Section numbers are stable identifiers carried across revisions; numbering starts at 5
-because earlier sections moved into the concepts doc and the companion arch docs.
 
 Imported invariants:
 
@@ -92,99 +86,160 @@ Claude Code, or launched by a cron job.
 The same process spec supports local and full-cloud topologies.
 Full-cloud execution moves both the orchestrator and run pool into Batch; the operator
 host is not part of the runtime path.
-See [arch-cloud-execution.md §2.2](arch-cloud-execution.md) for the full topology table.
+See [arch-cloud-execution.md](arch-cloud-execution.md) for the full topology table.
 
-See § 19 for orchestrator details, § 21 for cloud execution.
+See [Process Orchestration (`run-process`)](#process-orchestration-run-process) for
+orchestrator details and
+[Cloud Execution Infrastructure](#cloud-execution-infrastructure) for cloud execution.
 
-## 5. Implementation Inventory
+## Implementation Inventory
 
 The framework spans three abstraction profiles defined in
-[metaproc-concepts.md §3.4](metaproc-concepts.md): **core model**, **execution
-profile**, and **application profile**. The conceptual definitions live there.
+[metaproc-concepts.md](metaproc-concepts.md): **core model**, **execution profile**, and
+**application profile**. The conceptual definitions live there.
 The inventory below lists the authored files, package subsystems, plugin layer, and
 emitted runtime artifacts that realize each profile.
 For the per-artifact reference (filename, format, schema, lifecycle, writer, readers),
 see [artifact-catalog.md](artifact-catalog.md); for format-selection rules, see
 [conventions.md §File Format Policy](conventions.md#file-format-policy).
 
-### 5.1 File and Subsystem Inventory
+### File and Subsystem Inventory
 
 ```text
 Authored layer
--------------
+--------------
 <node>.process.md
 runbook.md
 progress.md / other items files (fan-out source)
 templates/
 
-Execution layer (metaproc package)
-----------------------------------
+Execution layer (metaproc CLI commands)
+---------------------------------------
 build_plan()
-run-process (DAG orchestrator -- primary user command)
+run-process (DAG orchestrator; primary user command)
 run-step (single step execution)
-run-parallel (fan-out pool execution -- plumbing)
+run-parallel (fan-out pool execution; plumbing)
 plan
 deps
 validate
 check-headers
-status / wait (run progress and orchestration)
-kill (pool termination)
-compact-logs
+check-handlers
+status / wait / pulse (run progress, completion blocking, and health pulse)
+kill (pool or local orchestrator termination)
+compact-logs / gzip-text
 auth-check
 auth setup / push / probe / status / list / enable / disable / check / rotate / prune / usage / doctor / quota / preflight / env  (labeled credential pool; see arch-authentication.md)
-claude-auth push / show / rotate  (single-secret pre-pool surface; use the `auth` group for new deployments)
-stats
-write-usage
-resource-report
-pool status / pool events
-gcp run / gcp status / gcp scale / gcp logs / gcp cancel / gcp runs / gcp resources / gcp filestore / gcp cleanup
-tail (log viewer)
-compare / compare-matrix
+claude-auth push / show / rotate  (single-secret Claude credential in Secret Manager)
+codex-auth push / show / rotate   (single-secret Codex credential in Secret Manager)
+stats / write-usage / resource-report
+operations summary / rollup
+override / variants / env / softschema / structure-report / resources
+liveness-watch / resume-daemon / run-manifest
+pool status / events / host-slots / health / concurrency-timeline / rollup / override
+gcp run / status / scale / logs / cancel / runs / resources / filestore / cleanup
+tail / trace / compare / compare-matrix / compare-trace
+tools list / rollup
+searches list
+probe-tool-use
+help / skill
 
-Engine subsystems
------------------
-graph (DAG validation, cycle detection, topological sort)
-dep_state (declared-dependency runtime inference)
-retry (error classification, backoff, policy resolution, failure classification)
-log_compaction (adapter-aware stripping, thinking preservation)
-memory_pressure (cross-platform measurement, pressure levels)
-preflight (disk space, gcloud auth checks)
-yaml_repair (unquoted-colon auto-fix)
-schema_conform (contract-directed scalar quoting for agent-written YAML)
-discovery (resume-safe item filtering)
-usage (extraction, pricing, aggregation)
-process_events (structured DAG event logging)
-viz (pure projection of Plan -> VizModel; browser and static SVG/HTML renderers; see Metabrowser architecture)
-runtime_projection (read-only task and accepted-output projection from existing runtime records)
+Top-level subpackages (src/metaproc/)
+-------------------------------------
+adapters/            harness CLI adapters (claude, codex, gemini, pi) and version checks
+cloud/gcp/           GCP Batch orchestration, worker dispatch, and single-task placement
+commands/            Typer CLI commands
+config/              typed env registry (MetaprocEnv), model catalog, provider registry
+data/                packaged execution profiles, Pi models catalog, pricing.md, JSON schemas
+dispatch/            credential pool, slot coordinator, preflight guards, retry-later, payloads
+docs/                shipped documentation served by `metaproc help`
+engine/              core planning, validation, retry, resume, repeat, resource, and status logic
+execution_model/     pure execution state model, reducer, projection, and trace verification
+io/                  atomic file/state IO, frontmatter, leases, overrides, compression, digests
+                     (cross-process directory locks via external `xflock` dependency)
+logutil/             adapter log parsing, compaction, usage, resource events, tool failures/spans
+metabrowser_plugin/  packaged Metabrowser plugin, Python sidekick, and vendored elkjs runtime
+models/              Pydantic models for authored specs, plans, runtime state, viz, and resources
+osutils/             cross-platform memory pressure, psutil sampling, resource context, ignore rules
+plugins/             MetaprocPlugin protocol, in-memory registry, and entry-point discovery
+runpool/             adaptive asyncio process pool, governors, host admission, process events
+runtime/             code-handler resolution and runtime diagnostics
+skill/               Agent Skill baseline, spec, composition, and installation
+stats/               runpool and event-log statistical analysis and path-tally engine
+trace/               unified multi-adapter trace extractors, linker, store, views, and quality checks
+utils/               logging configuration and mtime caches
+viz/                 pure Plan -> VizModel projection, layout, decorators, SVG/HTML renderers
+(top-level modules: runtime_projection.py, structure_report.py, resource_docs.py, viz_loader.py)
+
+Engine subsystems (engine/)
+---------------------------
+build_plan            resolve ProcessSpec -> Plan, merge defaults and execution profiles
+code_handler          co-located Python handler loader with checkout-bounded sys.path
+collected_inputs      fan-in outcome projection digests for resume invalidation
+command_diagnostics   structured failure messages and aggregation-boundary cause summaries
+condition             output condition predicate evaluation
+dep_state             declared-dependency runtime inference, step and item-input fingerprinting
+discovery             resume-safe fan-out item filtering
+fan_in                typed FanInOutcomes manifest builder over expected rosters
+graph                 DAG validation, cycle detection, topological sort, failure propagation, item chains
+input_bindings        per-scope on_change: new_run binding comparison and persistence
+input_validation      declared step input existence checks
+item_runner           per-item fan-out and item-aligned chain scheduling with retry and dispatch gates
+lane_expand           LaneMatrix expansion into ExecutionLanes
+launch_validation     run-config identity, resume diffing, and launch refusal checks
+operations_summary    AgentOperationsSummary folding, rendering (operations_render), and rollup (operations_rollup)
+parse_dispatch        typed file parsing for declared deps/inputs
+pathing               task state/log directory resolution and item-key validation
+placeholders          unified {{...}} template variable resolution and validation
+preflight             disk-space, batch-budget, GCP auth, and cloud dispatch preflight checks
+process_scope         dep-ref parsing and process-relative path resolution
+repeat                sequential loop state, deadline, fresh-output, and archive management
+resource_*            finalization, hierarchy, reconciliation, rollup, sampling, snapshot, summary
+retry                 error classification, failure classification, backoff, policy resolution
+run_id                run identifier generation and validation
+run_status            run status scanning, progress counts, timing, and check conditions
+runtime               direct single-step runtime execution helpers
+schema_conform        contract-directed scalar quoting for agent-written YAML
+spend_cap             cumulative SpendLedger and pre-dispatch / in-run spend gates
+validation            declared output validation, SoftSchema checks, and write-boundary checks
+write_boundary        agent output-overlap and write-boundary enforcement
+yaml_repair           unquoted-colon YAML frontmatter auto-repair
 
 Cloud subsystems (cloud/gcp/)
 -----------------------------
-batch_backend (GCPBatchConfig and shared Batch API utilities)
-worker_dispatch (multi-VM item partitioning and dispatch)
-worker_entrypoint (unified container entrypoint for workers)
-orchestrator_dispatch (submit orchestrator as GCP Batch job)
-orchestrator_entrypoint (orchestrator container entrypoint)
-container_bootstrap (bundled/sparse repository bootstrap and environment setup)
-resolve_token (GCP access token via google.auth)
-gcp_credentials (service account credential management)
+batch_backend           GCPBatchConfig and shared Batch API utilities
+billing                 GCP Billing / cost helpers
+container_bootstrap     bundled/sparse repository bootstrap and environment setup
+dispatch_artifacts      staging and uploading dispatch payloads to GCS
+gcp_credentials         service account credential management
+gcp_run_console         file-console append stream and child process-group management
+gcp_run_dispatch        submit a single command or local DAG via `gcp run`
+gcp_run_entrypoint      container entrypoint for `gcp run` tasks
+gcp_run_live            atomic ConsoleLiveSnapshot status updates in GCS
+gcp_run_logs            bounded live console and Cloud Logging reader for `gcp logs`
+orchestrator_dispatch   submit orchestrator as a GCP Batch job
+orchestrator_entrypoint orchestrator container entrypoint
+resolve_token           GCP access token via google.auth
+secret_hydration        container-side Secret Manager hydration bindings
+worker_dispatch         multi-VM item partitioning and dispatch
+worker_entrypoint       unified container entrypoint for workers
 
 Plugin layer
 ------------
-plugin protocol and registry
+plugin protocol and registry (13 registration hooks)
 entry-point discovery (standard and workspace fallback)
-domain envelopes, schemas, terminal statuses
-compare-matrix defaults
-form conventions
+domain SoftSchema contracts, envelopes, terminal statuses, process rules, viz decorators,
+adapter/env transforms, resource-event and tool-profile sources, compare defaults,
+bootstrap env, shell classifiers, and trace quality directives
 
 Emitted runtime layer
 ---------------------
 Operator-facing commands and current file paths are summarized in
 `metaproc-operator-reference.md`; the framework contract those commands read is defined
 below.
-A run directory has exactly three top-level branches:
+A run directory has three top-level branches:
 
-{run_dir}/.state/        durable engine bookkeeping (needed for resume)
-{run_dir}/.logs/         operational logs (not completion source of truth)
+{run_dir}/.state/            durable engine bookkeeping (needed for resume)
+{run_dir}/.logs/             operational logs (not completion source of truth)
 {run_dir}/<artifact-tree>/   user-templated artifact tree (no engine files mixed in)
 
 Runtime terms in this layer:
@@ -197,42 +252,65 @@ Run-level state files (under {run_dir}/.state/):
   process-status.yaml
   run-config.yaml
   run-plan.yaml
+  input-bindings.yaml
   orchestrator-lease.yaml
   overrides.yaml             (operator escape hatches via `metaproc override`)
+  spend-ledger.yaml          (cumulative measured spend when --max-spend-usd is active)
+  runpool-status.yaml        (run-owned RunPool status)
+  scale-state.yaml           (run-owned adaptive controller state)
+  scale-override.yaml        (operator concurrency overrides)
+  pool-kill-requested.yaml   (kill sentinel)
+  schemas/*.schema.yaml      (compiled SoftSchema files for generated reports)
 
 Per-step state (fan-out pool bookkeeping):
   {run_dir}/.state/steps/{step_id}/runpool-status.yaml
   {run_dir}/.state/steps/{step_id}/scale-state.yaml
   {run_dir}/.state/steps/{step_id}/scale-override.yaml
-  {run_dir}/.state/steps/{step_id}/dispatch-manifest.yaml   (cloud fan-out)
+  {run_dir}/.state/steps/{step_id}/dispatch-manifest.yaml            (cloud fan-out)
+  {run_dir}/.state/steps/{step_id}/worker_payloads/step-<sha256>.json (cloud fan-out)
   {run_dir}/.state/steps/{step_id}/worker-<id>/claimed-items.yaml
+
+Per-worker state (cloud fan-out):
+  {run_dir}/.state/workers/<worker_id>/runpool-status.yaml
 
 Per-task state (one runtime task per fan-out item, keyed by for_each.key):
   {run_dir}/.state/tasks/{step_id}/<item_key>/status.yaml
-  {run_dir}/.state/tasks/{step_id}/<item_key>/attempt.yaml
+  {run_dir}/.state/tasks/{step_id}/<item_key>/attempt.yaml            (legacy latest-launch snapshot)
+  {run_dir}/.state/tasks/{step_id}/<item_key>/attempts/<attempt_id>/attempt.yaml
+  {run_dir}/.state/tasks/{step_id}/<item_key>/attempts/<attempt_id>/accepted-anomalies.yaml
   {run_dir}/.state/tasks/{step_id}/<item_key>/result.yaml
-  {run_dir}/.state/tasks/{step_id}/<item_key>/manual-ack.yaml   (manual steps only)
-  {run_dir}/.state/tasks/{step_id}/status.yaml                  (non-fan-out steps)
-  {run_dir}/.state/tasks/{step_id}/collected-inputs.yaml        (steps with collect: inputs)
+  {run_dir}/.state/tasks/{step_id}/<item_key>/manual-ack.yaml         (manual steps only)
+  {run_dir}/.state/tasks/{step_id}/status.yaml                        (non-fan-out steps)
+  {run_dir}/.state/tasks/{step_id}/repeat.yaml                        (repeated scalar steps)
+  {run_dir}/.state/tasks/{step_id}/collected-inputs.yaml              (steps with collect: inputs)
+
+Transient locks (under {run_dir}/.state/ while mutations are in flight):
+  *.lock/ directories managed by `xflock` (with sibling empty staging dirs after release)
 
 Logs use producer and writer scope rather than mirroring every `.state/` branch:
   {run_dir}/.logs/process-events.jsonl
   {run_dir}/.logs/dispatch-config-changes.jsonl
+  {run_dir}/.logs/resource-events.jsonl
+  {run_dir}/.logs/runpool/events.jsonl
+  {run_dir}/.logs/runpool/health.jsonl
   {run_dir}/.logs/runpool/steps/{step_id}/events.jsonl
+  {run_dir}/.logs/runpool/steps/{step_id}/health.jsonl
   {run_dir}/.logs/runpool/workers/{worker_id}/events.jsonl
+  {run_dir}/.logs/runpool/workers/{worker_id}/health.jsonl
   {run_dir}/.logs/tasks/{step_id}/<item_key>/*.jsonl
   {run_dir}/.logs/tasks/{step_id}/process_<attempt_id>.log
   {run_dir}/.logs/tasks/{step_id}/<item_key>/process_<attempt_id>.log
   {run_dir}/.logs/native/{step_id}/[<item_key>/]<session-stem>.<set-name>/**/*
   {run_dir}/.logs/tools/<tool-name>/invocations.jsonl
+  {run_dir}/.logs/tools/<tool-name>/resource-events.jsonl
   {run_dir}/.logs/derived/trace.jsonl
 
 Application profile (via plugins)
-----------------------------------
-analysis-specific forms, frontmatter schemas, versioning, learn/proposal/apply rules
+---------------------------------
+domain-specific forms, frontmatter schemas, versioning, and quality rules
 ```
 
-### 5.2 Communication Model
+### Communication Model
 
 Process nodes communicate through two patterns:
 
@@ -255,30 +333,37 @@ parent-level subprocess, or it keeps reappearing after local fixes.
 **When to keep local:** The issue is clearly owned by one child workflow, the fix does
 not affect other nodes, and the ambiguity is internal to that node.
 
-## 6. Authored Process Model
+## Authored Process Model
 
-## 6.1 Envelope Convention
+### Envelope Convention
 
 Every frontmatter document uses a self-identifying top-level envelope and includes a
-`schema` field inside that envelope carrying a schema token
+`schema` field inside that envelope carrying a contract token
 (`<module>:<ClassName>/<version>`).
 
-Framework-registered envelope keys:
+Framework-registered SoftSchema frontmatter envelopes (in `plugins/registry.py`):
 
-- `plan:`
-- `process:`
-- `progress:`
-- `qa:`
-- `qa_summary:`
-- `usage:`
+- `process:` (`metaproc:ProcessSpec/0.1`)
+- `progress:` (`metaproc:ProgressSpec/0.1`)
+- `plan:` (`metaproc:Plan/0.4` through `metaproc:Plan/0.6`)
+- `qa:` (`metaproc:QaReport/0.1` and `metaproc:QaReport/0.2`)
+- `qa_summary:` (`metaproc:QaSummary/0.1`)
+- `usage:` (`metaproc:UsageReport/0.2`)
+- `resource_usage:` (`metaproc.resources:ResourceUsageSummary/v1`)
+- `agent_operations:` (`metaproc.operations:AgentOperationsSummary/v1`)
+- `structure_report:` (`metaproc:StructureReport/v1`)
 
-Domain packages register additional keys (e.g. `prediction:`, `retro:`, `record:`).
+The registry also registers three pure-YAML contracts for runtime and report records:
+`run_plan:` (`metaproc:RunPlanSnapshot/0.1`), `input_bindings:`
+(`metaproc:InputBindings/0.1`), and standalone `ResourcesDocument`
+(`metaproc:ResourcesDocument/0.1`). Domain packages register additional envelope keys
+(for example `prediction:`, `retro:`, `record:`).
 
-Runtime `.state/` files (`status.yaml`, `attempt.yaml`, `result.yaml`,
+Other runtime `.state/` files (`status.yaml`, `attempt.yaml`, `result.yaml`,
 `manual-ack.yaml`, `process-status.yaml`, `run-config.yaml`, and similar harness-owned
-state) are machine-internal records and do not use the envelope convention.
+state) are machine-internal records and do not use the frontmatter envelope convention.
 
-## 6.2 Core Process Shape
+### Core Process Shape
 
 Every `*.process.md` file uses the same recursive authored shape.
 There is no special public “root composite” schema.
@@ -289,7 +374,7 @@ declare and which step modes they use.
 ---
 process:
   name: example-workflow
-  description: Analysis lifecycle -- predict, retro, learn
+  description: Analysis lifecycle — predict, retro, learn
 
   defaults:
     default_adapter: claude-code-cli
@@ -340,15 +425,14 @@ process:
 ```
 
 Composite recursion is ordinary dispatch, not a separate execution system.
-For compatibility, the child currently inherits the parent variable namespace and `with`
-overlays the bindings that form the authored child interface.
-New processes should treat `with` as the public boundary; narrowing the inherited
-namespace remains a separate compatibility change.
+The child starts with the parent variable namespace and `with` overlays the bindings
+that form the authored child interface; new processes should treat `with` as the public
+boundary rather than relying on inherited variables.
 Operator-supplied scalars are omitted in the example above for brevity.
 
-## 6.3 Step Modes
+### Step Modes
 
-### `mode: composite`
+#### `mode: composite`
 
 Delegates to another process declared under `deps:`. The dep’s path must end in
 `.process.md`; the `uses:` reference is the only statement that the dep is a child
@@ -377,53 +461,52 @@ With `for_each`, Metaproc maps one in-process child scope per item under
 `<run>/<step>/<item-key>/`. The mapped parent task remains in
 `<run>/.state/tasks/<step>/<item-key>/`; it completes only after the child process and
 the mapped step’s declared outputs validate.
-The child declares all outputs required for its own completion, while the parent
-declares the subset published downstream.
-Automatic child-port projection is not yet implemented.
+The child declares all outputs required for its own completion, and the parent
+explicitly declares the subset published downstream.
 Resume revalidates both boundaries before reusing a completed mapped item.
 A child process’s `on_change: new_run` inputs are bound per child scope, after `with:`
-resolution (§9.8).
+resolution (see [`input-bindings.yaml`](#input-bindingsyaml)).
 
 Mapped scopes share the root `RunExecutionContext`; they do not launch `run-process`,
 acquire child orchestrator leases, or hold an executable-leaf permit while waiting
 between child stages.
 `for_each.max_concurrency` limits active structural scope evaluators, not executable
 leaves. Child leaf retry policies remain available, while a whole-scope `for_each.retry`
-is rejected. Mapped composites are single-host and reject the `gcp-worker` backend until
-a multi-host mapping contract exists.
-To place such a process on GCP today, submit one Batch task with `gcp run` and make that
-task’s single command `run-process --backend local`. The nested `run-process` remains
-the only DAG orchestrator and retains the root execution context on that VM.
+is rejected. Mapped composites run on a single host and reject the `gcp-worker` backend.
+To place a mapped composite on GCP, submit one Batch task with `gcp run` whose command
+is `run-process --backend local`. The nested `run-process` remains the only DAG
+orchestrator and retains the root execution context on that VM.
 
-### `mode: agent`
+#### `mode: agent`
 
 Runs an agent against declared inputs, outputs, prompt files, and adapter config.
 Long procedure text lives in authored prompt files; the inline surface is reserved for
 short bindings and per-invocation guidance.
 
-### `mode: code`
+#### `mode: code`
 
 Runs a deterministic handler or command.
-This is the target mode for the reliability ratchet -- steps that start as `mode: agent`
+This is the target mode for the reliability ratchet—steps that start as `mode: agent`
 harden to `mode: code` once the logic is well-understood and deterministic.
 
 Required execution reference (exactly one):
 
-- `handler` -- a file path relative to the process spec’s directory with a `:function`
-  suffix (e.g., `scaffold_day.py:scaffold_day`). The engine loads the `.py` file via
-  `importlib.util.spec_from_file_location` and calls the named function.
+- **`handler`:** A file path relative to the process spec’s directory with a `:function`
+  suffix (for example, `scaffold_day.py:scaffold_day`). The engine loads the `.py` file
+  via `importlib.util.spec_from_file_location` and calls the named function.
   While the file loads, `sys.path` starts with the handler’s directory, the process
   directory, and each enclosing directory that holds `pyproject.toml` or `.git`, nearest
   first, up to the checkout root (the nearest directory holding `.git`). A checkout
   nested inside another, such as a linked worktree, imports only its own code.
-  This keeps handlers co-located with runbooks and process specs -- they travel together
+  This keeps handlers co-located with runbooks and process specs so they travel together
   when process directories are moved or shared across codebases.
-- `command` -- a shell command string, executed as a subprocess.
+- **`command`:** A shell command string, executed as a subprocess.
 
-Handler signature: `def handler(context: StepContext, step_config: StepConfig) -> None`.
-`StepContext` is a `dict[str, str]` subclass containing resolved input variables (the
-same resolution as `mode: agent`). Long-running handlers should call
-`context.cancel_requested()` at safe checkpoints and return when it becomes true.
+Handler signature:
+`def handler(context: StepContext, step_config: ProcessStep) -> None`. `StepContext` is
+a `dict[str, str]` subclass containing resolved input variables (the same resolution as
+`mode: agent`). Long-running handlers should call `context.cancel_requested()` at safe
+checkpoints and return when it becomes true.
 The handler writes outputs directly; the engine records `.state/` completion markers.
 If the handler raises, the step fails with the same state recording as a failed agent
 step.
@@ -451,8 +534,9 @@ under the same key. The operator reference documents both rules.
 context, so per-item state, logs, and artifacts address the item rather than the step,
 and one item failing does not cancel its siblings: every item is awaited and the step
 succeeds only if all of them did.
-Item discovery is the same execution-time roster read the agent path uses; nothing else
-is shared, because adapters, variants, and auth pools have no meaning for a handler.
+Item discovery is the same execution-time items-file read the agent path uses; nothing
+else is shared, because adapters, variants, and auth pools have no meaning for a
+handler.
 
 Handlers run off the event loop.
 A handler is a synchronous callable, and calling it inline would pin the loop for its
@@ -468,7 +552,7 @@ synchronization or write only to per-item paths.
 Dry-run mode prints the handler path (or command) and resolved inputs instead of
 executing.
 
-### `mode: manual`
+#### `mode: manual`
 
 Represents a human-performed step with explicit inputs, outputs, and completion
 acknowledgment. The runtime does not silently skip manual steps.
@@ -482,16 +566,11 @@ Used for:
 - exception handling
 - process change review
 
-## 6.4 Artifact References
-
-Artifact references are part of the Core Model described in section 6.5. The important
-rule is that file roles are declared explicitly; the engine does not infer meaning from
-filename patterns.
-
-## 6.5 Inputs and Outputs
+### Inputs and Outputs
 
 The authored model is file-first.
-Every durable dependency is declared, typed, and named before execution.
+Every durable dependency and artifact reference is declared, typed, and named explicitly
+before execution; the engine never infers file roles from filename patterns.
 Process-level dependencies live under `deps:`. Process-level operator bindings live
 under `inputs:` with `param:` aliases.
 Step-local consumers still declare `inputs:` and `outputs:` because those are the
@@ -504,9 +583,8 @@ Core declaration fields:
 | `path` | Filesystem location. Supports `{{run.dir}}`, `{{run.parent_dir}}`, and process-relative source-tree paths. |
 | `as` | Closed value type: `string`, `path`, `list<T>`, or `map<K,V>`. |
 | `parse` | Optional parse config when the file content is materialized into a value. |
-| `role` | Closed semantic tag such as `process`, `template`, `packet`, `roster`, or `run-input`. |
 | `produced_by` | Explicit producer ref when the file is written by a step in the same graph. |
-| `contract` | Contract ID the artifact must validate against, as `namespace:Name/vN`. Checked at the step boundary whatever the format: a `frontmatter-md` output validates its frontmatter, any other its document root. Spelled `schema` in older specs, which still parse. |
+| `contract` | Contract ID the artifact must validate against, as `namespace:Name/vN`. Checked at the step boundary whatever the format: a `frontmatter-md` output validates its frontmatter, any other its document root. Also accepts `schema` as an input alias. |
 | `on_invalid` | What it costs when this output fails its contract, keyed by invariant, contract ID, or failure kind, most-specific-first: `fail`, `retry`, or `fail_run`. Governs the output that declares it and no other. |
 
 **A contract ID is not a schema path.** The two are easy to conflate because both are
@@ -551,7 +629,7 @@ A process-level input under `inputs:` also takes these fields:
 | `param` | Operator-facing name, set with `--var NAME=value`. Resolution writes the value under both this name and the input’s logical name. |
 | `required` | Whether launch validation refuses a run that leaves a `param`-backed input unset. Defaults to `true`. |
 | `default` | Literal value for an optional, `param`-backed input the operator leaves unset. |
-| `on_change` | What a later launch that resolves a different value does. `record`, the default, records the change and continues. `new_run` binds the input to one value for the life of the scope that resolves it and refuses a launch that resolves another (§9.8); it needs a `param`-backed input. |
+| `on_change` | What a later launch that resolves a different value does. `record`, the default, records the change and continues. `new_run` binds the input to one value for the life of the scope that resolves it and refuses a launch that resolves another (see [`input-bindings.yaml`](#input-bindingsyaml)); it needs a `param`-backed input. |
 
 `run-config.yaml` records the launch config: every resolved input, under both its
 logical name and its `param` alias; the `--step-variant` overrides; the variant,
@@ -589,23 +667,25 @@ written:
   the existing task state.
 - A run directory that differs from the recorded one.
   Result records are anchored to it: the results projection rebases a recorded result
-  path only from the recorded directory (§10.6, gate 8). Resuming a moved run would
-  re-run every step whose outputs sit under `{{run.dir}}`, since those paths are in its
-  fingerprint, and write result records the projection cannot accept.
+  path only from the recorded directory ([Consumable Outputs](#consumable-outputs), gate
+  8). Resuming a moved run would re-run every step whose outputs sit under
+  `{{run.dir}}`, since those paths are in its fingerprint, and write result records the
+  projection cannot accept.
   A new `RUN_ID` costs the same work without the inconsistency.
-  The two canonical cloud Filestore mount roots for `RUNS_DIR` normalize to one run
-  directory, so resuming through either is neither refused nor recorded.
+  The two cloud Filestore mount roots for `RUNS_DIR` normalize to one run directory, so
+  resuming through either is neither refused nor recorded.
 - A value other than the recorded one for an input the process binds
   `on_change: new_run`. Such an input holds one value for the life of the scope that
   binds it, because the scope’s task state, results, and summaries all describe that
   value. `run-process` records the root scope’s bound inputs in `input-bindings.yaml`
-  when it creates the run (§9.8), under each input’s logical name, and every later entry
-  compares against that record before it writes anything.
-  A launch that resolves another value is refused, whether or not the process still
-  declares the input `new_run`; a binding is released only at its recorded value.
-  The comparison is by logical name after alias resolution, so a renamed `param` alias
-  changes nothing. Leave the default, `record`, for a value that records how a run
-  executed, such as the code revision that launched it.
+  when it creates the run (see [`input-bindings.yaml`](#input-bindingsyaml)), under each
+  input’s logical name, and every later entry compares against that record before it
+  writes anything. A launch that resolves another value is refused, whether or not the
+  process still declares the input `new_run`; a binding is released only at its recorded
+  value. The comparison is by logical name after alias resolution, so a renamed `param`
+  alias changes nothing.
+  Leave the default, `record`, for a value that records how a run executed, such as the
+  code revision that launched it.
   The same check holds at every other entry into a scope: `run-step` and `run-parallel`
   compare against the record of the scope their run directory resolves to before they
   touch task state, and a composite child scope binds its own `new_run` inputs, after
@@ -618,9 +698,10 @@ The first three refusals name the recorded and the current value and the two way
 resume under the recorded name, at the recorded directory, or with the recorded bound
 values, or start a new `RUN_ID`.
 
-Recording a change does not decide what re-runs; step fingerprints do (§10.3). A value
-substituted into a resolved field, such as `env:` or an output path, changes the
-fingerprint, and that step re-runs with its downstream on the next resume.
+Recording a change does not decide what re-runs; step fingerprints do (see
+[Reuse Key Inputs](#reuse-key-inputs)). A value substituted into a resolved field, such
+as `env:` or an output path, changes the fingerprint, and that step re-runs with its
+downstream on the next resume.
 A value bound through a step’s `with:` stays a template in the resolved plan, and a
 value a code handler reads at runtime from its `variables` never enters the plan, so
 changing either leaves the fingerprint unchanged.
@@ -631,12 +712,12 @@ Scopes are explicit:
 
 - framework-owned names live under `run.*` and `step.*`
 - domain-authored identifiers stay bare lowercase
-- item-scope bindings enter through `for_each.bind` / `bind_fields`
+- item-scope bindings enter through `for_each.bind` and `bind_fields`
 
 The harness rejects raw path duplication when a named ref or dep exists.
 The point of the model is to eliminate prompt-only contracts and implicit repo reads.
 
-## 6.6 `prompt_paths`
+### `prompt_paths`
 
 `prompt_paths` is the ordered list of authored prompt files for an agent step.
 Each file is loaded and inlined into the composed prompt.
@@ -658,7 +739,7 @@ Runtime prompt composition uses a structured envelope:
 
 The harness inlines every declared file, not only the first entry.
 
-## 6.7 `for_each`
+### `for_each`
 
 Fan-out is a single structured field.
 The items-file source must be declared explicitly and must produce a list-typed value
@@ -690,7 +771,7 @@ steps:
 The framework owns fan-out mechanics generically; domains only provide typed items-file
 documents and item fields.
 
-## 6.8 `prompt_prefix`
+### `prompt_prefix`
 
 Steps may include an optional `prompt_prefix` field: a template string that the harness
 resolves and prepends to the agent prompt alongside `prompt_paths`. It is for short
@@ -712,19 +793,17 @@ Large inline blocks are a smell.
 The lint rule is advisory, but anything much longer than 20 lines belongs in a prompt
 file.
 
-## 6.9 `with`
+### `with`
 
 `with` is explicit parameter binding.
 
 Primary use: bind named child-process inputs for `mode: composite`. It is the authored
-child interface and new processes should not depend on undeclared parent values.
-For compatibility, the current runtime still starts a child with the parent variable
-namespace and overlays `with`; restricting that inherited namespace is a separate,
-potentially breaking change.
-Leaf steps may also use `with` to rename or document bindings, but the important
+child interface, and new processes should not depend on undeclared parent values.
+The runtime starts a child with the parent variable namespace and overlays `with` on
+top. Leaf steps may also use `with` to rename or document bindings, but the primary
 contract is at child-process boundaries.
 
-## 6.10 Process Defaults
+### Process Defaults
 
 The core process shape stays small.
 Versioned domain files, templates, and manifests are declared as dependencies, not in a
@@ -732,7 +811,7 @@ schema escape hatch.
 Process defaults are for execution policy only: adapters, retry defaults, reuse policy,
 and similar harness-owned settings.
 
-## 6.11 Inheritance and Override Rules
+### Inheritance and Override Rules
 
 Steps inherit from the process `defaults` block.
 Per-step fields override defaults.
@@ -744,7 +823,7 @@ Rules:
   default set, the step must redeclare the full list
 - with an execution profile selected, adapter config starts from that profile; explicit
   step adapter config overrides it, followed by the step’s `timeout_s` and CLI config
-  overrides. Legacy `defaults.adapters` maps do not merge into an execution profile
+  overrides (legacy `defaults.adapters` maps do not merge into an execution profile)
 - without an execution profile, `adapter` on a step **merges** with the selected
   process-default adapter config
 - `with` does not “inherit everything”; it is the explicit binding surface for that step
@@ -753,7 +832,7 @@ Claude, Gemini, and Codex accept `adapter.config.working_directory` as the subpr
 working directory. Runtime placeholders such as `{{run.dir}}` resolve at launch.
 Selecting a working directory does not restrict filesystem access.
 
-## 6.12 Template Variable Resolution
+### Template Variable Resolution
 
 Template variables use one resolver path for plan building, runtime dispatch, and code
 handlers. There is no second ad hoc resolver for special cases.
@@ -768,12 +847,15 @@ Closed framework-built-in set:
 | Variable | Meaning |
 | --- | --- |
 | `{{run.id}}` | Framework-managed run identifier |
-| `{{run.dir}}` | Output root for the current run |
+| `{{run.dir}}` | Absolute output root for the current run |
 | `{{run.parent_dir}}` | Parent directory containing runs |
-| `{{run.variant}}` | Active adapter/model variant |
+| `{{run.execution_profile}}` | Active execution profile selected for the scope |
+| `{{run.artifact_namespace}}` | Active artifact namespace for output grouping |
+| `{{run.variant}}` | Alias for `{{run.artifact_namespace}}` (active adapter/model variant) |
 | `{{step.prompt_path}}` | Current prompt file being inlined |
 | `{{step.prompt_paths}}` | Ordered prompt file set for the current step |
 | `{{step.outputs_list}}` | Comma-joined resolved output paths for the current step |
+| `{{step.iteration}}` | 1-based decimal iteration number for `repeat` steps |
 
 Everything else is domain-authored and stays bare lowercase.
 Unknown dotted prefixes are errors.
@@ -783,9 +865,9 @@ If a value originates from the environment, the harness imports it into explicit
 context before template resolution.
 The authored surface does not rely on implicit env fallback behavior.
 Unresolved placeholders are hard errors except for item-scope fields deferred until
-fan-out dispatch.
+fan-out dispatch and `{{step.iteration}}` on `repeat` steps.
 
-## 6.13 Step Fields Reference
+### Step Fields Reference
 
 | Field | Applies to | Purpose |
 | --- | --- | --- |
@@ -795,23 +877,32 @@ fan-out dispatch.
 | `description` | all | human-readable step summary |
 | `with` | all | explicit bindings, especially at child-process boundaries |
 | `uses` | composite | `deps.<name>` reference to a child process |
-| `prompt_paths` | agent | ordered prompt/runbook files |
+| `prompt_paths` | agent | ordered prompt and runbook files |
 | `prompt_prefix` | agent | optional inline prompt template |
 | `handler` | code | file-relative Python callable (`file.py:function`) |
 | `command` | code | shell command string (subprocess) |
 | `for_each` | agent, code, composite | items-file-driven fan-out declaration |
-| `repeat` | scalar agent, code, composite | [Sequential iterations](#sequential-iterations) bounded by count or elapsed time |
+| `repeat` | scalar agent, code, composite | [Sequential Iterations](#sequential-iterations) bounded by count, duration, or deadline |
 | `inputs` | all | declared input artifact contracts |
 | `outputs` | all | declared output artifact contracts |
 | `output_root` | agent, code, manual | per-step output root override |
+| `sources` | all | optional IDs of `ProcessSpec.sources` ingested directly by this step (lineage and visualization metadata; excluded from step fingerprint) |
+| `combines` | all | optional concise description of how this step merges, joins, or reconciles upstream inputs and data sources (excluded from step fingerprint) |
 | `adapter` | agent, code | override default adapter config |
-| `variant` | all | explicit variant override; decouples the artifact-namespace directory (`{{run.variant}}` in output paths) from the adapter/model that `--variant` selects for execution. Use to pin a summarizer/reviewer step to a specific artifact-namespace variant when the executor adapter would otherwise resolve `{{run.variant}}` to a different directory (e.g. a cross-variant overview that must read from the fixed `claude-cli` tree regardless of which adapter runs the step) |
+| `variant` | all | explicit variant override; decouples the artifact-namespace directory (`{{run.variant}}` in output paths) from the adapter/model that `--variant` selects for execution |
+| `execution_profile` | agent, composite | per-step (or composite-subtree) execution profile override |
+| `artifact_namespace` | all | per-step artifact namespace override for `{{run.artifact_namespace}}` and `{{run.variant}}` |
+| `tools` | agent | per-step tool allowlist (replaces profile or default list) |
+| `optional_tools` | agent | optional tools enabled when supported by the selected adapter |
+| `timeout_s` | agent, code | per-step execution timeout in seconds |
 | `env` | agent, code | environment variables injected into the subprocess |
 | `max_budget_usd` | agent | per-step spending cap (passed to CLI as `--max-budget-usd`) |
 | `token_budget` | agent | per-step token budget (`.process.md` config field, no CLI flag equivalent) |
+| `spend` | mapped agent, code, composite | declared per-item list cost (`per_item_usd`, `source`, optional `max_attempts`) used by `--max-spend-usd` pre-dispatch checks |
 | `reuse_policy` | all | `validated_outputs`, `exact_inputs`, or `never` |
+| `on_failure` | all | upstream failure propagation: `block` (default) skips the step when a dependency fails; `continue` runs the step regardless |
 
-### Sequential iterations
+### Sequential Iterations
 
 Use `repeat` when one invocation refines the files left by its predecessor.
 Each iteration runs the same scalar step in the same workspace.
@@ -851,8 +942,8 @@ Write a JSON object such as `{"done": false, "draft": "…"}` on each pass.
 Only a boolean `true` ends the loop early.
 Each pass must write a fresh regular decision file (and any failed decision or retry
 after a crash/exit-code failure must be rewritten on the retry).
-A missing, malformed, or stale decision fails output validation (`repeat.until`) — for
-an agent step with a retry budget, it enters the ordinary output-retry loop with failure
+A missing, malformed, or stale decision fails output validation (`repeat.until`)—for an
+agent step with a retry budget, it enters the ordinary output-retry loop with failure
 feedback instead of aborting immediately unless `on_invalid` opts out.
 Metaproc also rejects a file left unchanged by the pass, so a failed attempt’s decision
 cannot end a later pass.
@@ -867,7 +958,7 @@ Use `{{step.iteration}}` in the prompt or step environment and
 The value is a decimal string starting at one.
 Keep the declared output paths stable.
 
-### Repeating a group of steps
+### Repeating a Group of Steps
 
 A composite can run a child process once per pass.
 Use ordinary dependencies inside the child, for example a writer followed by a review
@@ -948,26 +1039,14 @@ Retries retain their iteration number.
 A terminal failure blocks dependent steps under the usual failure policy.
 See [resuming a loop](metaproc-operator-reference.md#resuming-a-loop).
 
-## 7. Analysis Reference Profile
-
-This section held a worked profile from one downstream analysis domain (the Predict,
-Retro, Mine, and Learn processes) as an illustration of how the authored model above is
-used in practice.
-
-It has moved to
-[the analysis reference profile](https://github.com/jlevy/metaproc/blob/main/docs/project/design/metaproc-analysis-profile.md).
-Metaproc core is consumer-agnostic: domain process specs, schemas, handlers, and
-fixtures belong to the packages that own them, and this document ships to all of them.
-The section numbering is kept so cross-references from other documents stay valid.
-
-## 8. Resolved Plan Model
+## Resolved Plan Model
 
 The resolved plan is a first-class runtime artifact: a computed data model, not a
 markdown checkbox document.
 
-## 8.1 Why the Plan Is Data
+### Why the Plan Is Data
 
-Resolution logic lives in one place, not scattered across commands.
+Resolution logic lives in one place, not scattered across commands:
 
 - `build_plan()` computes one resolved `Plan`
 - `plan` prints or persists it
@@ -977,27 +1056,30 @@ Resolution logic lives in one place, not scattered across commands.
 
 The user-facing execution model is two commands:
 
-- **`run-process`** -- execute a full process DAG (all steps in dependency order)
-- **`run-step`** -- execute a single step (for debugging or manual orchestration)
+- **`run-process`:** Execute a full process DAG (all steps in dependency order).
+- **`run-step`:** Execute a single step (for debugging or manual orchestration).
 
 `run-parallel` is internal plumbing used by `run-process` for fan-out steps and by
 worker VM entrypoints.
-Cloud worker-VM fan-out is triggered via `run-process --backend gcp-worker --cloud`. The
-bare `gcp-worker` form is reserved for the inner Batch orchestrator leg, including
-direct `run-parallel` plumbing.
-That is the current implementation syntax, not the target public topology model.
-The planned interface exposes orchestrator and worker placement independently as
-`--orchestrator` and `--worker`; section 21.1 defines the resolution boundary.
+Cloud worker-VM fan-out runs via `run-process --backend gcp-worker --cloud`; the bare
+`gcp-worker` form is reserved for the inner Batch orchestrator leg, including direct
+`run-parallel` plumbing (see [arch-cloud-execution.md](arch-cloud-execution.md)).
 
-## 8.2 Example Resolved Plan
+### Example Resolved Plan
 
-The resolved plan uses the `plan:` envelope convention with a `schema` token.
+The resolved plan uses the `plan:` envelope convention with schema token
+`metaproc:Plan/0.6`. Top-level fields include `schema`, `generated_at`, `process`,
+`params`, `execution_profile`, `artifact_namespace`, `deps`, `resource_budgets`
+(reporting-only budget declarations), `steps`, `lane_matrix` (optional multi-lane
+comparison matrix), and `execution_lanes` (expanded lane entries).
 
 ```yaml
 plan:
   schema: metaproc:Plan/0.6
   generated_at: '2026-04-17T17:54:42'
   process: example_plugin/process/mine/mine.process.md
+  execution_profile: pi-glm52
+  artifact_namespace: pi-glm52
   params:
     RUN_ID: doc-sync-demo
     DATASET: sample-5
@@ -1008,6 +1090,8 @@ plan:
       path: runs/local/example-workflow/doc-sync-demo/mine/progress.md
       produced_by: setup-roster.roster
       consumers: [create-mine-overview, create-mine-summary, generate-record, review-batch]
+  resource_budgets: []
+  execution_lanes: []
   steps:
     - id: setup-roster
       mode: code
@@ -1031,97 +1115,132 @@ plan:
       needs: [setup-roster]
 ```
 
-## 8.3 Command Semantics
+### Command Semantics
 
 Implemented CLI surface:
 
 **Primary user commands:**
 
-- `run-process` -- execute a process spec DAG: all steps in dependency order, with
+- **`run-process`:** Execute a process spec DAG: all steps in dependency order, with
   parallel execution of independent steps.
-  Supports `--backend` (local, gcp-worker), `--cloud` (run orchestrator on GCP),
-  `--only`/`--from`/`--skip`/`--force`/`--continue-on-error`, `--dry-run`. See section
-  19 for full details.
-  Outside GCP Batch, `gcp-worker` must be paired with `--cloud`.
-- `plan` -- resolve and display execution plan; `--format {yaml,svg,html}` emits a
+  Supports `--backend` (`local`, `gcp-worker`), `--cloud` (run orchestrator on GCP),
+  `--only`, `--from`, `--skip`, `--force`,
+  `--continue-on-error`/`--no-continue-on-error`, `--dry-run`, auth-pool flags, and
+  `--max-spend-usd`. Outside GCP Batch, `gcp-worker` requires `--cloud`. See
+  [Process Orchestration (`run-process`)](#process-orchestration-run-process).
+- **`plan`:** Resolve and display execution plan; `--format {yaml,svg,html}` emits a
   resolved plan YAML or renders the process as a static visualization.
   See the public
   [Metabrowser architecture](https://github.com/jlevy/metabrowser/blob/main/docs/architecture.md)
   for the browser visualization plane.
-- `deps` -- show declared deps with inferred runtime state for the planned run
-- `validate` -- validate declared outputs
-- `check-headers` -- walk the process tree and validate frontmatter
-- `status` -- run-level progress report: per-variant item counts, timing, system
+- **`deps`:** Show declared deps with inferred runtime state for the planned run.
+- **`validate`:** Validate declared outputs.
+- **`check-headers`:** Walk the process tree and validate frontmatter.
+- **`structure-report`:** Generate a read-only SoftSchema structure report
+  (`metaproc:StructureReport/v1`) of declared process handoffs and optional run
+  artifacts.
+- **`status`:** Run-level progress report: per-variant item counts, timing, and system
   metrics; `--check` mode for agent orchestration (exit code indicates completion
-  state); `--format json` for structured output
-- `wait` -- block until a run reaches terminal state (all items completed or failed);
-  designed for multi-phase agent orchestration, replacing ad-hoc polling loops
-- `kill` -- terminate a running pool and its child processes via sentinel protocol, or
+  state); `--format json` for structured output.
+- **`wait`:** Block until a run reaches terminal state (all items completed or failed),
+  designed for multi-phase agent orchestration.
+- **`pulse`:** Emit a single stable `PULSE:` health-check line over a run directory’s
+  orchestrator lease, pool status, and event logs for supervising long runs.
+- **`kill`:** Terminate a running pool and its child processes via sentinel protocol, or
   terminate the local orchestrator lease owner before the first pool exists; supports
-  `--drain` (stop new launches), `--force` (SIGKILL), `--signal`, `--variant`
-- `tail` -- tail/view JSONL event logs (auto-detects adapter format)
-- `compare` -- compare two item directories side-by-side
-- `compare-matrix` -- cross-variant comparison matrix for a run
-- `stats` -- usage and cost analysis
-- `write-usage` -- aggregate log files and produce usage.md cost report
-- `resource-report` -- build or refresh a hierarchical `resources.json` run report
-- `override` -- run-scoped operator escape hatch for dependency gates; writes
-  `overrides.yaml` under `.state/`
-- `variants` -- list execution profiles (adapter/model combinations) available to a
-  process
-- `trace` -- unified workflow event-trace CLI; extracts, links, and writes `trace.jsonl`
-  under `.logs/derived/`
+  `--drain` (stop new launches), `--force` (SIGKILL), `--signal`, and `--variant`.
+- **`tail`:** Tail and format JSONL event logs (auto-detects adapter format).
+- **`compare`:** Compare two item directories side-by-side.
+- **`compare-matrix`:** Cross-variant comparison matrix for a run.
+- **`compare-trace`:** Cross-run-dir comparison matrix over `.logs/derived/trace.jsonl`
+  grouped by adapter, step, and tool family.
+- **`stats`:** Usage and cost analysis.
+- **`write-usage`:** Aggregate log files and produce a `usage.md` cost report.
+- **`resource-report`:** Build or refresh a hierarchical `resources.json` run report.
+- **`operations summary|rollup`:** Read or write a run’s `operations-summary.md`
+  (`AgentOperationsSummary/v1`) and roll up metrics across multiple finished runs.
+- **`override`:** Run-scoped operator escape hatch for dependency gates; writes
+  `overrides.yaml` under `.state/`.
+- **`variants`:** List execution profiles (adapter and model combinations) available to
+  a process.
+- **`trace`:** Unified workflow event-trace CLI; extracts, links, and writes
+  `trace.jsonl` under `.logs/derived/`, and provides filter, table, tree, drill, rollup,
+  health, cost, and quality views.
+- **`tools list|rollup`:** Query and aggregate tool-call spans from the unified trace.
+- **`searches list`:** Query web-search-family tool calls from the unified trace.
+- **`help`:** Serve bundled documentation topics (`metaproc help <topic>`), rendering
+  Markdown in a pager on interactive TTYs and raw Markdown on pipes.
+- **`skill`:** List, compose, or install generated Agent Skill artifacts
+  (`metaproc skill <name> --install`).
 
 **Plumbing commands:**
 
-- `run-step` -- execute a single non-fan-out step
-- `run-parallel` -- execute a fan-out step across items (used internally by
-  `run-process` and worker VM entrypoints)
+- **`run-step`:** Execute a single non-fan-out step.
+- **`run-parallel`:** Execute a fan-out step across items (used internally by
+  `run-process` and worker VM entrypoints).
 
 **Utility commands:**
 
-- `auth-check` -- verify adapter credentials
-- `claude-auth push|show|rotate` -- manage the Claude Code CLI Personal-Plan OAuth
-  credential in Secret Manager for Batch workers (see §21.14)
-- `codex-auth push|show|rotate` -- manage the Codex CLI ChatGPT-OAuth credential in
-  Secret Manager for Batch workers
-- `compact-logs` -- compact JSONL event logs (single file or recursive directory)
-- `check-handlers` -- resolve every `mode: code` handler in a process tree (verifies
-  file paths and callable references)
-- `env` -- inspect the `MetaprocEnv` registry: lists every registered env var with kind,
-  current value, and description
-- `softschema` -- softschema inspection, validation, and compilation
-- `resources` -- print the calling process’s resource context (CPU, RAM, cgroups, env)
-- `liveness-watch` -- stall backstop supervisor for long-running dispatches
-- `resume-daemon` -- non-LLM checkpoint-driven re-dispatch loop for retry-later items
-- `run-manifest` -- validate and normalize run manifest YAML
-- `gzip-text` -- idempotently compress text-format files (gzip or zstd) to reclaim disk
+- **`auth-check`:** Verify adapter credentials.
+- **`auth setup|push|probe|status|list|enable|disable|check|rotate|prune|usage|doctor|quota|preflight|env`:**
+  Manage the labeled credential pool across local and GCP Secret Manager backends (see
+  [arch-authentication.md](arch-authentication.md)).
+- **`claude-auth push|show|rotate`:** Manage the single-secret Claude Code CLI
+  personal-plan OAuth credential in Secret Manager for Batch workers (see
+  [arch-cloud-execution.md](arch-cloud-execution.md)).
+- **`codex-auth push|show|rotate`:** Manage the single-secret Codex CLI ChatGPT-OAuth
+  credential in Secret Manager for Batch workers.
+- **`compact-logs`:** Compact JSONL event logs (single file or recursive directory).
+- **`check-handlers`:** Resolve every `mode: code` handler in a process tree (verifies
+  file paths and callable references).
+- **`probe-tool-use`:** Round-trip a sentinel file-read tool call through an adapter and
+  model to verify end-to-end tool execution.
+- **`env`:** Inspect the `MetaprocEnv` registry: lists every registered environment
+  variable with kind, current value, and description.
+- **`softschema`:** Inspect, repair, validate, and compile SoftSchema artifacts.
+- **`resources`:** Print the calling process’s resource context (CPU, RAM, cgroups, and
+  environment).
+- **`liveness-watch`:** Stall backstop supervisor for long-running dispatches.
+- **`resume-daemon`:** Non-LLM checkpoint-driven re-dispatch loop for retry-later items.
+- **`run-manifest`:** Validate and normalize run manifest YAML.
+- **`gzip-text`:** Idempotently compress text-format files (gzip or zstd) to reclaim
+  disk space.
 
 **GCP subcommands (`metaproc gcp ...`):**
 
-- `gcp status <target>` -- show Batch job status (auto-detect: local run dir or run-id)
-- `gcp scale <target> --step <step>` -- update desired topology for an active cloud
-  fan-out step
-- `gcp logs <target>` -- read a file-console job’s bounded live view or Cloud Logging
-  (auto-detect: local run dir, run-id, or exact job resource); `--include-agent-logs`
-  selects Cloud Logging for bootstrap diagnosis
-- `gcp cancel <target>` -- cancel running/queued Batch jobs (auto-detect: local run dir
-  or run-id)
-- `gcp runs` -- list all active metaproc runs across the project
-- `gcp run` -- run one command or local-backend DAG in a single Batch task
-- `gcp resources` -- show metaproc-related GCP assets via Cloud Asset Inventory
-- `gcp filestore` -- inspect Filestore instance status and utilization
-- `gcp cleanup` -- delete old terminal-state Batch jobs
+- **`gcp status <target>`:** Show Batch job status (auto-detects local run dir or run
+  ID).
+- **`gcp scale <target> --step <step>`:** Update desired topology for an active cloud
+  fan-out step.
+- **`gcp logs <target>`:** Read a file-console job’s bounded live view or Cloud Logging
+  (auto-detects local run dir, run ID, or exact job resource); `--include-agent-logs`
+  selects Cloud Logging for bootstrap diagnosis.
+- **`gcp cancel <target>`:** Cancel running or queued Batch jobs (auto-detects local run
+  dir or run ID).
+- **`gcp runs`:** List all active Metaproc runs across the project.
+- **`gcp run`:** Run one command or local-backend DAG in a single Batch task.
+- **`gcp resources`:** Show Metaproc-related GCP assets via Cloud Asset Inventory.
+- **`gcp filestore`:** Inspect Filestore instance status and utilization.
+- **`gcp cleanup`:** Delete old terminal-state Batch jobs.
 
 **Pool subcommands (`metaproc pool ...`):**
 
-- `pool status` -- show RunPool live status (concurrency, pressure, active processes)
-- `pool events` -- show RunPool event log (starts, exits, kills, pressure checks)
+- **`pool status`:** Show RunPool live status (concurrency, pressure, active processes).
+- **`pool events`:** Show RunPool event log (starts, exits, kills, pressure checks,
+  admission denials).
+- **`pool host-slots`:** Inspect cross-run host admission slots for a namespace.
+- **`pool health`:** Show or summarize periodic RunPool health samples (`health.jsonl`).
+- **`pool concurrency-timeline`:** Render time-bucketed concurrency and governor
+  ceilings across a run.
+- **`pool rollup`:** Walk a run directory and aggregate metrics across every run-owned
+  and step pool.
+- **`pool override`:** Write or clear `scale-override.yaml` concurrency caps for active
+  pools.
 
 The `qa` surface is intentionally not a standalone framework command: QA remains
 process-owned and is typically expressed as ordinary steps inside the DAG.
 
-## 9. Runtime Model
+## Runtime Model
 
 The authored model stays small.
 The emitted runtime model is explicit.
@@ -1130,19 +1249,22 @@ The four artifact groups (run-level state, per-step state, per-task state, logs)
 populate the `.state/` and `.logs/` branches at every scope root.
 For the per-file reference (filename, format, schema, lifecycle, writer, and readers),
 see [artifact-catalog.md](artifact-catalog.md).
-Sections 9.2-9.7 below cover the engine’s contract on the load-bearing files
-(`status.yaml`, `attempt.yaml`, `result.yaml`, `.logs/*.jsonl`, `process-events.jsonl`,
-`run-plan.yaml`) in depth.
+The subsections below cover the engine’s contract on [`status.yaml`](#statusyaml),
+[`attempt.yaml`](#attemptyaml), [`result.yaml`](#resultyaml),
+[`.logs/*.jsonl`](#logsjsonl), [`process-events.jsonl`](#process-eventsjsonl),
+[`run-plan.yaml`](#run-planyaml), and [`input-bindings.yaml`](#input-bindingsyaml).
 
-## 9.1 Example Runtime Layout
+### Example Runtime Layout
 
 ```text
 runs/local/example-workflow/doc-sync-demo/
   .state/
     run-config.yaml
     run-plan.yaml
+    input-bindings.yaml
     process-status.yaml
     orchestrator-lease.yaml
+    spend-ledger.yaml
     steps/
       generate-record/
         runpool-status.yaml
@@ -1151,18 +1273,32 @@ runs/local/example-workflow/doc-sync-demo/
       setup-roster/
         status.yaml
         result.yaml
+      refine-summary/
+        status.yaml
+        repeat.yaml
+        result.yaml
       generate-record/
         AAPL-2025Q2/
           status.yaml
           attempt.yaml
+          attempts/
+            att_20260417T175442Z_01abc/
+              attempt.yaml
+              accepted-anomalies.yaml
           result.yaml
         MSFT-2025Q2/
           status.yaml
           attempt.yaml
+          attempts/
+            att_20260417T175442Z_02def/
+              attempt.yaml
           result.yaml
   .logs/
     process-events.jsonl
+    resource-events.jsonl
     runpool/steps/generate-record/events.jsonl
+    runpool/steps/generate-record/health.jsonl
+    tasks/setup-roster/process_att_20260417T175440Z_00xyz.log
     tasks/generate-record/AAPL-2025Q2/generate-record_AAPL_2026-04-17T17-54-42.jsonl
     derived/trace.jsonl
   mine/pi-glm52/
@@ -1178,14 +1314,14 @@ output path, so two non-fan-out steps that share an output parent dir keep separ
 state. Here, task is a runtime term: one execution record for a step applied to an item.
 It is not a synonym for the item itself.
 
-## 9.2 `status.yaml`
+### `status.yaml`
 
-`status.yaml` is the harness-owned task state record.
+`status.yaml` is the harness-owned task state record (`StatusRecord`).
 
 > **Implementation note:** Runtime artifacts (`status.yaml`, `attempt.yaml`,
 > `result.yaml`) use plain YAML, not envelope-wrapped frontmatter.
-> They are machine-internal records, not authored documents -- the envelope convention
-> (section 6.1) applies only to the authored surface.
+> They are machine-internal records, not authored documents—the envelope convention
+> ([Envelope Convention](#envelope-convention)) applies only to the authored surface.
 
 ```yaml
 run_id: 2026-03-24-daily
@@ -1195,25 +1331,54 @@ item:
   category: technology
 state: completed
 attempt: 2
+attempt_id: att_20260324T083522Z_01abc
+generation: 1
+fence_epoch: 0
 started_at: "2026-03-24T08:35:22Z"
 completed_at: "2026-03-24T08:48:11Z"
 last_heartbeat_at: "2026-03-24T08:47:58Z"
 error: null
+failure_class: null
+output_failures: []
 ```
 
-Allowed states:
+`StatusRecord` fields: `run_id`, `step_id`, `item`, `state`, `attempt`, `attempt_id`,
+`generation`, `fence_epoch`, `started_at`, `completed_at`, `last_heartbeat_at`, `error`,
+`failure_class` (operational failure category when failed), and `output_failures`
+(structured `OutputFailure` list when a declared output fails validation).
+
+Allowed states (`StepStatus`):
 
 - `pending`
 - `running`
 - `completed`
 - `failed`
 - `cached`
+- `deferred` (awaiting re-dispatch after a retry-later checkpoint)
 
-Only the harness writes this file, and it must write it atomically.
+Only the harness writes this file, and it writes it atomically.
 
-## 9.3 `attempt.yaml`
+### `attempt.yaml`
 
-`attempt.yaml` records what was actually launched.
+Metaproc records attempt state at two paths under each task’s `.state/` directory:
+
+1. **Durable per-attempt history (`attempts/<attempt_id>/attempt.yaml`):** An
+   append-only `TaskAttemptRecord` (`metaproc:TaskAttemptRecord/0.1`) created atomically
+   before launch and updated exactly once on completion with its immutable terminal
+   facts: `disposition` (`succeeded`, `retryable`, `permanent`, `cancelled`, or `lost`),
+   `ended_at`, and (on failure) `failure_class`, `error`, and `output_failures`. Also
+   carries `attempt_id`, `run_id`, `step_id`, `item_key`, `item`, `scope_path`,
+   `generation`, `fence_epoch`, `attempt_number`, and `started_at`. Retained across all
+   retries for scheduling, replay, and operations summaries.
+2. **Accepted-anomaly sidecar (`attempts/<attempt_id>/accepted-anomalies.yaml`):** A
+   `TaskAttemptAnomaliesRecord` (`metaproc:TaskAttemptAnomalies/0.1`) written atomically
+   before finalizing a `succeeded` attempt when the harness accepted a validated attempt
+   with an irregularity (for example, an agent exiting nonzero after writing valid
+   declared outputs). Absent for clean and unsuccessful attempts.
+3. **Latest-launch snapshot (`attempt.yaml`):** A legacy `AttemptRecord` placed directly
+   under the task directory and replaced on each launch, recording resolved `params`,
+   `inputs`, `outputs`, `runtime` adapter settings, and `step_hash` for compatibility
+   readers and operator inspection.
 
 ```yaml
 run_id: 2026-03-24-daily
@@ -1234,82 +1399,101 @@ runtime:
   adapter_type: claude-code-cli
   model: opus
   timeout_s: 1200
+step_hash: a1b2c3d4e5f60718
 ```
 
-This fills the gap between raw JSONL logs and human-facing items files.
+### `result.yaml`
 
-## 9.4 `result.yaml`
-
-`result.yaml` records the final validated outcome.
+`result.yaml` (`ResultRecord`) records the final validated outcome of a task:
 
 ```yaml
 run_id: 2026-03-24-daily
 step_id: predict-item
+attempt_id: att_20260324T083522Z_01abc
 state: completed
 validated: true
 outputs:
   prediction: example_plugin/runs/2026-03-24-daily/predict/claude-cli/AAPL/prediction.md
 published_at: "2026-03-24T08:48:11Z"
+step_hash: a1b2c3d4e5f60718
 ```
 
-## 9.5 `.logs/*.jsonl`
+Additional fields recorded when applicable:
 
-The low-level streaming record now lives under the run-scoped `.logs/` directory rather
-than as a per-item `.state/events.jsonl` file.
-Framework-owned JSONL logs include adapter/session logs, `process-events.jsonl`, and
-runpool `events.jsonl` streams under `.logs/runpool/`. Workflow-owned tool streams live
-under `.logs/tools/<tool-name>/`. Derived outputs such as trace JSONL live under
-`.logs/derived/`. Externally owned CLI transcripts preserved from credential slots live
-under `.logs/native/<step>[/<item>]/`. Generic captured-stream discovery, usage and
-resource rollups, trace extraction, and compaction skip that namespace unless a reader
-explicitly supports the native format.
+- **`attempt_id`:** Links the published result to its exact `TaskAttemptRecord`.
+- **`step_hash`:** Step fingerprint at completion time, checked against `run-plan.yaml`
+  on resume and output projection.
+- **`item_inputs`:** `ItemInputDigests` (`item_sha256` of bound roster fields and
+  per-input content SHA-256 digests) recorded on mapped code items so resumes re-run
+  items whose inputs changed under the same key.
+- **`repeat_done`, `repeat_latest_start`, `repeat_producers`, `repeat_digests`:** Loop
+  decision and preserved-output metadata for `repeat` steps.
+
+Two companion state files work alongside `result.yaml`:
+
+- **`repeat.yaml`** (`.state/tasks/<step>/repeat.yaml`, `RepeatRecord`,
+  `metaproc:Repeat/0.1`): tracks a repeated scalar step’s `step_hash`, `started_at`,
+  `completed` pass count, `last_attempt_id`, resolved `deadline`, and `stop_reason`
+  (`until`, `max_iterations`, `max_duration_s`, `deadline`, or `latest_start`).
+- **`spend-ledger.yaml`** (`.state/spend-ledger.yaml`, `SpendLedgerRecord`,
+  `metaproc:SpendLedger/0.1`): persists cumulative measured list spend across launches
+  for runs governed by `--max-spend-usd`.
+
+### `.logs/*.jsonl`
+
+The low-level streaming record lives under the run-scoped `.logs/` directory.
+Framework-owned JSONL logs include adapter and session logs, `process-events.jsonl`,
+`resource-events.jsonl`, and runpool `events.jsonl` and `health.jsonl` streams under
+`.logs/runpool/`. Workflow-owned tool streams live under `.logs/tools/<tool-name>/`.
+Derived outputs such as trace JSONL live under `.logs/derived/`. Externally owned CLI
+transcripts preserved from credential slots live under `.logs/native/<step>[/<item>]/`.
+Generic captured-stream discovery, usage and resource rollups, trace extraction, and
+compaction skip `.logs/native/` unless a reader explicitly supports the native format.
 For the command map and current paths, see
 [metaproc-operator-reference.md](metaproc-operator-reference.md).
 
-It is useful for:
+These streams support:
 
 - live monitoring
 - debugging
 - adapter inspection
-- usage/cost extraction
+- usage and cost extraction
 
-It is not the only machine-readable runtime artifact.
-
-### Supporting tool: `metaproc tail`
+#### Supporting Tool: `metaproc tail`
 
 The framework ships a first-class `metaproc tail` command for formatted viewing of
 `.logs/*.jsonl` files across adapters.
 
 Key capabilities:
 
-- **Auto-detection**: sniffs the first JSON line per file to select the correct parser
-  (Claude Code vs Gemini CLI vs Pi CLI), so mixed-adapter `.logs/` directories work
-  transparently.
-- **Delta coalescing**: Gemini CLI emits many small `delta:true` streaming fragments;
+- **Auto-detection:** Sniffs the first JSON line per file to select the right parser
+  (Claude Code, Codex CLI, Gemini CLI, Pi CLI, RunPool, or Process logs), so
+  mixed-adapter `.logs/` directories work transparently.
+- **Delta coalescing:** Gemini CLI emits many small `delta:true` streaming fragments;
   the parser accumulates these into single readable text events.
-- **Noise filtering**: non-JSON lines in Gemini output (stderr interleaved into JSONL)
+- **Noise filtering:** Non-JSON lines in Gemini output (stderr interleaved into JSONL)
   are suppressed unless they contain error signals.
-- **Agent-friendly**: colors and the status line auto-disable when output is piped
+- **Agent-friendly:** Colors and the status line auto-disable when output is piped
   (non-TTY or `NO_COLOR`). The `--once` flag reads all content and exits without
   requiring Ctrl-C, making it usable from other coding agents.
-- **Summary table**: `--summary` prints per-file adapter, status, duration, and cost on
+- **Summary table:** `--summary` prints per-file adapter, status, duration, and cost on
   exit.
 
 The parsing library (`metaproc.logutil.parsing`) is import-friendly with no CLI
 dependencies, so other tools can reuse the parsers and event model.
 
-### Monitoring surface summary
+#### Monitoring Surface Summary
 
 The framework provides six complementary monitoring layers:
 
 | Layer | Command | Data source | Purpose |
 | --- | --- | --- | --- |
 | Log-level | `tail` | `.logs/**/*.jsonl` | Real-time streaming events, per-file status, cost |
-| Item-level | `status` | `.state/tasks/.../status.yaml` plus `process-status.yaml` | Run progress counts, timing, completion checks |
+| Item-level | `status` | `.state/tasks/.../status.yaml` and `process-status.yaml` | Run progress counts, timing, completion checks |
 | Process-level | `pool status` | `runpool-status.yaml` | Live process health (RSS, descendants, kills) |
 | DAG-level | `tail` | `process-events.jsonl` | Process orchestrator events (step lifecycle, levels) |
 | Cloud-level | `gcp status <run-id>` | GCP Batch API | Orchestrator and worker states by exact run key, with a legacy-label fallback |
-| Visual | `metab` (external Metabrowser CLI) | source logs, runpool events, process events, derived trace | Browser-based charts and log exploration |
+| Visual | `metab` (external Metabrowser CLI) | source logs, runpool events, process events, derived trace | Browser-based DAG, timeline, resource, and log exploration |
 
 `tail` answers “what is this agent doing right now?”
 `status` answers “how is the run going overall?”
@@ -1319,59 +1503,71 @@ The framework provides six complementary monitoring layers:
 `metab` answers “what does the full run look like over time?”
 
 For agent orchestration, `status --check` and `wait` replace ad-hoc shell monitoring.
-See section 18 for details.
-For run pool design details, see [arch-runpool.md](arch-runpool.md).
+See
+[Run Status and Agent Orchestration Primitives](#run-status-and-agent-orchestration-primitives)
+for details, and [arch-runpool.md](arch-runpool.md) for run pool design.
 
-### Supporting Tool: Metabrowser (`metab`)
+#### Supporting Tool: Metabrowser (`metab`)
 
-The external `metab` CLI (from the standalone Metabrowser package) launches a local web
-server for browsing run artifacts, logs, and results.
-The complete architecture, including the file-kind registry, view registry, charts,
-visualization plane, and remote tunnel, lives in
+The external `metab` CLI (`metabrowser==0.19.0`) launches a local web server for
+browsing run artifacts, logs, and results.
+Metaproc ships a bundled Metabrowser plugin (`metaproc.metabrowser_plugin`, registered
+in the `metabrowser.plugins` entry-point group) targeting Metabrowser SDK 0.9. The
+plugin vendors `elkjs` (`elk.bundled.js`) directly inside the Metaproc wheel so the
+process DAG renderer works without a CDN dependency.
+For Metabrowser’s core architecture and plugin contracts, see
 [Metabrowser architecture](https://github.com/jlevy/metabrowser/blob/main/docs/architecture.md).
 
-When the `viz-model` route receives a run directory, Metaproc attaches a rebuildable
-task and output projection to `VizModel`. The browser is a consumer of that projection,
-not its owner: the projection is defined by §9.7 (`run-plan.yaml`, the record it reads)
-and §10.6 (which outputs are consumable and why), and it is callable without a browser.
-What the route adds is presentation — the task table, accepted and unaccepted outputs,
-coverage gaps, and warnings — over a narrow, versioned DTO rather than a serialization
-of the mutable runtime records.
+The plugin manifest (`src/metaproc/metabrowser_plugin/plugin/manifest.toml`) claims five
+Metaproc-owned file kinds at higher priority than Metabrowser’s generic fallbacks:
 
-The projection writes no artifact index, lineage ledger, or scheduler state.
+| File kind | Views |
+| --- | --- |
+| `process-spec` | Visual DAG (with synchronized wall-clock Execution Timeline overlay when attached to a run directory), Data Flow lineage tables, rendered Document, Source, and Steps |
+| `resource-report` (`resources.json`) | Resources table (meters, budgets, outcome), Treemap, and Raw JSON |
+| `structure-report` | Summary, Artifacts, Graph, and Source |
+| `runpool-log` | Charts, Stats, Log, and Raw JSON |
+| `process-log` (`process-events.jsonl`) | Log and Raw JSON |
 
-The browser classifies files into a **file kind** taxonomy (`agent-log`, `runpool-log`,
-`process-log`, `markdown`, `text`, etc.)
-and offers kind-appropriate **view tabs** (Charts, Log, Raw JSON, Rendered, Source) via
-a data-driven view registry.
+The Python sidekick exposes Metaproc data hooks under `/api/plugin/metaproc/<route>`:
+`info`, `viz-model`, `charts`, `stats`, `resources`, and `structure-report`.
 
-The `process-log` kind detects `process-events.jsonl` files (DAG orchestrator events)
-via `ProcessLogParser` in `logutil/parsing.py` and offers Log and Raw JSON views.
-The `logutil/parsing.py` module provides six adapter-specific parsers
-(`ClaudeLogParser`, `CodexLogParser`, `GeminiLogParser`, `PiLogParser`,
-`RunPoolLogParser`, `ProcessLogParser`) with auto-detection via `detect_adapter()`.
+When `/api/plugin/metaproc/viz-model` receives a run directory, Metaproc attaches a
+rebuildable `TaskOutputProjection` (`metaproc:TaskOutputProjection/0.1`) to `VizModel`
+(`metaproc:VizModel/0.5`). The browser consumes that projection rather than owning it:
+the projection is defined by [`run-plan.yaml`](#run-planyaml) and
+[Consumable Outputs](#consumable-outputs), is callable without a browser, and writes no
+artifact index, lineage ledger, or scheduler state.
+What the route adds is presentation—the task table, accepted and unaccepted outputs,
+coverage gaps, and warnings—over a narrow, versioned DTO rather than a serialization of
+mutable runtime records.
 
-The **Charts view** uses Chart.js (CDN-loaded) to render time-series operational
-dashboards:
+`logutil/parsing.py` provides six adapter-specific parsers (`ClaudeLogParser`,
+`CodexLogParser`, `GeminiLogParser`, `PiLogParser`, `RunPoolLogParser`, and
+`ProcessLogParser`) with auto-detection via `detect_adapter()`, and the plugin registers
+the `runpool` and `process` adapters with Metabrowser’s public adapter registry.
+
+The **Charts view** loads Chart.js through Metabrowser’s host on-demand chart bundle to
+render time-series operational dashboards:
 
 - **RunPool events** (`.logs/runpool/**/events.jsonl`): memory pressure area chart,
-  running process count over time, concurrency cap line, kill/adjust annotations.
-- **Agent logs** (Claude/Gemini/Pi `.jsonl`): event activity over time as stacked bars
-  (tool calls, text, thinking, errors).
+  running process count over time, concurrency cap line, and kill or adjust annotations.
+- **Agent logs** (Claude, Codex, Gemini, and Pi `.jsonl`): event activity over time as
+  stacked bars (tool calls, text, thinking, errors).
 
-Each chart tab includes a collapsible taxonomy-path tally tree summarizing event counts.
-Charts auto-refresh while the underlying file is actively being written to.
+Each chart tab includes a collapsible taxonomy-path tally tree summarizing event counts,
+and charts auto-refresh while the underlying file is being written.
 
-## 9.6 `process-events.jsonl`
+### `process-events.jsonl`
 
-`process-events.jsonl` is a DAG-level runtime artifact written by the
-`ProcessEventLogger` during `run-process` execution.
-It complements the adapter/session logs described in section 9.5 by recording
-process-wide lifecycle events rather than per-agent streaming events.
+`process-events.jsonl` is a DAG-level runtime artifact written by `ProcessEventLogger`
+during `run-process` execution.
+It complements the adapter and session logs described in [`.logs/*.jsonl`](#logsjsonl)
+by recording process-wide lifecycle events rather than per-agent streaming events.
 
-Written to `{run_dir}/.logs/process-events.jsonl`. Code step stdout/stderr is captured
-under task execution logs: `{run_dir}/.logs/tasks/{step_id}/process_<attempt_id>.log`
-for scalar steps and
+Written to `{run_dir}/.logs/process-events.jsonl`. Code step stdout and stderr are
+captured under task execution logs:
+`{run_dir}/.logs/tasks/{step_id}/process_<attempt_id>.log` for scalar steps and
 `{run_dir}/.logs/tasks/{step_id}/<item_key>/process_<attempt_id>.log` for item-scoped
 work.
 
@@ -1379,27 +1575,29 @@ Event types (13 total):
 
 | Event | Fields | When |
 | --- | --- | --- |
-| `process_start` | process, run_id, backend, step_count | DAG execution begins |
-| `process_complete` | process, run_id, completed, failed, skipped, elapsed_s, errors | DAG execution ends; `errors` maps every failed step to its cause |
-| `level_start` | level, steps | topological level begins |
-| `level_complete` | level, elapsed_s | topological level ends |
-| `step_start` | step_id, mode | step execution begins |
-| `step_complete` | step_id, elapsed_s | step succeeds |
-| `step_fail` | step_id, elapsed_s, error | step fails |
-| `step_skip` | step_id, reason | step skipped (user skip or previously completed) |
-| `step_blocked` | step_id | step blocked due to upstream failure |
-| `worker_dispatch` | step_id, num_workers, items_count | fan-out dispatched to workers |
-| `item_start` | step_id, item_key | fan-out item begins |
-| `item_complete` | step_id, item_key | fan-out item succeeds |
-| `item_fail` | step_id, item_key, error, failure_class | fan-out item fails |
+| `process_start` | `process`, `run_id`, `backend`, `step_count` | DAG execution begins |
+| `process_complete` | `process`, `run_id`, `completed`, `failed`, `skipped`, `elapsed_s`, `errors` | DAG execution ends; `errors` maps every failed step to its cause |
+| `level_start` | `level`, `steps` | topological level begins |
+| `level_complete` | `level`, `elapsed_s` | topological level ends |
+| `step_start` | `step_id`, `mode` | step execution begins |
+| `step_complete` | `step_id`, `elapsed_s` | step succeeds |
+| `step_fail` | `step_id`, `elapsed_s`, `error` | step fails |
+| `step_skip` | `step_id`, `reason` | step skipped (user skip or already completed) |
+| `step_blocked` | `step_id` | step blocked due to upstream failure |
+| `worker_dispatch` | `step_id`, `num_workers`, `items_count` | fan-out dispatched to workers |
+| `item_start` | `step_id`, `item_key`, `worker_id` | fan-out item begins |
+| `item_complete` | `step_id`, `item_key`, `elapsed_s`, `worker_id` | fan-out item succeeds |
+| `item_fail` | `step_id`, `item_key`, `elapsed_s`, `error`, `failure_class`, `worker_id` | fan-out item fails |
 
-All events include an auto-injected `ts` timestamp.
+Every event includes an auto-injected `ts` timestamp and optional hierarchy attribution
+fields (`subgraph_key`, `process_node_id`, plus `step_node_id` on step and item events)
+so downstream resource joiners can pin events directly onto process visualization nodes.
 The format is compatible with RunPool events for unified browser display.
 `process_complete` records step-execution totals.
 Process-level output validation follows that execution; the final `process-status.yaml`
 also records a failure at that boundary even when every step completed.
 
-## 9.7 `run-plan.yaml`
+### `run-plan.yaml`
 
 The files above record what *happened*. `run-plan.yaml` records what the run was
 supposed to contain, so a later reader can tell the difference between a task that
@@ -1407,50 +1605,49 @@ succeeded, a task that is missing, and a task that was never declared.
 
 One record is written per scope, at `<scope>/.state/run-plan.yaml`, carrying the schema
 token `metaproc:RunPlanSnapshot/0.1`. Per step it holds step identity, execution shape
-(`scalar` or `mapped`), the canonical mapped item keys, the output declarations, and the
+(`scalar` or `mapped`), the exact mapped item keys, the output declarations, and the
 step fingerprint.
 
-**Why a separate record rather than the resolved plan.** Two obvious alternatives were
+**Why a separate record rather than the resolved plan:** Two obvious alternatives were
 rejected. Persisting the full resolved `Plan` would put opaque adapter configuration,
-environment, parameters, prompt text, and fan-out item payloads into every run tree —
-unbounded, and sensitive enough that a run directory could not be shared or inspected
-freely. Reconstructing from the authored process is not possible either: a mapped step’s
-roster may be discovered at runtime from an artifact an earlier step produced, so it
-does not exist in the spec, and the spec may have been edited since the run started.
-The snapshot is the narrow middle: enough to describe the declared runtime surface, with
-execution configuration deliberately excluded.
+environment, parameters, prompt text, and fan-out item payloads into every run
+tree—unbounded, and sensitive enough that a run directory could not be shared or
+inspected freely. Reconstructing from the authored process is not possible either: a
+mapped step’s roster may be discovered at runtime from an artifact an earlier step
+produced, so it does not exist in the spec, and the spec may have been edited since the
+run started. The snapshot is the narrow middle: enough to describe the declared runtime
+surface, with execution configuration deliberately excluded.
 
-**Exactness.** Both models forbid unknown fields.
+**Exactness:** Both models forbid unknown fields.
 A recorded snapshot must declare unique step IDs and an exact item-key set for every
 step; keys must be unique and must be safe path components.
 A scalar step cannot declare item keys.
 `item_keys: null` is reserved for the compatibility fallback below and is rejected in a
 recorded snapshot.
 
-**Lifecycle.** The root record is published when `run-process` starts, after the run
+**Lifecycle:** The root record is published when `run-process` starts, after the run
 directory and lease are established.
 Each composite child scope publishes its own record when that scope is prepared.
 When runtime discovery resolves a mapped step’s roster from an upstream-produced source,
-that step’s key set is refreshed in place — atomically, under the orchestrator’s lease,
-before dispatch — because discovery is the first exact authority for those keys.
+that step’s key set is refreshed in place—atomically, under the orchestrator’s lease,
+before dispatch—because discovery is the first exact authority for those keys.
 The refresh replaces that step’s recorded set wholesale, so a resume drops keys that no
 longer resolve.
 
-**Scope authority.** A nested record does not authorize itself.
+**Scope authority:** A nested record does not authorize itself.
 Traversal walks parent-first, and each child scope is accepted only if its nearest
 already-accepted parent declares a matching composite step, the scalar-or-mapped shape
 agrees, and (for a mapped composite) the item key is safe and appears in the parent’s
-canonical key set.
-Every read is contained: a `.state` path that resolves outside the run
+recorded key set. Every read is contained: a `.state` path that resolves outside the run
 tree is rejected rather than followed.
 Without this chain a run tree could describe arbitrary structure and have it believed.
 
-**Compatibility.** Runs created before this record existed have no snapshot.
-Those fall back to a projection of the loaded plan bundle, which cannot supply canonical
-mapped keys — that is what `item_keys: null` marks.
+**Compatibility:** Runs created before this record existed have no snapshot.
+Those fall back to a projection of the loaded plan bundle, which cannot supply exact
+mapped keys—that is what `item_keys: null` marks.
 The fallback is read-only and never written back.
 
-## 9.8 `input-bindings.yaml`
+### `input-bindings.yaml`
 
 `run-plan.yaml` records what a scope declared; `input-bindings.yaml` records what it
 promised. One record is written per scope that binds at least one input
@@ -1460,7 +1657,7 @@ the run plan does, and one entry per bound input, keyed by the input’s logical
 policy that bound it and the value the scope resolved when it was first entered.
 A scope whose process binds nothing has no record.
 
-**Lifecycle.** `run-process` writes the root record when it creates the run, beside
+**Lifecycle:** `run-process` writes the root record when it creates the run, beside
 `run-config.yaml`. The orchestrator writes a composite child scope’s record the first
 time it prepares that scope, after `with:` resolution and before it publishes the
 scope’s plan; a mapped composite’s item scopes each have their own.
@@ -1470,14 +1667,14 @@ composite child scope before its plan is republished, `run-step` and `run-parall
 before they touch task state.
 Each recorded and each declared input falls into one of three outcomes:
 
-- **Changed:** a recorded binding the launch resolves differently.
+- **Changed:** A recorded binding the launch resolves differently.
   The launch is refused, naming the input, both values, the record, and the two ways
   out, whether or not the process still declares the input `new_run`; editing the spec
   cannot erase the promise.
-- **Released:** a recorded binding resolved at its recorded value by a process that no
+- **Released:** A recorded binding resolved at its recorded value by a process that no
   longer declares the input `new_run`. Recorded as a `launch_config_change` of
   `input_bindings.<NAME>` and dropped from the record.
-- **Adopted:** an input the process declares `new_run` that the record does not hold,
+- **Adopted:** An input the process declares `new_run` that the record does not hold,
   because the run predates the declaration or the record.
   Bound at the value the launch resolves and recorded the same way; the run acquires no
   guarantee about earlier launches.
@@ -1492,23 +1689,24 @@ untouched; an ordinary scalar composite is re-entered on every resume that reach
 so the check runs on every resume, not only on a forced one.
 A record that cannot be read refuses, as a corrupt `run-config.yaml` does.
 
-**What a binding is not.** It is the value the launch resolved, compared as a string:
+**What a binding is not:** It is the value the launch resolved, compared as a string:
 for an `as: path` input set by `param`, the path, never the file’s contents, which reuse
-follows through step fingerprints (§10.3). It does not decide what re-runs.
+follows through step fingerprints (see [Reuse Key Inputs](#reuse-key-inputs)). It does
+not decide what re-runs.
 A value bound through a step’s `with:` or read by a handler at runtime is outside the
 fingerprint whether or not it is bound; a `new_run` binding only keeps such a value from
 changing under one `RUN_ID`.
 
-## 10. Resumability and Publication Semantics
+## Resumability and Publication Semantics
 
-These sections implement principle 7 of [metaproc-concepts.md](metaproc-concepts.md)
-§6.2: a rerun against the same `RUN_ID` is a normal operating mode that is simple,
-resumable, transparent, idempotent, and flexible.
+These sections implement the resume principle in
+[metaproc-concepts.md](metaproc-concepts.md): a rerun against the same `RUN_ID` is a
+normal operating mode that is simple, resumable, transparent, idempotent, and flexible.
 Reuse follows content, and the harness records and warns about operational change rather
 than aborting on it; it refuses only what an input bound `on_change: new_run` reserves
-(§9.8), and what continuing would corrupt.
+([`input-bindings.yaml`](#input-bindingsyaml)), and what continuing would corrupt.
 
-## 10.1 Harness-Owned Publication
+### Harness-Owned Publication
 
 Completion is published by the harness, not inferred from partial output presence.
 
@@ -1519,38 +1717,36 @@ The rule is:
 3. the harness atomically writes `result.yaml`
 4. the harness atomically transitions `status.yaml` to `completed`
 
-Future hardening can add:
+### Reuse Policy
 
-- temp path output staging
-- explicit publish moves into final destinations
+`reuse_policy` (on `ProcessDefaults` and `ProcessStep`) declares how completed tasks are
+reused on resume. Authored values are `validated_outputs` (the default), `exact_inputs`,
+and `never`.
 
-## 10.2 Reuse Policy
+In fan-out discovery (`discover_items_from_source`), `validated_outputs` is the active
+default: previously `completed` or `cached` items have their declared outputs
+revalidated on disk, and any item with missing or invalid outputs is demoted back to
+actionable. An internal `trust_state` mode (used by item-aligned chain discovery and
+callers that pass `reuse_policy=None`) trusts `.state/` status without re-validating
+outputs on disk. Step-level content invalidation is driven by `fingerprint_step`,
+`CollectedInputsRecord`, and per-item `ItemInputDigests` as described below.
 
-The design uses `reuse_policy` rather than a bare `cache` field.
+### Reuse Key Inputs
 
-Values:
+`fingerprint_step` computes a 16-hex-character SHA-256 prefix over the resolved step
+contract and referenced authored files:
 
-- `validated_outputs`
-- `exact_inputs`
-- `never`
-
-Semantics:
-
-- `validated_outputs` for most agent and manual steps
-- `exact_inputs` for deterministic code steps
-- `never` for always-run steps
-
-## 10.3 Reuse Key Inputs
-
-For agent steps, the reuse decision can eventually consider:
-
-- process spec digest
-- instruction digests
-- parameter values
-- input artifact digests
-- declared reuse policy
-
-This provides a path from simple existence-based reuse toward fingerprint-based reuse.
+- **Step contract:** `ResolvedStep` serialization (step ID, mode, adapter config,
+  declared inputs and outputs, environment variables, parameters, and resolved prompt or
+  child paths normalized relative to `checkout_root` so identical revisions planned from
+  different checkouts share one fingerprint).
+- **Referenced runbook bytes:** Every file in `prompt_paths` and composite `uses_path`
+  that contains no unresolved template placeholders.
+- **Excluded fields:** Runtime execution state (`fan_out.items`,
+  `fan_out.filtered_count`, `fan_out.breaker`), `produced_refs` (runbooks produced
+  earlier in the same run), `checkout_root`, dispatch pricing (`spend`), and lineage
+  metadata (`sources`, `combines`), so adding or editing visualization metadata or
+  retuning spend caps never invalidates completed work.
 
 The fingerprint is a first-class invalidation signal on resume.
 The orchestrator stores the step’s current fingerprint at completion time (mirrored at
@@ -1558,7 +1754,7 @@ The orchestrator stores the step’s current fingerprint at completion time (mir
 to per-task `result.yaml`) and consults it inside `_is_step_completed` on the next run.
 A mismatch demotes the completed verdict back to “needs rerun” and cascades downstream
 via `_invalidate_downstream`, so editing a step’s `prompt_paths` runbook (or composite
-`uses_path`) and rerunning the same `RUN_ID` re-executes only the changed step plus its
+`uses_path`) and rerunning the same `RUN_ID` re-executes only the changed step and its
 descendants. Runs whose completion records carry no `recorded_step_hash` are treated as
 legacy completions and are not re-executed on resume.
 
@@ -1566,11 +1762,11 @@ One class of referenced file is deliberately outside the hash: a runbook the run
 produces, reached through a dep that declares `produced_by`. `build_plan` records those
 on `ResolvedStep.produced_refs` and `fingerprint_step` skips their bytes.
 The reason is that such a file does not exist when the plan is built and does exist by
-the time the step runs, so hashing it would give one step two different fingerprints —
-and §9.7 and §10.6 both depend on the plan-time and execution-time values being
-comparable.
-Nothing is lost: the producing step’s own fingerprint covers that content and
-cascades downstream through the dep graph.
+the time the step runs, so hashing it would give one step two different fingerprints—and
+both [`run-plan.yaml`](#run-planyaml) and [Consumable Outputs](#consumable-outputs)
+depend on the plan-time and execution-time values being comparable.
+Nothing is lost: the producing step’s own fingerprint covers that content and cascades
+downstream through the dep graph.
 The visible consequence is that hand-editing a generated runbook does not re-run its
 consumer; `--from <step> --force` forces that, since `--from` alone only narrows the
 walk and reuses a completed step it selects.
@@ -1633,7 +1829,7 @@ A `status.yaml.stale` counts as `invalidated` only while no `status.yaml` exists
 it; once the task has run again, the `.stale` file is the record of a past invalidation,
 not a pending one, and the step reads by its new completion.
 
-## 10.4 Recovery Rules
+### Recovery Rules
 
 Recovery semantics are explicit:
 
@@ -1651,7 +1847,7 @@ Recovery semantics are explicit:
 
 The normal resume path does not require humans to manually clean partial outputs.
 
-## 10.5 Resume-Safe Discovery
+### Resume-Safe Discovery
 
 The discovery engine (`discover_items_from_source`) provides resume-safe item filtering.
 For each item in the fan-out source file:
@@ -1667,9 +1863,10 @@ The result is a `FanOutDiscovery` with `actionable_contexts` (items to process) 
 `filtered_items` (items skipped with reason).
 This makes resume a normal code path, not a special recovery mode.
 
-## 10.6 Consumable Outputs
+### Consumable Outputs
 
-§10.1 defines when the harness *publishes* an output.
+[Harness-Owned Publication](#harness-owned-publication) defines when the harness
+*publishes* an output.
 This section defines when a later reader may *consume* one.
 The two are different questions: publication happens once, inside the run; consumption
 happens afterwards, against a run tree that may have been resumed, partially
@@ -1678,7 +1875,7 @@ re-executed, edited, or copied from another host.
 `runtime_projection.scan_task_output_projection` answers the second question.
 It reads the existing status, attempt, result, run-config, and run-plan records and
 rebuilds a task and output view as `metaproc:TaskOutputProjection/0.1`. It writes no
-runtime state and is not an execution or lineage authority — nothing downstream of it
+runtime state and is not an execution or lineage authority—nothing downstream of it
 decides what to run.
 
 A recorded output enters the consumable set only if every gate below holds.
@@ -1701,23 +1898,24 @@ Everything else is reported as an unaccepted output carrying its reason, rather 
 being dropped: a reader that sees no entry for a port learns nothing, whereas one that
 sees `step-mismatch` knows the artifact is real but stale.
 
-Gates 3-6 are the load-bearing ones and exist for a specific failure.
-Without them a *current* plan can relabel an *old or unknown* output as its own — the
-run tree still holds the artifact a previous fingerprint produced, and nothing in the
-file itself says which step definition wrote it.
+Gates 3–6 are the load-bearing ones and exist for a specific failure.
+Without them a *current* plan can relabel an *old or unknown* output as its own—the run
+tree still holds the artifact a previous fingerprint produced, and nothing in the file
+itself says which step definition wrote it.
 Requiring the exact latest attempt and an exact fingerprint match is what binds a
 recorded artifact to the step that actually produced it.
-(§10.3 covers what the fingerprint is computed over; here it functions only as an
-identity to compare.)
+([Reuse Key Inputs](#reuse-key-inputs) covers what the fingerprint is computed over;
+here it functions only as an identity to compare.)
 
 Gate 8 handles a run tree hydrated at a different path than it was written at.
 The `run_dir` recorded in `run-config.yaml` anchors the rebase, so a path recorded on
 another host resolves into the local tree; a path that genuinely points outside it stays
 unaccepted rather than being silently rewritten.
 Because the anchor is that one recorded directory, a resume refuses to run anywhere else
-(§6.5): the results it wrote there would fail this gate.
+([Inputs and Outputs](#inputs-and-outputs)): the results it wrote there would fail this
+gate.
 
-**Coverage gaps.** Missing state must not read as complete coverage.
+**Coverage gaps:** Missing state must not read as complete coverage.
 When a snapshot declares an executable scalar task, a mapped item task, or a composite
 child scope that has no durable state at all, the projection emits a typed
 `RuntimeCoverageGap` (`task-state-missing` or `scope-state-missing`) instead of simply
@@ -1734,14 +1932,12 @@ Validation failures inside the projection surface as view warnings rather than h
 the structural process graph; the graph is most wanted precisely when a run is
 inconsistent.
 
-## 11. Fan-Out and Items Files
+## Fan-Out and Items Files
 
 An **items file** is a list-typed dep that drives a fan-out step.
 Its parsed value is `list<map_item>`, a list of records (YAML maps), each with named
 fields, where each record drives one iteration of the step.
-The role is declared by a step’s `for_each.over: deps.<name>` reference, not by a
-spec-level `role:` tag (the `DepRole` enum was retired in the 2026-04-23 simplification;
-see “Historical note: packets” below).
+The role is declared by a step’s `for_each.over: deps.<name>` reference.
 The framework parses items files generically by extracting the envelope payload’s
 `items` list. Domain packages supply typed envelope models; the orchestration layer only
 needs the generic items-file contract.
@@ -1751,9 +1947,8 @@ neutral item discovery, resolved-key validation, per-item addressing, and the
 `run_fan_out` runner.
 Their invocation paths remain distinct: agent work carries adapters, execution profiles,
 and auth-pool dispatch; code work invokes a handler or command; composite work
-recursively evaluates a child spec in-process.
-This closes the need for a consumer code handler that launches a child Metaproc CLI,
-without adding the larger invoker abstraction described in proposal P8.
+recursively evaluates a child spec in-process, keeping composite mapping inside the
+engine without requiring a consumer code handler to spawn a nested Metaproc CLI.
 
 Duplicate resolved item keys are rejected before execution because they would address
 the same task, log, artifact, and child-scope namespace.
@@ -1763,8 +1958,110 @@ Its optional `max_concurrency` limits active scope evaluators; executable child 
 remain governed by the run-level admission authorities.
 
 Every field named in `bind_fields` must be present and non-empty on every item.
-There is no optional dispatch field, so a roster where a field applies to only some
+There is no optional dispatch field, so an items file where a field applies to only some
 items carries an explicit sentinel value rather than omitting it.
+
+**Terminology note (items file vs.
+roster):** *Items file* is the framework’s primary term for this concept.
+*Roster* is retained as domain-specific language inside the illustrative
+`example_plugin` profile, where step IDs, dependency names, and module names like
+`setup-roster` and `mine/roster.py` use that word.
+It is not part of the framework’s vocabulary.
+The two terms refer to the same construct.
+
+**Fan-out and map:** Two framings of the same operation: *fan-out* names the operational
+shape (one step, many parallel workers, dispatch via run pool or worker dispatch), and
+is the term used throughout the framework code.
+*Map* names the functional operation (`map(step, items)`, applying the step to each
+element of an items file).
+They describe the same thing from different angles, not two different things.
+
+### Candidate Source, Not Authoritative Completion State
+
+For the illustrative downstream profile:
+
+- `items.md` or `events.md` is the shared candidate items file at process scope
+- per-item `.state/tasks/{step_id}/{item_key}/status.yaml` is the authoritative
+  completion record
+- the harness joins those two surfaces to compute actionable work
+
+This avoids concurrent writers mutating one shared frontmatter file and keeps the same
+items file reusable across variants.
+
+### Example Items File (`items.md`)
+
+```yaml
+---
+items:
+  schema: "example_plugin:ItemsDocument/0.1"
+  event_date: "2026-03-24"
+  items:
+    - item: AAPL
+      category: technology
+      report_session: after_close
+    - item: MSFT
+      category: technology
+      report_session: after_close
+---
+# Items
+
+Shared items file for all variants. Per-item completion state lives in
+`.state/tasks/{step_id}/{item_key}/status.yaml`.
+(Analysis-domain code calls this a *roster*; the framework calls it an *items file*.)
+```
+
+The framework does not need to know what an item is.
+It only needs a declared items file whose parsed value is `list<map<...>>`.
+
+### Example Events File (`events.md`)
+
+```yaml
+---
+events:
+  schema: "example_plugin:MineRosterDocument/0.1"
+  source_dataset: sample-500
+  items:
+    - event_id: AAPL_2025-Q1
+      item: AAPL
+      period: 2025-Q1
+      event_date: "2025-01-30"
+      category: technology
+---
+# Mine Events
+
+Fan-out source for mine. Authoritative completion state still lives in per-task
+`.state/tasks/{step_id}/{item_key}/status.yaml`.
+```
+
+The exact envelope name is domain-owned.
+From the framework’s perspective this is just an items-file dep produced by
+`setup-roster` (an analysis step ID; the framework would name a similar step
+`setup-items`).
+
+### Fan-Out Lifecycle
+
+`run-process` is the production entry point.
+It walks the full DAG, dispatches composite children recursively, and delegates fan-out
+steps to the configured local or cloud backend.
+`run-parallel` remains plumbing for worker VMs and low-level troubleshooting.
+
+```text
+run-process (DAG orchestrator)
+  -> resolve deps and build plan
+  -> group steps into dependency levels
+  -> execute each runnable level
+  -> recurse into child processes for composite steps
+  -> dispatch fan-out items to local pools or cloud workers
+  -> validate outputs and write runtime state
+
+items-producing step
+  -> materializes the shared items-file dep at process scope
+
+fan-out runtime
+  -> joins items-file entries with per-item `.state/` records
+  -> launches only actionable items
+  -> validates outputs and writes per-item state
+```
 
 ### Fan-In Collections
 
@@ -1788,11 +2085,9 @@ This tolerance is evaluated over the consumer’s affected direct dependencies.
 An independent required dependency that did not descend from the failure remains
 satisfied, but a second required dependency that did descend from the same failure still
 blocks the consumer; one tolerant collection never rewrites another edge’s contract.
-Two authored clauses that name the identical upstream currently collapse to one
-`ResolvedStep.needs` entry, so Metaproc cannot yet distinguish a tolerant collection and
-a strict requirement on that same upstream.
-Author a distinct intermediate dependency when both contracts are required; widening the
-resolved dependency model remains evidence-triggered work.
+Two authored clauses that name the identical upstream collapse to one
+`ResolvedStep.needs` entry, so author a distinct intermediate dependency when both a
+tolerant collection and a strict requirement on that same upstream are required.
 
 Where an item failed a contract, its record carries the structured failure alongside the
 message: the failing `invariant`, its `location` in the document, the `contract` the
@@ -1845,10 +2140,10 @@ distinguishes succeeded, failed, and never-reached.
 The manifest is derived from durable per-item state on every read and never stored as
 truth, so it cannot drift from the state it describes.
 The document copies each item’s full error, including its attempt log path.
-The outcome projection, not the document’s bytes, decides consumer reuse (§10.3): a
-resume that changes an item’s outcome re-runs a consumer that already completed, while
-the same failure under a new attempt rewrites the document with that attempt’s log path
-and re-runs nothing.
+The outcome projection, not the document’s bytes, decides consumer reuse
+([Reuse Key Inputs](#reuse-key-inputs)): a resume that changes an item’s outcome re-runs
+a consumer that already completed, while the same failure under a new attempt rewrites
+the document with that attempt’s log path and re-runs nothing.
 
 ### Declared Retry on the Code Path
 
@@ -1864,22 +2159,19 @@ A chain runs several steps and the budget is declared on the step with a reason 
 retry, so applying the first step’s policy to the whole walk would give a stage a budget
 nobody declared for it and withhold one that was declared.
 
-A failure with no structured record is not a contract failure and is left alone, since
-the operational classifier owns those.
-A step declaring no policy is invoked once, which is the behavior of every spec that
-declares nothing.
+A mapped code step with a declared `for_each.retry` also retries positively transient
+operational failures (`is_transient_failure`: rate limits, per-minute quotas, 5xx
+errors, timeouts, and connection resets).
+A step declaring no policy is invoked once.
 
-Unlike the non-fan-out agent loop, which records `attempt: N` in the step’s status, this
-path does not thread the attempt number into the status writer: every invocation writes
-`attempt: 1`, so the durable record undercounts a retried task.
-The replay harness pins this
-(`test_the_durable_record_undercounts_the_retries_it_made`), and durable attempt records
-are what remove it.
-
-Every failed attempt records its `failure_class` on the durable per-item record:
-`invalid_output` for a contract failure, and `classify_failure`’s verdict for an
-operational one. Placement (design test 17) therefore holds on the code path, not only
-where pool events are emitted.
+Each attempt writes a durable append-only `TaskAttemptRecord` under
+`attempts/<attempt_id>/attempt.yaml` via `start_attempt_at` and `end_attempt_at`, with a
+monotonically increasing `attempt_number` across retries and resumes (also mirrored to
+`status.yaml` as `attempt` and passed to handlers as `context.attempt`). Every failed
+attempt records its terminal `disposition` (`retryable` or `permanent`), its
+`failure_class` (`invalid_output` for a contract failure, or `classify_failure`’s
+verdict for an operational one), and any structured `output_failures` on both the
+per-attempt record and `status.yaml`.
 
 ### Per-Step Concurrency
 
@@ -1921,7 +2213,7 @@ A mapped step declares what one of its items costs:
 
 Three mechanisms read the cap:
 
-- **Pre-dispatch check.** After reuse has chosen the actionable items and before any of
+- **Pre-dispatch check:** After reuse has chosen the actionable items and before any of
   them starts, a priced step refuses when the spend already measured plus actionable
   items × `max_attempts` × `per_item_usd` exceeds the cap.
   The refusal names each number and the cap that would admit the step.
@@ -1932,13 +2224,13 @@ Three mechanisms read the cap:
   composite. Exit-code and invalid-output retries share one attempt counter, so no step
   exceeds that number.
   A priced step in a run without a cap prints its worst case and runs.
-- **In-run stop.** Mapped composite and code steps ask a per-step gate before each item
+- **In-run stop:** Mapped composite and code steps ask a per-step gate before each item
   starts. Once measured spend reaches the cap, no further item starts; items already
   running finish, and the rest keep no task record, so a resume picks them up.
   Steps running in parallel share the cap but check it independently, so a run can
   overshoot by at most the items already running in each step when the cap is reached.
   An agent fan-out is scheduled by the run pool and takes the pre-dispatch check only.
-- **Dispatch breaker.** `for_each.breaker: {max_failure_fraction, min_finished}` stops a
+- **Dispatch breaker:** `for_each.breaker: {max_failure_fraction, min_finished}` stops a
   mapped composite or code step once more than that fraction of the items it finished in
   this invocation failed, after at least `min_finished` finished.
 
@@ -1997,155 +2289,17 @@ Absent `align`, nothing changes.
 The edge stays step-scoped and the level walk executes it exactly as before, which is
 the compatibility floor for every existing spec.
 
-**Terminology note: items file vs roster.** *Items file* is the framework’s primary term
-for this concept. *Roster* is retained as domain-specific language inside the
-illustrative `example_plugin` profile, where step IDs, dependency names, and module
-names like `setup-roster` and `mine/roster.py` use the older word.
-It is not part of the framework’s vocabulary.
-The two terms refer to the same construct.
-
-**Fan-out and map.** Two framings of the same operation: *fan-out* names the operational
-shape (one step, many parallel workers, dispatch via run pool or worker dispatch), and
-is the term used throughout the framework code.
-*Map* names the functional operation (`map(step, items)`, applying the step to each
-element of an items file).
-They describe the same thing from different angles, not two different things.
-Code keeps `fan-out`; design conversations may use either.
-
-## 11.1 Candidate Source, Not Authoritative Completion State
-
-For the illustrative downstream profile:
-
-- `items.md` or `events.md` is the shared candidate items file at process scope
-- per-item `.state/tasks/{step_id}/{item_key}/status.yaml` is the authoritative
-  completion record
-- the harness joins those two surfaces to compute actionable work
-
-This avoids concurrent writers mutating one shared frontmatter file and keeps the same
-items file reusable across variants.
-
-## 11.2 Example Items File (`items.md`)
-
-```yaml
----
-items:
-  schema: "example_plugin:ItemsDocument/0.1"
-  event_date: "2026-03-24"
-  items:
-    - item: AAPL
-      category: technology
-      report_session: after_close
-    - item: MSFT
-      category: technology
-      report_session: after_close
----
-# Items
-
-Shared items file for all variants. Per-item completion state lives in
-`.state/tasks/{step_id}/{item_key}/status.yaml`.
-(Analysis-domain code calls this a *roster*; the framework calls it an *items file*.)
-```
-
-The framework does not need to know what a item is.
-It only needs a declared items file whose parsed value is `list<map<...>>`.
-
-## 11.3 Example Events File (`events.md`)
-
-```yaml
----
-events:
-  schema: "example_plugin:MineRosterDocument/0.1"
-  source_dataset: sample-500
-  items:
-    - event_id: AAPL_2025-Q1
-      item: AAPL
-      period: 2025-Q1
-      event_date: "2025-01-30"
-      category: technology
----
-# Mine Events
-
-Fan-out source for mine. Authoritative completion state still lives in per-task
-`.state/tasks/{step_id}/{item_key}/status.yaml`.
-```
-
-The exact envelope name is domain-owned.
-From the framework’s perspective this is just an items-file dep produced by
-`setup-roster` (an analysis step ID; the framework would name a similar step
-`setup-items`).
-
-## 11.4 Fan-Out Lifecycle
-
-`run-process` is the production entry point.
-It walks the full DAG, dispatches composite children recursively, and delegates fan-out
-steps to the configured local or cloud backend.
-`run-parallel` remains plumbing for worker VMs and low-level troubleshooting.
-
-```text
-run-process (DAG orchestrator)
-  -> resolve deps and build plan
-  -> group steps into dependency levels
-  -> execute each runnable level
-  -> recurse into child processes for composite steps
-  -> dispatch fan-out items to local pools or cloud workers
-  -> validate outputs and write runtime state
-
-items-producing step
-  -> materializes the shared items-file dep at process scope
-
-fan-out runtime
-  -> joins items-file entries with per-item `.state/` records
-  -> launches only actionable items
-  -> validates outputs and writes per-item state
-```
-
-## 11.5 Optional Preview Artifacts
+### Optional Preview Artifacts
 
 Preview artifacts such as `{step-id}.items.yaml` are derived from the source and status
 store. They are informational only, not authoritative execution state.
 
-## 11.6 Historical Note: Packets
-
-Between mid-2025 and 2026-04-23, structured multi-form agent steps (predict, retro)
-declared their output contract through a **packet manifest**, a `v<N>/packet.yaml` file
-alongside the templates.
-A `ProcessDep` with `role: packet` pointed the engine at the manifest; `PacketForm`
-entries carried `template:`, `output:`, `frontmatter_key:`, and optional `condition:`
-fields, and the engine’s `_resolve_packet_outputs` helper expanded the manifest into
-per-item expected output filenames at validate time.
-A sibling `detect_latest_packet_version` helper and a `default_strategy: latest-packet`
-on `ProcessInput` auto-picked the newest version directory when the operator omitted
-`FORM_VERSION`.
-
-The packet layer was retired in one PR on 2026-04-23. Every piece of information it
-carried was already primary elsewhere:
-
-| What the packet layer carried | Where it lives now |
-| --- | --- |
-| Ordered list of expected outputs for a step | Inline `step.outputs` declarations (dict insertion order) |
-| Template pointer per output | `step.outputs.<name>.template:` field |
-| Conditional output (e.g. leakage-check under backtest) | `step.outputs.<name>.condition:` field, evaluated via `metaproc.engine.condition.output_is_active` |
-| Per-form schema reference | Already on the output’s own frontmatter; existing schema registry resolves it |
-| “Latest on-disk version” default | Explicit `default: "vN"` on the `form_version` / `retro_version` `ProcessInput`; set the literal and override via CLI/env |
-| Versioning convention (`process/<name>/vN/…`) | Unchanged on disk; `{{form_version}}` template variable still drives the path |
-
-The `DepRole` enum
-(`template | packet | process | roster | run-input | run-output | kb-index`) retired
-with the packet layer; all seven values were either redundant with other declarations
-(composite `uses:` for `process`, `for_each.over:` for `roster`, `{{run.dir}}` prefix
-for `run-input`/`run-output`) or engine-opaque documentation tags.
-The viz side panel’s `role:` chip is replaced with a `usage:` list derived from step
-references (verbatim `uses` / `for_each.over` / `with` / `prompt_paths` / `inputs`).
-
-Legacy on-disk `packet.yaml` files (e.g. `predict/v10/packet.yaml`) are retained as
-historical artifacts; no loader code reads them.
-
-## 12. Adapter Contract
+## Adapter Contract
 
 Reference implementation details such as exact CLI flags belong in adapter-specific
 documentation; the contract below is adapter-neutral.
 
-## 12.1 Adapter Contract
+### Interface and Capabilities
 
 ```yaml
 adapter:
@@ -2165,11 +2319,12 @@ The adapter contract describes:
 - working directory
 - runtime config
 - optional workspace config
-- event stream (including `tool_execution_start` / `tool_execution_end` and
-  `rate_limit_event` records consumed by §14.7 Tool-use Observability)
+- event stream (including `tool_execution_start`, `tool_execution_end`, and
+  `rate_limit_event` records consumed by
+  [Tool-Use Observability](#tool-use-observability))
 - final adapter metadata
 
-## 12.2 Reference Adapters
+### Reference Adapters
 
 Every path that launches an agent seeds `Adapter.prepare_env` with `agent_seed_env()`
 rather than a bare copy of the process environment: `run-process`, `run-parallel`, and
@@ -2194,11 +2349,19 @@ They run author-controlled programs rather than agent CLIs, and those programs m
 tuned to the ambient environment, so forcing `TERM=dumb` on them would be a broader
 behavioral change than the transcript contract requires.
 
+**Pinned CLI versions and drift detection:** Each CLI-backed adapter declares a pinned
+version via `CliVersionSpec` in `adapters/cli_version.py` (`claude-code-cli`: `2.1.358`;
+`codex-cli`: `0.177.4`; `gemini-cli`: `0.73.0`; `pi-cli`: `1.12.0`). Before executing
+steps, `run-process` invokes each active adapter’s `preflight()` hook, which runs
+`check_cli_version()` (cached once per process) and surfaces on-PATH version drift as a
+prominent warning without blocking the run; adapter-specific
+`METAPROC_SKIP_*_VERSION_CHECK` variables bypass the check in CI or test environments.
+
 Registered adapters (in `ADAPTER_REGISTRY`):
 
-- `claude-code-cli` -- invokes `claude -p @<prompt>`. Supports model, effort,
-  permission-mode, tools, max-budget, output-format, verbose, worktree,
-  strict-mcp-config flags.
+- **`claude-code-cli`** (pinned `2.1.358`): Invokes `claude -p @<prompt>`. Supports
+  model, effort, permission-mode, tools, max-budget, output-format, verbose, worktree,
+  and strict-mcp-config flags.
   Three auth modes, resolved in this order:
   1. `ANTHROPIC_API_KEY` (pay-per-token; used on laptops and CI).
   2. Interactive login session at `~/.claude/` (personal-plan subscription; used on dev
@@ -2206,31 +2369,32 @@ Registered adapters (in `ADAPTER_REGISTRY`):
   3. Personal-plan OAuth blob via Secret Manager on GCP Batch workers: the operator
      pushes the Keychain-held `~/.claude/.credentials.json` to Secret Manager with
      `metaproc claude-auth push`; dispatch binds `METAPROC_GCP_SECRET_CLAUDE_CREDS` →
-     `CLAUDE_CODE_CREDS_JSON` through container-side hydration (see §21.14); the
-     adapter’s `bootstrap(home)` hook materializes the credential file on first use (see
-     §21.2).
-- `codex-cli` -- invokes
+     `CLAUDE_CODE_CREDS_JSON` through container-side hydration, and the adapter’s
+     `bootstrap(home)` hook materializes the credential file on first use (see
+     [arch-cloud-execution.md](arch-cloud-execution.md)).
+- **`codex-cli`** (pinned `0.177.4`): Invokes
   `codex <top-level-flags> exec --json <exec-flags> <prompt_text>` (reads prompt file
-  inline; no `@<file>` surrogate, mirrors gemini’s pattern).
+  inline; no `@<file>` surrogate, mirroring Gemini’s pattern).
   Supports model (reviewed IDs in `config/model_catalog.py`, exposed through
-  `CODEX_VALID_MODELS`), effort (via `-c model_reasoning_effort=`), sandbox (read-only /
-  workspace-write / danger-full-access), approval_policy (untrusted / on-failure /
-  on-request / never), permission_mode (bypassPermissions maps to
+  `CODEX_VALID_MODELS`), effort (via `-c model_reasoning_effort=`), sandbox
+  (`read-only`, `workspace-write`, `danger-full-access`), approval_policy (`untrusted`,
+  `on-failure`, `on-request`, `never`), permission_mode (`bypassPermissions` maps to
   `--dangerously-bypass-approvals-and-sandbox`; the other three map to explicit sandbox
-  \+ approval pairs; the adapter never emits `--full-auto`), tools (WebSearch/WebFetch →
-  `--search`; Bash/Read/Write/Edit/Grep/Glob satisfied by sandbox; unknown tools
-  log.debug-dropped), append_system_prompt (inlined above the prompt body),
-  working_directory (`-C <dir>` in exec-flag group), and config_overrides (raw
-  `-c key=value` passthrough with JSON-encoded values).
-  Grammar-aware flag placement is load-bearing: `-a/--ask-for-approval` and `--search`
-  are top-level-only and must precede `exec` or codex rejects them with
-  `unexpected argument`. Two auth modes.
+  and approval pairs; the adapter never emits `--full-auto`), tools (`WebSearch` and
+  `WebFetch` map to `--search`; `Bash`, `Read`, `Write`, `Edit`, `Grep`, and `Glob` are
+  satisfied by the sandbox; unknown tools are debug-logged and dropped),
+  `append_system_prompt` (inlined above the prompt body), `working_directory`
+  (`-C <dir>` in the exec-flag group), and `config_overrides` (raw `-c key=value`
+  passthrough with JSON-encoded values).
+  Grammar-aware flag placement is load-bearing: `-a`/`--ask-for-approval` and `--search`
+  are top-level-only and must precede `exec` or Codex rejects them with
+  `unexpected argument`. Three auth modes.
   Codex 0.177.4 uses, in order, `CODEX_API_KEY`, then `CODEX_ACCESS_TOKEN`, then the
   stored login; `codex exec` never reads `OPENAI_API_KEY`:
   1. ChatGPT-plan OAuth blob at `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`)
      with top-level `auth_mode: "chatgpt"` (Vehicle B; subscription-billed,
      free-per-request). Headless push requires `cli_auth_credentials_store = "file"` on
-     the seeding laptop (see `research-2026-04-23-codex-cli-auth.md` §F10).
+     the seeding laptop.
   2. `OPENAI_API_KEY` (Vehicle A; pay-per-token; primary path for laptops, CI, and GCP
      Batch workers). The adapter passes it to Codex as `CODEX_API_KEY` only when nothing
      else can log in: `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` are unset or blank, the
@@ -2244,35 +2408,39 @@ Registered adapters (in `ADAPTER_REGISTRY`):
      `METAPROC_GCP_SECRET_CODEX_CREDS` → `CODEX_CREDS_JSON` as a Batch container-side
      hydration binding; the adapter’s `bootstrap(home)` materializes
      `{home}/.codex/auth.json` (mode 0600, parent 0700), pops the env var to prevent
-     child-process leaks, and rejects `apikey` blobs (API-key auth should arrive as
+     child-process leaks, and rejects `apikey` blobs (API-key auth arrives as
      `OPENAI_API_KEY` directly).
-     Event parsing uses the flat top-level `type` envelope codex-cli has emitted from
-     0.124.0 through the pinned 0.177.4: terminal events are `turn.completed` (success;
-     carries `usage` inline: `input_tokens`, `cached_input_tokens`, `output_tokens`,
-     and, where the release reports it, `cache_write_input_tokens`) and `turn.failed`
-     (failure; `error.message`). Intermediate `error` events are codex-internal
-     reconnect retries and not terminal.
-     Log compaction strips `item.started` / `item.updated` / intermediate `error`; keeps
-     `item.completed` (agent_message / reasoning / command_execution / file_change /
-     mcp_tool_call / web_search / todo_list) and both terminal events.
-- `gemini-cli` -- invokes `gemini` in headless mode with the durable audit prompt
-  streamed through stdin.
+     Event parsing uses the flat top-level `type` envelope Codex CLI emits: terminal
+     events are `turn.completed` (success; carries `usage` inline: `input_tokens`,
+     `cached_input_tokens`, `output_tokens`, and, where reported,
+     `cache_write_input_tokens`) and `turn.failed` (failure; `error.message`).
+     Intermediate `error` events are Codex-internal reconnect retries and not terminal.
+     Log compaction strips `item.started`, `item.updated`, and known reconnect-noise
+     `error` events while keeping `item.completed` (`agent_message`, `reasoning`,
+     `command_execution`, `file_change`, `mcp_tool_call`, `web_search`, `todo_list`) and
+     both terminal events.
+- **`gemini-cli`** (pinned `0.73.0`): Invokes `gemini` in headless mode with the durable
+  audit prompt streamed through stdin.
   The prompt path is not exposed to the model, so workspace ignore rules cannot block
   prompt delivery. The default native settings also set `respectGitIgnore: false`, so the
   agent’s own file tools can read ignored files anywhere in the workspace, not only
   declared runtime inputs; operators should treat the workspace, including files such as
   `.env`, as readable by a Gemini step.
-  Supports model, permission-mode (yolo), output-format, sandbox.
+  Supports model, permission-mode (`yolo`), output-format, and sandbox.
   Injects system prompt and native settings (thinking config, agent overrides) via temp
   files and env vars. Auth via `GEMINI_API_KEY`, Vertex AI, or OAuth.
-- `pi-cli` -- invokes `pi -p @<prompt> --no-session`. Supports `--provider` (anthropic,
-  openai, google, vertex, azure, bedrock, plus custom providers), `--model`
-  (cross-provider roster), `--thinking`, `--tools`, `--verbose`. Auth via
-  `~/.pi/agent/auth.json` (from `pi /login`), provider-specific env vars, custom
-  provider config in `~/.pi/agent/models.json` (supports shell commands for dynamic
-  token minting), or injected `api_key` from the harness (for vertex-maas per-batch
-  token injection). Event parsing extracts usage from `agent_end` events; log compaction
-  strips streaming noise while preserving thinking chains.
+- **`pi-cli`** (pinned `1.12.0`): Invokes `pi --mode json -p @<prompt>`, passing
+  `--no-session` by default (omitted when `no_session_persistence: false`) and
+  `--no-mcp` for tool isolation.
+  Supports `--provider` (`anthropic`, `openai`, `google`, `google-vertex`, `deepseek`,
+  `moonshot`, `vertex-maas`, plus Pi’s built-in `azure` and `amazon-bedrock`), `--model`
+  (cross-provider roster), `--thinking`, `--tools`, `--append-system-prompt`, and
+  `--verbose`. Auth via `~/.pi/agent/auth.json` (from `pi /login`), provider-specific
+  env vars, custom provider config in `~/.pi/agent/models.json` (supports shell commands
+  for dynamic token minting), or injected `api_key` from the harness (for `vertex-maas`
+  per-batch token injection via `METAPROC_PI_API_KEY`). Event parsing extracts usage
+  from `agent_end` events; log compaction strips streaming noise while preserving
+  thinking chains.
 
 Authoritative step success must still be defined by:
 
@@ -2282,7 +2450,7 @@ Authoritative step success must still be defined by:
 
 Not by conversational state in a parent agent.
 
-### Pi CLI adapter: multi-provider model dispatch
+#### Pi CLI Adapter: Multi-Provider Model Dispatch
 
 The Pi adapter enables running the same process spec against models from multiple
 providers without changing process definitions.
@@ -2294,50 +2462,54 @@ packaged `pi-models.default.json`. The authoritative list is
 `known_model_ids("pi-cli")`, which combines the reviewed Pi built-in IDs in
 `src/metaproc/config/model_catalog.py` with the packaged catalog:
 
-- **Anthropic**: fable, opus, sonnet, haiku, and full IDs such as claude-opus-5-6,
-  claude-sonnet-5-6, claude-fable-5-2, and claude-opus-5-5
-- **OpenAI**: built-in gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-sol,
-  gpt-6.1-terra, gpt-6-astra, and gpt-5.5 (with packaged context-window and post-promo
-  `gpt-5.6-sol` cost overrides)
-- **Google (`google-vertex`)**: built-in gemini-4-argon, gemini-4-carbon,
-  gemini-4-hydrogen, gemini-4-neon, gemini-3.8-flash, gemini-3.7-flash,
-  gemini-3.6-flash, gemini-3.5-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite,
-  gemini-3-flash-preview, and gemini-3.1-pro-preview, plus the packaged gemini-helium.
-  Gemini 3.6 Flash and Gemini 3.7 Flash shut down on Vertex on 2027-01-28 (Vertex
-  restricted 3.6 Flash access for new and inactive projects on 2026-11-19).
+- **Anthropic:** `fable`, `opus`, `sonnet`, `haiku`, and full IDs such as
+  `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-fable-5-2`, `claude-opus-5-5`,
+  `claude-sonnet-5-5`, and `claude-haiku-5-5`.
+- **OpenAI:** Built-in `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`,
+  `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`,
+  `gpt-5.6-terra`, `gpt-5.6-luna`, and `gpt-5.5` (with packaged context-window and
+  post-promo `gpt-5.6-sol` cost overrides).
+- **Google (`google-vertex`):** Built-in `gemini-4-argon`, `gemini-4-carbon`,
+  `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.7-flash`,
+  `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`,
+  `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, `gemini-3.1-pro-preview`, and
+  `gemini-3.1-pro-preview-customtools`, plus the packaged `gemini-helium`. Gemini 3.6
+  Flash and Gemini 3.7 Flash shut down on Vertex on 2027-01-28 (Vertex restricted 3.6
+  Flash access for new and inactive projects on 2026-11-19).
   [Gemini 3.6 Flash availability](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-6-flash).
-- **DeepSeek**: deepseek-flash (`DeepSeek-V4.1-Flash-1214`), deepseek-v4-pro
-- **Moonshot** (packaged custom provider): kimi-k3.2-flash, kimi-k3.1-pro,
-  kimi-k3.1-pro-highspeed, kimi-k3
-- **Vertex AI MaaS** (packaged custom provider): zai-org/glm-5.2-maas,
-  deepseek-ai/deepseek-v4.1-flash-maas, deepseek-ai/deepseek-v4.1-flash-1017-maas
+- **DeepSeek:** `deepseek-flash` (`DeepSeek-V4.1-Flash-1214`) and `deepseek-v4-pro`.
+- **Moonshot (packaged custom provider):** `kimi-k3.2-flash`, `kimi-k3.1-pro`,
+  `kimi-k3.1-pro-highspeed`, and `kimi-k3`.
+- **Vertex AI MaaS (packaged custom provider):** `zai-org/glm-5.2-maas`,
+  `deepseek-ai/deepseek-v4.1-flash-maas`, and
+  `deepseek-ai/deepseek-v4.1-flash-1017-maas`.
 
 Accepted providers are the entries of the registry in `src/metaproc/config/providers.py`
-(anthropic, the default, plus openai, google, google-vertex, deepseek, moonshot, and
-vertex-maas) and Pi’s built-in azure and amazon-bedrock.
-A custom provider defined in `~/.pi/agent/models.json` can serve any OpenAI-compatible
-endpoint once it has a registry entry.
+(`anthropic`, the default, plus `openai`, `google`, `google-vertex`, `deepseek`,
+`moonshot`, and `vertex-maas`) and Pi’s built-in `azure` and `amazon-bedrock`. A custom
+provider defined in `~/.pi/agent/models.json` can serve any OpenAI-compatible endpoint
+once it has a registry entry.
 
-#### Vertex AI MaaS custom provider
+##### Vertex AI MaaS Custom Provider
 
 **Design rationale (authoritative mechanism in
-[arch-cloud-execution.md §3.12](arch-cloud-execution.md) and
-[arch-authentication.md](arch-authentication.md), UC-5 / UC-6):** third-party models in
-Vertex AI Model Garden (GLM-5.2, DeepSeek V4.1 Flash) expose an OpenAI-compatible
-endpoint that Pi connects to via a custom `vertex-maas` provider in `models.json`. The
-packaged `apiKey` is a shell command that prints the token Metaproc supplies; Metaproc
-injects a fresh `google.auth` access token per batch (**not per item**) and Pi sends it
-as `Authorization: Bearer <token>`. This is why the framework treats `vertex`-prefixed
+[arch-cloud-execution.md](arch-cloud-execution.md) and
+[arch-authentication.md](arch-authentication.md)):** Third-party models in Vertex AI
+Model Garden (GLM-5.2, DeepSeek V4.1 Flash) expose an OpenAI-compatible endpoint that Pi
+connects to via a custom `vertex-maas` provider in `models.json`. The packaged `apiKey`
+is a shell command that prints the token Metaproc supplies; Metaproc injects a fresh
+`google.auth` access token per batch (**not per item**) and Pi sends it as
+`Authorization: Bearer <token>`. This is why the framework treats `vertex`-prefixed
 providers specially in the adapter: it resolves the token once via `resolve_gcp_token()`
 and writes it into each item’s `runtime_config`, instead of leaving the operator to
 refresh tokens manually.
 Failure raises an exception; there is no degraded fallback path.
 
-This indirection is what makes the multi-model backtest work without per-model operator
+This indirection is what makes multi-model evaluation work without per-model operator
 setup: the same process spec runs with different adapter config overrides at invocation
 time.
 
-## 13. QA and Validation
+## QA and Validation
 
 QA is a **domain concern**, not a framework feature.
 Metaproc provides the execution substrate, including handler invocation, `.state/`
@@ -2407,10 +2579,8 @@ Scalar code steps run once.
 Pool status counts some failure classes, but `invalid_output` remains a single bucket
 and run-level step summaries do not retain item failure classes.
 
-`on_invalid: fail_run` is recognized as a permanent item failure, but execution paths do
-not yet propagate it as a run-wide abort.
-It has the same effect as `fail` today; it must not be used as a guarantee that sibling
-work will stop.
+`on_invalid: fail_run` fails the item permanently, just as `fail` does, and does not
+stop sibling work (`requires_run_abort` exposes the declaration).
 
 ### Cause Preservation at Aggregation Boundaries
 
@@ -2437,7 +2607,7 @@ An absent optional value may be omitted.
 A populated cause must survive as detail, a classified count, or a usable reference; an
 undeclared model field must not silently discard it.
 
-**The run-level step record.** A failed step recovers its durable task causes before
+**The run-level step record:** A failed step recovers its durable task causes before
 writing `process-status.yaml` and `step_fail`. Scalar tasks retain the recorded error
 regardless of adapter or step mode; scalar composites retain their child step errors.
 Mapped tasks summarize the current `run-plan.yaml` item roster, count distinct recorded
@@ -2477,7 +2647,7 @@ the field have an empty mapping and require their step events or task records fo
 detail. A missing error or roster is explicitly reported as unavailable rather than
 inferred from a numeric exit code or omitted as an empty successful result.
 
-**The typed event reader.** `RunPoolEvent` includes lifecycle, quota-pause,
+**The typed event reader:** `RunPoolEvent` includes lifecycle, quota-pause,
 quota-backoff, pressure, and health-sample events.
 The pressure and concurrency models retain the controller ceilings, effective target,
 and bottleneck written to the log.
@@ -2487,7 +2657,7 @@ or field must update the typed contract and its writer-to-reader tests together.
 Health samples live in the separate `health.jsonl` stream; including their type does not
 merge the two files.
 
-**Admission.** `host_slot_acquired` is written after a RunPool slot is taken.
+**Admission:** `host_slot_acquired` is written after a RunPool slot is taken.
 Both the RunPool and scalar launch paths write `host_admission_denied` once on the first
 unsuccessful slot scan, with `reason: no_available_slot` and `decision: wait`. A
 terminal refusal records the actual `timeout` or `unavailable` reason, exception
@@ -2505,12 +2675,12 @@ The governor records `consecutive_normal` and `consecutive_elevated` on each
 capacity change. `concurrency_adjust` is emitted only when capacity changes.
 Zero counters are recorded; absent historical measurements remain optional.
 
-### 13.1 Plugin System
+### Plugin System
 
 The plugin system separates generic framework concerns from domain-specific logic.
 Domains register their types and conventions through a protocol-based registry.
 
-### 13.1.1 Plugin Protocol
+#### Plugin Protocol
 
 ```python
 class MetaprocPlugin(Protocol):
@@ -2518,41 +2688,64 @@ class MetaprocPlugin(Protocol):
     def register(self, registry: PluginRegistry) -> None: ...
 ```
 
-The registry supports registering:
+`PluginRegistry` (in `src/metaproc/plugins/protocol.py`) exposes 13 registration hooks:
 
-- **Schemas** -- Pydantic models by schema token
-- **Envelopes** -- Pydantic models by document type (e.g., `prediction:`, `items:`)
-- **Schema-to-envelope mappings** -- which envelope wraps which schema
-- **Terminal statuses** -- for progress tracking (e.g., `completed`, `cached`)
-- **Process rules** -- validation rules for process specs
-- **Compare defaults** -- fields and envelope keys for cross-variant comparison
+- **`register_softschema(binding)`:** Register a SoftSchema `Contract` (model, contract
+  ID, envelope key, profile, and status).
+- **`register_envelope(doc_type, model)`:** Register a Pydantic model by document
+  envelope key (for example, `prediction:` or `items:`).
+- **`register_terminal_statuses(statuses)`:** Register additional terminal progress
+  statuses alongside `completed` and `cached`.
+- **`register_process_rule(rule)`:** Register a custom `ProcessRule` validator for
+  process specs.
+- **`register_compare_defaults(fields, envelope_key)`:** Register default fields and
+  envelope keys for cross-variant `compare-matrix` reports.
+- **`register_viz_decorator(predicate, decorate)`:** Register a visual node decorator
+  that adds badges, icons, accents, or tooltips during `VizModel` rendering.
+- **`register_adapter_config_transform(transform)`:** Register a per-step adapter
+  configuration transform applied during planning.
+- **`register_execution_env_transform(transform)`:** Register an execution environment
+  transform applied before subprocess launch.
+- **`register_resource_event_source(source)`:** Register a consumer-owned
+  `ResourceEventSource` for discovering and extracting typed `ResourceEvent` records.
+- **`register_tool_profile_source(source)`:** Register a consumer-owned
+  `ToolProfileSource` for aggregating external tool-wrapper logs into `ToolRunProfile`
+  summaries.
+- **`register_bootstrap_env(defaults)`:** Register default environment variables for
+  container bootstrap.
+- **`register_shell_command_classifier(classifier)`:** Register a custom classifier for
+  shell commands in trace extraction.
+- **`register_quality_directives(directives)`:** Register step-scoped quality directives
+  evaluated by trace quality views.
 
 The registry does not carry process-embedded form metadata hooks.
-Packet manifests, template directories, and other domain dependencies are ordinary
-declared files, not plugin-side conventions.
+Template directories and other domain dependencies are ordinary declared files, not
+plugin-side conventions.
 
-### 13.1.2 Discovery
+#### Discovery
 
 Two-phase plugin discovery:
 
-1. **Standard entry points**:
-   `importlib.metadata.entry_points(group="metaproc.plugins")` for installed packages
-2. **Workspace fallback**: walks up from CWD to find the workspace root
+1. **Standard entry points:**
+   `importlib.metadata.entry_points(group="metaproc.plugins")` for installed packages.
+2. **Workspace fallback:** Walks up from CWD to find the workspace root
    (`pyproject.toml` with `[tool.uv.workspace]`), scans all workspace members for
-   `metaproc.plugins` entry points, loads them via `importlib.import_module`
+   `metaproc.plugins` entry points, and loads them via `importlib.import_module`.
 
 The workspace fallback ensures plugins work when running `uv run --project metaproc`
 without `--all-packages`.
 
-### 13.1.3 Example Plugin Registration
+#### Example Plugin Registration
 
 The fictitious downstream plugin (`example_plugin.metaproc_plugin`) registers:
 
-- Envelope types from its document model registry
-- Schema models from its schema registry
-- Schema-to-envelope mappings for its document set
-- Terminal progress statuses
-- Compare-matrix defaults (direction, move_pct, position_type, allocation)
+- SoftSchema `Contract` bindings via `register_softschema`
+- Envelope models via `register_envelope`
+- Terminal progress statuses via `register_terminal_statuses`
+- Compare-matrix defaults (direction, move_pct, position_type, allocation) via
+  `register_compare_defaults`
+- Any consumer-specific tool-profile or resource-event sources via
+  `register_tool_profile_source` and `register_resource_event_source`
 
 Entry point declaration in `pyproject.toml`:
 
@@ -2561,77 +2754,71 @@ Entry point declaration in `pyproject.toml`:
 example = "example_plugin.metaproc_plugin:plugin"
 ```
 
-## 14. Robustness Subsystems
+## Robustness Subsystems
 
-These subsystems were added to handle the realities of running hundreds of agent
-subprocesses against external APIs.
-They are all harness-owned -- agents never interact with them directly.
+These subsystems handle the realities of running hundreds of agent subprocesses against
+external APIs. They are all harness-owned; agents never interact with them directly.
 
-### 14.1 Retry System
+### Retry System
 
 The retry system classifies subprocess failures as **retryable (transient)** or
 **permanent** and automatically retries transient failures with exponential backoff.
 
 #### Error Classification (Retry Verdict)
 
-A subprocess is opaque -- its exit code is always 1 for failures -- so for anything it
+A subprocess is opaque—its exit code is always 1 for failures—so for anything it
 reports, the error string from `status.yaml` is the only signal there is.
-`classify_error()` reads it, and owns rules 1-3 and 5 below.
+`classify_error()` reads it and owns rules 1–3 and 5 below.
 Rule 4 is the exception: an output failing its contract is refused by the framework
-itself, which therefore holds a structured record and does not have to read its own
-prose back. `classify_output_failures()` owns that one.
+itself, which holds a structured record (`OutputFailure`) and does not parse its own
+prose back; `classify_output_failures()` owns rule 4.
 
 1. **Permanent patterns** (checked first): `enospc`, `enomem`, `quota`,
-   `permission denied`, `billing`, `credits`, exit code 137/143, `cancelled` -- always
-   `FAIL`. A per-minute quota refusal (`tpm quota`, `rpm quota`, `tokens per minute`,
+   `permission denied`, `billing`, `credits`, `monthly usage limit`, `monthly limit`,
+   `out of extra usage`, `out of usage`, `exit code 137`, `exit code 143`, `cancelled`,
+   `unexpected status 401`, `missing bearer`, `unexpected status 400`,
+   `unexpected status 403`, and `unexpected status 404` always produce `FAIL`. A
+   per-minute quota refusal (`tpm quota`, `rpm quota`, `tokens per minute`,
    `requests per minute`, `per_minute` or camel-case `PerMinute`, `no spare capacity`,
    `RetryableQuotaError`) is exempt from `quota` alone and produces `RETRY`, unless it
-   also names a daily (including camel-case `PerDay`), monthly, billing, or credit
-   limit.
-2. **Transient patterns**: `timeout`, `rate limit`, `429`, `truncated_headers`,
-   `gcloud auth`, `unavailable`, `503`/`502`, `econnrefused`/`econnreset`, `connection`,
-   `log_runaway` -- produce `RETRY`.
-3. **Bare “exit code N”** -- default to `RETRY` (most are transient API errors).
-4. **Output validation failure** -- decided from the structured failure record, not from
-   the error string. `missing`, `empty`, and `unreadable` are `RETRY`, because another
-   attempt may produce what this one did not; `structural` and `semantic` are `FAIL`,
-   because a document the contract refuses will be refused again identically.
+   also names a daily (including camel-case `PerDay`), monthly, billing, credit, or
+   `TerminalQuotaError` limit.
+2. **Transient patterns:** `timeout`, `stalled`, `rate limit`, `too many requests`,
+   `429`, `truncated_headers`, `gcloud auth`, `unavailable`, `500`,
+   `internal server error`, `api_error`, `503`, `502`, `504`, `deadline exceeded`,
+   `deadline_exceeded`, `econnrefused`, `econnreset`, `connection`, and `log_runaway`
+   produce `RETRY`.
+3. **Bare “exit code N”:** Defaults to `RETRY` (most are transient API errors).
+4. **Output validation failure:** Decided from the structured `OutputFailureKind` record
+   by `classify_output_failures()`, not from the error string (a legacy substring check
+   remains in `classify_error()` only for pre-structured status records).
+   `missing`, `empty`, and `unreadable` (plus framework repeat invariants
+   `repeat.fresh_output` and `repeat.until`) produce `RETRY`, because another attempt
+   may produce what this one did not; `structural` and `semantic` produce `FAIL`,
+   because a document the contract refuses will be refused identically.
    An output’s `on_invalid` overrides its own failures.
-5. **Default** -- `FAIL`.
-
-Rule 4 was previously a substring test over the formatted error, looking for `schema`,
-`envelope`, or `mismatch`. Because the sentence contains the artifact’s filename, the
-test read the filename too, and two outputs missing for the same transient reason drew
-opposite verdicts:
-
-```text
-output validation failed: schema-manifest.md: file not found                    -> FAIL
-output validation failed: source-snapshot.md: file not found                    -> RETRY
-```
-
-The rule now reads `OutputFailureKind`, which validation already knew and used to
-discard. `classify_error` keeps the substring path for status records written before
-structured failures were stored; nothing new should reach for it.
+5. **Default:** `FAIL`.
 
 #### Failure Classification (Failure Reason)
 
 Separately from the retry verdict, `classify_failure()` categorizes the *reason* for
-failure into a `FailureClass` enum for observability and aggregation:
+failure into a seven-member `FailureClass` enum for observability and aggregation:
 
 | FailureClass | Patterns |
 | --- | --- |
-| `QUOTA_EXHAUSTED` | quota, monthly usage limit, out of usage (checked first) |
-| `RATE_LIMITED` | rate limit, 429, too many requests |
-| `TIMEOUT` | timeout, stalled, log_runaway |
-| `SERVER_ERROR` | 503, 502, connection errors |
-| `INVALID_OUTPUT` | output validation failed |
-| `CRASH` | bare exit codes |
+| `QUOTA_EXHAUSTED` | `monthly usage limit`, `monthly limit`, `quota`, `out of extra usage`, `out of usage` (checked first) |
+| `RATE_LIMITED` | `rate limit`, `too many requests`, `429` |
+| `TIMEOUT` | `timeout`, `stalled`, `deadline exceeded`, `deadline_exceeded`, `log_runaway` |
+| `SERVER_ERROR` | `unavailable`, `500`, `internal server error`, `api_error`, `503`, `502`, `504`, `econnrefused`, `econnreset`, `connection`, `truncated_headers`, `gcloud auth` |
+| `INVALID_OUTPUT` | `output validation failed` |
+| `CRASH` | bare `exit code ` or `command exit code ` |
 | `UNKNOWN` | default |
 
-Failure classes are recorded per-item and aggregated into `FailureCounts` in the
-`RunPoolStatus` model.
-`FailureCounts` tracks `rate_limited`, `server_error`, `timeout`, `invalid_output`,
-`crash`, and `unknown` counts -- one counter per `FailureClass` value.
+Failure classes are recorded per item in `status.yaml` and `TaskAttemptRecord`. In
+`RunPoolStatus`, `FailureCounts` aggregates six counters (`rate_limited`,
+`server_error`, `timeout`, `invalid_output`, `crash`, and `unknown`); `QUOTA_EXHAUSTED`
+is tracked through per-item records and `ControllerStatus.quota_hold_remaining_s` rather
+than a separate `FailureCounts` field.
 This surfaces in `pool status` and in NFS error detail extraction for cloud workers.
 
 #### Retry Policy
@@ -2682,18 +2869,21 @@ A step that must fail fast opts out per output
 
 #### Log Error Extraction
 
-`extract_log_error` reads the last 30 lines of a subprocess JSONL log, looking for
-structured `agent_end` events with `errorMessage`, then for raw non-JSON stderr lines.
-This enriches the status error string, which feeds back into `classify_error`.
+`extract_log_error` reads the last 30 lines of a subprocess JSONL log in priority order:
+structured terminal failure events (Pi `agent_end` `errorMessage`, Codex `turn.failed`
+`error.message`, or `status: "error"` records), then non-success terminal `result`
+records (as emitted by Gemini CLI), and finally trailing non-JSON stderr lines written
+after the last structured record (so startup banners are never mistaken for failure
+causes). The extracted summary enriches the status error string fed to `classify_error`.
 
 #### Integration
 
 The retry scheduler is orchestrator-owned in `run_parallel._run_agent_pool`. Three
-structures replace the original batch-level retry loop:
+structures coordinate scheduling:
 
-1. **`not_started`** (deque): first-pass items awaiting their initial submission.
-2. **`active`** (dict[Future, shared]): items currently running in the pool.
-3. **`retry_heap`** (min-heap keyed by `ready_at`): failed items awaiting backoff.
+1. **`not_started`** (`deque`): First-pass items awaiting their initial submission.
+2. **`active`** (`dict[Future, shared]`): Items currently running in the pool.
+3. **`retry_heap`** (min-heap keyed by `ready_at`): Failed items awaiting backoff.
 
 When a pool slot opens, `_fill_pool` prioritises retry-due items over untouched
 first-pass items; retries interleave with the first pass rather than waiting for an
@@ -2711,103 +2901,110 @@ zero-backoff retries start within the same second.
 The loop condition `while not_started or active or retry_heap` guarantees liveness:
 items in backoff are never lost even when `active` is temporarily empty.
 `asyncio.wait(FIRST_COMPLETED)` drives completion-order processing, with timeout derived
-from the earliest retry_heap entry to wake up promptly for due retries.
+from the earliest `retry_heap` entry to wake up promptly for due retries.
 
 Non-fan-out agent steps run the same content-failure loop inline in
-`run_process._execute_agent_step`: declared outputs are repaired, conformed and
-validated after each attempt (§14.6), `classify_output_failures` reads the structured
-failure record against the output’s `on_invalid`, and retryable verdicts re-run the step
-under the `INVALID_OUTPUT` cap with the same correction section used by fan-out retries,
-recording `attempt: N` in the step’s status.
-Nonzero exits and subprocess timeouts use the same classification, backoff, credential
-checks, and `max_retries` budget as fan-out failures.
+`run_process._execute_agent_step`: declared outputs are repaired, conformed, and
+validated after each attempt
+([Agent-Artifact Repair Passes](#agent-artifact-repair-passes)),
+`classify_output_failures` reads the structured failure record against the output’s
+`on_invalid`, and retryable verdicts re-run the step under the `INVALID_OUTPUT` cap with
+the same correction section used by fan-out retries, recording `attempt: N` in the
+step’s status. Nonzero exits and subprocess timeouts use the same classification,
+backoff, credential checks, and `max_retries` budget as fan-out failures.
 The log tail is folded into nonzero-exit errors; timed-out attempts retain the timeout
 cause and a retryable disposition even when the budget is exhausted.
 A timeout is never accepted as a successful shutdown based on the agent’s success claim
 or existing outputs.
 Write-boundary violations stay terminal on this path.
 
-The pool exposes `record_retry_scheduled` / `record_retry_consumed` methods that
+The pool exposes `record_retry_scheduled` and `record_retry_consumed` methods that
 maintain a `pending_retries` counter in `runpool-status.yaml`. Observability consumers
-(`scan_run_status`, `wait_for_completion`, `metaproc pool status`) use this counter plus
+(`scan_run_status`, `wait_for_completion`, `metaproc pool status`) use this counter and
 `is_pool_alive` to determine whether a run is still active.
 
-### 14.2 Log Compaction
+### Log Compaction
 
-Log compaction strips redundant streaming events from CLI JSONL log files while
-preserving all information needed for debugging, cost tracking, and the browser.
+Log compaction (`logutil/compaction.py`) strips redundant streaming events from CLI
+JSONL log files while preserving all information needed for debugging, cost tracking,
+and the browser.
 
 #### When It Runs
 
-- **Automatically** after each subprocess exits in `run_parallel` (best-effort via
-  `_try_compact_log` -- never fails the run).
-- **On log runaway kill** -- compacted immediately after the process is killed.
-- **Manually** via the `compact-logs` CLI command (single file or recursive directory).
+- **Automatically:** After each subprocess exits via `try_compact_log()` (best-effort;
+  never fails the run), which compacts streaming noise and then runs `gzip_text_path`
+  when the sealed file meets the compression threshold.
+- **Manually:** Via the `compact-logs` CLI command (single file or recursive directory).
+
+Recursive sweeps (`compact_logs_path` and `_walk_jsonl_files`) skip `.logs/native/` so
+externally owned CLI session transcripts are never modified.
 
 #### Adapter-Aware Compaction
 
-**Pi CLI** (the primary case): drops `message_update`, `message_start`,
-`tool_execution_update`, `turn_start`, `turn_end` events.
-Keeps `session`, `agent_start`, `agent_end`, `message_end`, `tool_execution_start/end`,
-`auto_retry_start/end`, and anything unrecognized (safe default).
-
-**Thinking preservation**: the last `message_update` before each `message_end` is
-buffered. If that update carries thinking content but the `message_end` does not
-(DeepSeek/GLM style), a synthetic `message_final` event is emitted.
-For models whose `message_end` already carries thinking, no `message_final` is emitted
-(avoids duplication).
-
-**Claude and Gemini**: currently pass-through (no compaction needed).
+- **Pi CLI** (`_compact_pi`): Drops `message_update`, `message_start`,
+  `tool_execution_update`, `turn_start`, and `turn_end` events.
+  Keeps `session`, `agent_start`, `agent_end`, `message_end`, `tool_execution_start`,
+  `tool_execution_end`, `auto_retry_start`, `auto_retry_end`, and anything unrecognized
+  (safe default). For **thinking preservation**, the last `message_update` before each
+  `message_end` is buffered; if that update carries thinking content and `message_end`
+  does not (DeepSeek and GLM style), a synthetic `message_final` event is emitted.
+  Models whose `message_end` already carries thinking emit no duplicate `message_final`.
+- **Codex CLI** (`_compact_codex`): Drops `item.started`, `item.updated`, and known
+  reconnect-noise `error` events.
+  Keeps `thread.started`, `turn.started`, `item.completed`, `turn.completed`, and
+  `turn.failed`.
+- **Claude and Gemini:** Pass-through (no events dropped).
 
 #### File Safety
 
-Uses atomic write with backup.
-Original backed up as `.bak`; removed unless `--keep-original`.
+Uses atomic write with backup (`atomic_output_file` with `.bak` suffix).
+The backup is removed on success unless `--keep-original` is passed.
 
 #### Idempotency
 
 A compaction header (`{"type": "compaction", "version": 1, ...}`) is prepended.
-Files already starting with this header are detected as already-compact and skipped.
+Files already starting with this header, as well as already-compressed `.jsonl.gz` and
+`.jsonl.zst` files, are detected as already compact and skipped.
 
 #### `CompactionResult`
 
-Reports: path, adapter, original/compacted size and line counts, `already_compact` flag,
-plus computed `lines_removed`, `bytes_saved`, `reduction_pct`.
+Reports `path`, `adapter`, original and compacted size and line counts, and
+`already_compact`, plus computed `lines_removed`, `bytes_saved`, and `reduction_pct`.
 
-### 14.3 Memory Pressure Monitoring
+### Memory Pressure Monitoring
 
 Cross-platform memory pressure measurement with no external dependencies.
-Provides a normalized `MemoryPressure` reading used to gate batch launches.
+Provides a normalized `MemoryPressure` reading used to gate launches.
 
 #### Pressure Levels
 
 | Level | Available Memory | Concurrency Action |
 | --- | --- | --- |
 | `NORMAL` | >25% | ramp concurrency up |
-| `ELEVATED` | 15-25% | hold current concurrency |
-| `HIGH` | 8-15% | reduce |
+| `ELEVATED` | 15–25% | hold current concurrency |
+| `HIGH` | 8–15% | reduce |
 | `CRITICAL` | <8% | do not launch new work |
 
 The thresholds sit lower than intuition suggests, deliberately.
-A workstation running a browser and an editor idles around 30-50% available, and
+A workstation running a browser and an editor idles around 30–50% available, and
 treating that as cause for caution would hold concurrency down during normal operation.
 `_classify_available` in `osutils/memory_pressure.py` is the source of truth.
 
 #### Platform Backends
 
-- **macOS**: budgets from `vm_stat` reclaimable pages, free plus inactive plus
-  purgeable, over `hw.memsize`, using the page size `vm_stat` reports.
+- **macOS:** Budgets from `vm_stat` reclaimable pages (free, inactive, and purgeable)
+  over `hw.memsize`, using the page size `vm_stat` reports.
   `kern.memorystatus_level` is read alongside it and carried as `alarm_pct`, never as
-  the budget: it counts active pages, so it runs roughly 2x the reclaimable figure.
+  the budget: it counts active pages, so it runs roughly 2× the reclaimable figure.
   Swap comes from `vm.swapusage`. See
   [memory-accounting-reference.md](https://github.com/jlevy/metaproc/blob/main/docs/memory-accounting-reference.md).
-- **Linux**: computes `MemAvailable / MemTotal` from `/proc/meminfo`. Optionally refines
-  using PSI (Pressure Stall Information) from `/proc/pressure/memory` -- if
+- **Linux:** Computes `MemAvailable / MemTotal` from `/proc/meminfo`. Optionally refines
+  using PSI (Pressure Stall Information) from `/proc/pressure/memory`: if
   `psi_some_avg10 > 5`, the PSI-derived percentage replaces the meminfo estimate when
   lower.
-- **Unsupported platforms**: `measure()` raises `UnsupportedTelemetryPlatformError`. A
-  pool that cannot read memory is not a pool that should guess at a safe-looking number
-  and launch anyway.
+- **Unsupported platforms:** `measure()` raises `UnsupportedTelemetryPlatformError`. A
+  pool that cannot read memory does not guess at a safe-looking number and launch
+  anyway.
 
 #### Integration
 
@@ -2822,46 +3019,69 @@ The level is the only thing that crosses that boundary.
 from a wrong budget is not corrected by later sampling.
 See [arch-runpool.md](arch-runpool.md) for the policy table and the ramp factors.
 
-### 14.4 Pre-Flight Checks
+### Pre-Flight Checks
 
-Validates system prerequisites before launching batch work.
-Returns a list of `(passed: bool, message: str)` tuples.
+`engine/preflight.py` validates system and cloud prerequisites before launching work.
+Each check returns a `(passed: bool, message: str)` tuple.
 
 #### Checks
 
-- **Disk space**: requires at least 5 GB free (via `shutil.disk_usage`). Always runs.
-- **GCP auth**: resolves a GCP access token via `google.auth` (`resolve_gcp_token`).
-  Only runs when the adapter is `pi-cli` with a vertex provider (`needs_gcp=True`).
+- **Local disk space (`check_disk_space`):** Requires at least 5.0 GB free by default
+  via `shutil.disk_usage` (overridable via `METAPROC_PREFLIGHT_MIN_DISK_GB`).
+  `check_disk_space_for_batch` sizes the required budget for multi-lane, multi-item
+  batches (`n_lanes × n_items × per_item_mb + headroom_gb`).
+- **GCP access token (`check_gcloud_auth`):** Resolves a GCP access token via
+  `google.auth` (`resolve_gcp_token`). Included by
+  `run_preflight(*, needs_gcloud: bool = False)` when `needs_gcloud=True` (for example,
+  `pi-cli` with a Vertex provider).
+- **Cloud dispatch checks (`run_cloud_preflight`):** Validates `METAPROC_GCP_PROJECT`,
+  configured service account, `METAPROC_GCP_CONTAINER_IMAGE`, machine type, integer
+  dispatch resource knobs (boot disk, max duration, CPU, memory), Application Default
+  Credentials (`check_adc`), Filestore server config (`check_filestore_config`), and the
+  `gcloud` CLI. Remote VMs also have `check_filestore_mount` to confirm the NFS mount is
+  present and writable.
+- **Non-fatal cloud warnings (`run_cloud_preflight_warnings`):** Checks whether the
+  tracked Git branch has local Metaproc source edits ahead of `origin/main` without
+  `METAPROC_WHEEL_GCS` set, warning before Batch dispatch runs the image-baked wheel.
 
 #### Integration
 
-Called from `run_parallel` before the first batch (skipped in dry-run).
-Failures abort the run with `CLIError`.
+`run_preflight()` is called from `run_parallel` before launching items (skipped in
+dry-run); `run_cloud_preflight()` and `run_cloud_preflight_warnings()` run before
+`--cloud` Batch submission.
+Failing hard checks abort launch with `CLIError`.
 
-### 14.5 SSE Streaming Anomaly Detection
+### Log Size Guardrails
 
-Detects a known Vertex SSE streaming bug where redundant streaming events inflate log
-files to extreme sizes (normal ~2 KB per output token; anomaly inflates to ~12 MB per
-token, a 6000x ratio).
+Runaway agent logs (for example, from an SSE streaming anomaly that emits redundant
+delta payloads) are guarded by two complementary mechanisms.
 
-#### Detection
+#### Live Enforcement in RunPool
 
-- `LOG_RUNAWAY_SIZE_FLOOR = 100 MB` -- files below this are not checked.
-- `LOG_RUNAWAY_BYTES_PER_TOKEN = 500 KB/token` -- threshold for anomaly.
-- `check_log_runaway(log_path)` reads the file, counts cumulative output tokens from
-  `message_end` events, computes bytes-per-token ratio.
-  Returns `None` if below floor or no completed messages.
+Each managed process can specify `max_log_bytes` on its `ProcessConfig`. On every
+monitor tick, `RunPool._monitor_loop` inspects the active log size via `check_log_limit`
+(`runpool/monitor.py`). When `log_size > max_log_bytes`, the pool terminates the process
+group with `kill_reason = "log_limit"` so runaway output cannot exhaust host or
+Filestore disk space.
 
-#### Response
+#### Standalone Streaming-Anomaly Inspection
 
-When a runaway is detected during the poll loop in `run_parallel`:
+`logutil/compaction.py` also provides `check_log_runaway(log_path)` as a standalone
+log-inspection helper for diagnosing streaming anomalies (where normal Pi CLI logs emit
+roughly 2 KB per output token, while a streaming anomaly can inflate logs to megabytes
+per token). It checks two thresholds:
 
-1. Kill the subprocess via `SIGTERM` to its process group.
-2. Mark as failed with the `log_runaway` error string.
-3. Compact the log immediately.
-4. The retry classifier treats `log_runaway` as transient, so it retries.
+- `LOG_RUNAWAY_SIZE_FLOOR = 100 MB` (files below this return `None`)
+- `LOG_RUNAWAY_BYTES_PER_TOKEN = 500 KB/token` (ratios above this flag
+  `is_runaway=True`)
 
-### 14.6 Agent-Artifact Repair Passes
+`check_log_runaway` counts cumulative output tokens across `message_end` events and
+returns a `LogRunawayCheck` (or `None` when below the size floor or before any message
+completes). It is safe to call on an actively appended log; `run_parallel` does not poll
+it automatically during execution (live enforcement relies on `RunPool`’s
+`max_log_bytes` limit).
+
+### Agent-Artifact Repair Passes
 
 Two passes run over a freshly emitted agent artifact, in order, before its declared
 outputs are validated.
@@ -2870,18 +3090,13 @@ document is YAML at all, conform asks whether it says the types its contract nam
 
 Both are scoped to **agent-authored outputs only**, which is two call sites and no
 others: `run_parallel._handle_success`, where the agent fan-out lands a successful item,
-and `run_process._execute_agent_step`. Neither runs on a code branch -- not
+and `run_process._execute_agent_step`. Neither runs on a code branch—not
 `run_process._execute_code_step`, and not `run_parallel`’s own `mode: code` batch loop.
 A code handler builds its artifact from typed values through a real writer, so a
 document that will not parse there is a bug in the handler, wrong for every item rather
 than for this one, and repairing it would launder a serializer defect into a clean run.
-
-The scoping is asserted rather than described, by `TestWhichExecutorsRewriteAgentOutput`
-in `tests/test_yaml_repair.py`, from three angles: a `mode: code` fan-out run whose
-handler emits unparsable frontmatter must leave the document byte-identical and fail the
-item; neither executor’s code branch may call either pass, read positionally off the
-parse tree so the helper spelling does not matter; and neither executor may stop calling
-the two helpers on its agent path, or reach past them to `repair_frontmatter_file`.
+Any `mode: code` handler emitting unparsable frontmatter leaves the file byte-identical
+and fails the item.
 
 Both resolve a declared output path through the shared
 `validation.resolve_output_fpath`, so every pass over an output names the same file.
@@ -2890,26 +3105,25 @@ Both rewriting passes read and write plain text, so neither follows validation�
 compressed sibling, and a compressed artifact is validated without being repaired or
 conformed.
 
-#### Pass 1: YAML frontmatter auto-repair
+#### Pass 1: YAML Frontmatter Auto-Repair
 
-Addresses a specific LLM output failure mode: unquoted colons in YAML values (e.g.,
-`detail: Strong beat (Note: actually Q1 not Q2)`) that YAML parsers interpret as nested
-mappings.
+Addresses a specific LLM output failure mode: unquoted colons in YAML values (for
+example, `detail: Strong beat (Note: actually Q1 not Q2)`) that YAML parsers interpret
+as nested mappings.
 
 `repair_frontmatter_file(path)`:
 
 1. Extract frontmatter between `---` markers.
 2. Try `_ruamel_safe_load`. If it succeeds, return (no repair needed).
-   The pre-check deliberately uses the downstream validator’s parser: a document that
-   passes PyYAML can still fail `ruamel.yaml`, and when the two disagreed the operator
-   saw “Repaired YAML” followed by `invalid_outputs`.
+   The pre-check uses the downstream validator’s parser so `ruamel.yaml` and the repair
+   check never disagree.
 3. Scan each line for `key: value` patterns where the value contains unquoted `: `.
 4. Wrap problematic values in double quotes (escaping internal quotes).
 5. Verify the repaired YAML actually parses.
    If not, skip (no write).
 6. Write back the repaired content.
 
-#### Pass 2: contract-directed scalar conform
+#### Pass 2: Contract-Directed Scalar Conform
 
 Addresses the failure mode a parseable document still has: a YAML plain scalar carries
 no type marker, so a brand genuinely named `1850` arrives as an integer and fails a
@@ -2919,16 +3133,15 @@ An agent writing frontmatter by hand has no serializer in the path to quote it.
 `conform_declared_outputs(item_dir, outputs, variables=..., registry=...)`, in
 `engine/schema_conform.py`, borrows both halves rather than reimplementing either:
 
-1. **The contract’s own model says what is wrong.** The payload is validated with the
-   same pydantic model that will judge it seconds later, and the only errors acted on
-   are `string_type` -- pydantic’s way of saying a string belongs here and something
-   else arrived. Unions that already accept the value, explicit nulls, missing fields,
-   shape mismatches and genuinely wrong values are reported under other error types and
-   pass through untouched.
-   No second opinion about the schema is kept here to drift from the first, and shapes a
-   hand-rolled schema walker would miss -- `dict[str, X]`, tuples, optional unions --
-   come free.
-2. **The document’s own serializer says how to write it.** The frontmatter is loaded
+1. **The contract’s own model says what is wrong:** The payload is validated with the
+   same Pydantic model that will judge it seconds later, and the only errors acted on
+   are `string_type`—Pydantic’s way of saying a string belongs here and something else
+   arrived. Unions that already accept the value, explicit nulls, missing fields, shape
+   mismatches, and genuinely wrong values are reported under other error types and pass
+   through untouched. No second opinion about the schema is kept here to drift from the
+   first, and shapes a hand-rolled schema walker would miss—`dict[str, X]`, tuples,
+   optional unions—come free.
+2. **The document’s own serializer says how to write it:** The frontmatter is loaded
    round-trip, each offending scalar is replaced by its own source text as a string, and
    the document is written back through the same `new_yaml` serializer everything else
    writes with. The emitter decides quoting; handing it `"1850"` is what makes it write
@@ -2936,57 +3149,54 @@ An agent writing frontmatter by hand has no serializer in the path to quote it.
 
 One direction only: a scalar becomes a string where the contract asks for one, and
 nothing else changes.
-Round-trip mode preserves comments, key order, quoting style, anchors, line endings and
+Round-trip mode preserves comments, key order, quoting style, anchors, line endings, and
 the notation of every scalar the pass does not touch, so a one-scalar correction is a
 one-line diff on a published artifact.
-Two notations are not recoverable from the round-trip value and are recorded as tests: a
-boolean’s spelling and an integer’s leading `+`.
+Two notations are not recoverable from the round-trip value: a boolean’s spelling and an
+integer’s leading `+`.
 
 A related normalization runs at *read* time rather than write time:
-`validation.normalize_for_structural_pass` converts dates, decimals and UUIDs to their
+`validation.normalize_for_structural_pass` converts dates, decimals, and UUIDs to their
 serialized form so validation judges the document the schema describes.
 That makes a run fair; the conform pass writes the correction to disk so the published
-artifact is right for readers who do not run metaproc’s normalizer.
+artifact is right for readers who do not run Metaproc’s normalizer.
 
-### 14.7 Tool-use Observability
+### Tool-Use Observability
 
 Per-call telemetry for the tool-calling surface: which tools a variant invoked, how many
 calls failed with which signature, whether provider-native web search was enabled, and
 how many provider rate-limit events blocked the workflow.
-Consumed by `write_usage_report` (§15) and by the scaling-validation final report.
+Consumed by `write_usage_report` ([Usage and Cost Tracking](#usage-and-cost-tracking)).
 
-**Terminology.** *Native web search* is the provider-neutral term for a model invoking
-its built-in web-retrieval path outside the arena-wrapped tool surface: Vertex Gemini
-grounding, Anthropic `web_search_*`, OpenAI `web_search_preview`, etc.
+**Terminology:** *Native web search* is the provider-neutral term for a model invoking
+its built-in web-retrieval path outside a consumer-wrapped tool surface: Vertex Gemini
+grounding, Anthropic `web_search_*`, OpenAI `web_search_preview`, and similar paths.
 *Grounding* is Vertex’s name for its specific path (and the `groundingMetadata` response
 field); reserve it for Vertex-specific references.
-See the [§14.7 Tool-Use Observability](#147-tool-use-observability) for the full
-terminology note.
 
-#### Data-source triad
+#### Data Sources
 
-Three independent sources feed the aggregation:
+Two complementary log layers feed tool-use telemetry:
 
-1. **Tool wrapper invocation logs** (one file per item-event at
-   `<phase_dir>/<variant>/<event>/.logs/tools/arena/invocations.jsonl`). Written by the
-   downstream tool wrapper; Metaproc only reads it.
-   Starts with a config-stub line (`type: config`, `mode`, `backtest_date`,
-   `native_web_search`) and continues with one line per tool invocation: `tool_name`,
-   `tier`, `exit_code`, `duration_s`, `error`.
-2. **pi-cli JSONL logs** at `<phase_dir>/<variant>/.logs/*.jsonl`. The same logs
-   consumed by §14.2 Log Compaction.
-   The tool-use parser pulls `tool_execution_start` / `tool_execution_end` and
-   `rate_limit_event` records.
-3. **The `native_web_search` flag on the arena config stub.** Partial-closure signal for
-   the native web-search activity visibility gap; see the partial-closure invariant
-   below.
+1. **Plugin-registered tool-wrapper logs:** Downstream tool wrappers write per-tool
+   invocation logs under `.logs/tools/<tool-name>/invocations.jsonl` (typically starting
+   with a config-stub line carrying mode, cutoff date, and `native_web_search` settings,
+   followed by per-invocation rows).
+   A consumer plugin registers a `ToolProfileSource` via
+   `PluginRegistry.register_tool_profile_source(source)` (`matches(path)` and
+   `aggregate(paths, variant_fn=...)`); `write_usage_report` dispatches matching files
+   to registered sources to build per-variant `ToolRunProfile` summaries.
+2. **Adapter JSONL logs:** Session logs under `.logs/tasks/.../*.jsonl` (the same logs
+   consumed by [Log Compaction](#log-compaction)) emit `tool_execution_start`,
+   `tool_execution_end`, and `rate_limit_event` records, capturing model-issued tool
+   calls and provider rate-limit blocks.
 
-Pi-cli and tool wrapper logs cover different layers: pi-cli sees every tool call the
-model issued (including the model’s internal retry loops); arena logs see the
-wrapper-side outcome of each call (exit code, wall time).
-Both feed the same per-variant profile; neither alone is sufficient.
+Adapter logs and wrapper logs cover different layers: adapter logs capture every tool
+call the model issued (including internal retry loops) and provider rate-limit events,
+while plugin wrapper logs capture wrapper-side outcomes (exit code, wall time, config
+stubs). Both feed the same usage report.
 
-#### Aggregation contract
+#### Aggregation Contract
 
 Three Pydantic models in `src/metaproc/models/usage.py` encode the contract:
 
@@ -3000,105 +3210,108 @@ Invariant (caller-maintained): within every `ToolCallStats`,
 `calls == ok + sum(failures.values())`. Models do not validate the invariant so that
 aggregators can build up stats incrementally.
 
-#### Failure-kind taxonomy
+#### Failure-Kind Taxonomy
 
 `src/metaproc/logutil/tool_failures.py` defines `FailureKind`, a nine-member `StrEnum`:
 
-- `ok`: call succeeded.
-- `malformed_args`: adapter-side plumbing bug (bad JSON, invalid arg, unrecognized
+- **`ok`:** Call succeeded.
+- **`malformed_args`:** Adapter-side plumbing bug (bad JSON, invalid arg, unrecognized
   argument).
-- `tool_timeout`: tool deadline exceeded.
-- `tool_error`: tool-side failure (the generic bucket).
-- `help_invocation`: adapter hallucinated a deprecated or non-existent tool name and the
-  wrapper returned a help banner.
-  Distinct from `tool_error` because the remediation is prompt-level, not tool-level.
-- `tool_rejected`: the wrapper refused the call before execution (tier policy or auth
+- **`tool_timeout`:** Tool deadline exceeded.
+- **`tool_error`:** Tool-side failure (generic bucket).
+- **`help_invocation`:** Adapter hallucinated a deprecated or non-existent tool name and
+  the wrapper returned a help banner.
+  Distinct from `tool_error` because remediation is prompt-level rather than tool-level.
+- **`tool_rejected`:** Wrapper refused the call before execution (tier policy or auth
   rejection).
-- `rate_limit_exhausted`: the tool call hit a provider rate-limit that didn’t clear
+- **`rate_limit_exhausted`:** Tool call hit a provider rate limit that did not clear
   within the retry budget.
-- `adapter_dropped_call`: the adapter stripped a `tool_use` block from its response
+- **`adapter_dropped_call`:** Adapter stripped a `tool_use` block from its response
   stream so downstream never saw the invocation.
-  Regression signal from Vertex migration history.
-- `unknown`: shape recognised but no classifier rule matched.
+- **`unknown`:** Shape recognized but no classifier rule matched.
 
-Two dispatchers feed it: `classify_arena_tools_record` (arena invocation rows) and
-`classify_pi_tool_result` (pi-cli tool-use blocks).
-Both fail hard on shape changes instead of silently bucketing as `unknown`.
+`classify_pi_tool_result` classifies `tool_result` blocks from Pi CLI and Claude Code
+streams and raises `ValueError` on unexpected block shapes instead of silently bucketing
+as `unknown`. Consumer plugins classify their own wrapper rows inside their registered
+`ToolProfileSource`.
 
-#### Cutoff-discipline invariant (runbook gap B, closed)
+#### Cutoff-Discipline Invariant
 
 `ToolRunProfile.cutoff_disc_pct = live_mode_configs / total_configs * 100` when
-`total_configs > 0`, else `None`. Measures the share of per-item sessions that defaulted
-to `mode=live`, `backtest_date=null` instead of launching with a valid pinned
-`backtest_date`. Higher values are worse: a session running in live mode can pull
-information published after the analysis event it is supposed to predict; that is
-future-knowledge leakage on the dataset.
-Reported per-variant on every usage report; no one-shot evidence backfill required.
+`total_configs > 0`, else `None`. Measures the share of per-item sessions that ran in
+`mode=live` (`backtest_date=null`) instead of launching with a pinned `backtest_date`.
+Higher values indicate higher leakage risk when evaluating time-bounded workflows.
+Reported per variant on every usage report when plugin tool profiles supply config
+counts.
 
-#### Native web-search partial-closure invariant (runbook gap A, partial)
+#### Native Web-Search Presence Signal
 
 `ToolRunProfile.native_web_search_configs` counts sessions whose config stub carried
-`native_web_search: true`. Presence-only signal: tells operators which variants asked
-for native web search at dispatch time, but does not capture per-turn activity (search
-queries, citations, grounding supports on Vertex).
-Per-turn visibility requires a per-provider activity sidecar.
-Vertex is the current blocker: the vendored pi-mono adapter strips `groundingMetadata`
-before surfacing `AssistantMessage`, so metaproc cannot see it.
-Anthropic `web_search_*` and OpenAI `web_search_preview` would need their own parallel
-sidecars when those providers move into production.
-Tracked in the [§14.7 Tool-Use Observability](#147-tool-use-observability) as the
-remaining open gap.
+`native_web_search: true`. This is a presence-only signal: it shows which variants
+enabled native web search at dispatch time, not per-turn search queries or citations.
+For Vertex via the external Pi CLI (`@earendil-works/pi-coding-agent`), Pi’s provider
+layer does not expose Vertex `groundingMetadata` on `AssistantMessage`, so per-turn
+grounding activity is not present in the Pi JSONL stream.
 
-## 15. Usage and Cost Tracking
+## Usage and Cost Tracking
 
 A dual-view cost tracking system keeps **actual cost** from provider-authoritative
 external events separate from **list cost** estimates reported by agent CLIs or computed
 from vendor rates. Agent turns, step counts, and retries are never treated as provider
 request counts.
 
-### 15.1 Data Model
+### Data Model
 
-**`UsageStats`** (engine-level accumulator): tracks `input_tokens`, `output_tokens`,
-`cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `duration_s`, `tool_calls`,
-`model`, `provider`, plus `cost_is_estimated` flag.
+**`UsageStats`** (`logutil/usage.py`, engine-level accumulator): tracks `input_tokens`,
+`output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`,
+`cost_is_estimated`, `has_token_usage`, `has_cost`, `duration_s`, `tool_calls`,
+`has_tool_calls`, `model`, `provider`, `steps`, and `warnings`, plus computed
+`total_tokens`.
 
-**Token basis.** `output_tokens` targets the tokens charged at the output rate,
+**Token basis:** `output_tokens` targets the tokens charged at the output rate,
 including reasoning, when the source evidence supports that count.
 For partial Gemini records with missing or invalid input or total counts, extraction
 falls back to reported output.
 That fallback is a lower bound with unknown reasoning, so it is not necessarily
 comparable with complete output counts from another adapter.
 Missing counts contribute zero; `UsageStats` does not encode per-bucket completeness.
-§15.3 describes each adapter’s evidence and normalization.
+[Adapter-Specific Extraction](#adapter-specific-extraction) describes each adapter’s
+evidence and normalization.
 
 `input_tokens` is uncached input; cache reads and writes are carried separately in
 `cache_read_tokens` and `cache_write_tokens`, each with its own rate.
 The four available buckets sum to `total_tokens`, the normalized total of the evidence.
 This need not equal a provider’s complete billed total when records are partial.
-Costs reported by agent CLIs or calculated from the table in §15.2 remain list-cost
-estimates, distinct from provider-authoritative billing.
+Costs reported by agent CLIs or calculated from the table in
+[Pricing Table](#pricing-table) remain list-cost estimates, distinct from
+provider-authoritative billing.
 
-**`UsageReport`** (normalized output): Pydantic model with `totals`, `by_variant`,
-`by_model`, `by_provider` -- each a `UsageBucket`. Cost is nested as
+**`UsageReport`** (normalized output, `metaproc:UsageReport/0.2`): Pydantic model with
+`totals`, `by_variant`, `by_model`, `by_provider`, and `by_step`—each a
+`UsageBucket`—plus `warnings`. Cost is nested as
 `CostPair(actual: CostView, list: CostView)`. Tool-use telemetry rides alongside in
 `tool_profiles: dict[str, ToolRunProfile]` and
-`rate_limit_stats: list[ProviderRateLimitStats]`; see §14.7 Tool-use Observability for
-the full contract.
+`rate_limit_stats: list[ProviderRateLimitStats]`; see
+[Tool-Use Observability](#tool-use-observability) for the full contract.
 
-### 15.2 Pricing Table
+### Pricing Table
 
-Loaded from `metaproc/data/pricing.md` (YAML frontmatter).
-Organized as `providers -> models -> actual_price / list_price` with per-1M-token rates
-for input, output, cache_read, cache_write.
+Loaded from `metaproc/data/pricing.md` (YAML frontmatter validated by `PricingConfig` in
+`models/pricing.py`). Top-level fields are `last_updated` and `providers`, organized as
+`providers -> <provider> -> models -> <model>`. Each `ModelPricing` entry carries
+`actual_price` (`PriceRates`: `input_per_1m`, `output_per_1m`, `cache_read_per_1m`,
+`cache_write_per_1m`), optional `list_price`, `cost_source`, `source_url`,
+`list_source_url`, `last_reviewed`, and `notes`.
 
-### 15.3 Adapter-Specific Extraction
+### Adapter-Specific Extraction
 
-Each adapter reaches the §15.1 token basis from a different provider shape.
+Each adapter reaches the [Data Model](#data-model) token basis from a different provider
+shape.
 
-- **Pi CLI**: extracts per-turn usage from `agent_end` events, summing across assistant
+- **Pi CLI:** Extracts per-turn usage from `agent_end` events, summing across assistant
   messages (`input`, `output`, `cacheRead`, `cacheWrite` tokens and estimated
   `cost.total`).
-- **Gemini CLI**: extracts per-model breakdown from `stats.models` or falls back to
+- **Gemini CLI:** Extracts per-model breakdown from `stats.models` or falls back to
   aggregate stats, separating cached input from uncached input.
   Gemini excludes reasoning from the `output_tokens` it reports and the stats block
   carries no reasoning count of its own, so reasoning-inclusive output is recovered as
@@ -3107,28 +3320,28 @@ Each adapter reaches the §15.1 token basis from a different provider shape.
   measured zero input is valid evidence.
   Reported output remains the floor and is the fallback when either measurement is
   unavailable. Reasoning is unknown in that fallback.
-  On metaproc’s complete Gemini fixture the residual is 24,778 against reported output
+  On Metaproc’s complete Gemini fixture the residual is 24,778 against reported output
   of 9,429, so using only the reported field would understate the output-rate estimate.
-- **Claude CLI**: treats nested `modelUsage` as the authoritative whole-attempt usage
+- **Claude CLI:** Treats nested `modelUsage` as the authoritative whole-attempt usage
   when present. Anthropic counts extended-thinking output in the output field it reports,
   so that field is already billed output and is taken as it stands.
-- **Codex CLI**: treats cached input as a subset of total input for pricing.
-  codex-cli rolls reasoning into the `output_tokens` it reports, so that field is
+- **Codex CLI:** Treats cached input as a subset of total input for pricing.
+  Codex CLI rolls reasoning into the `output_tokens` it reports, so that field is
   already billed output and is taken as it stands.
 
-### 15.4 Aggregation and Output
+### Aggregation and Output
 
 `aggregate_usage` performs single-pass accumulation across log files, bucketed by
 variant, model, and provider.
 Uses dual-cost accumulator to track actual and list costs simultaneously.
 
-`write_usage_report` writes `usage.md` with YAML frontmatter (structured data) plus a
-prose summary with markdown tables for provider and model breakdowns.
+`write_usage_report` writes `usage.md` with YAML frontmatter (structured data) and a
+prose summary with Markdown tables for provider and model breakdowns.
 
 CLI: `metaproc write-usage <phase-dir>` scans all `.jsonl` files, parses, aggregates,
 and writes `usage.md`.
 
-### 15.5 Run Resource Ledger and Terminal Reports
+### Run Resource Ledger and Terminal Reports
 
 Run-level operational reporting uses one deterministic pipeline:
 
@@ -3146,14 +3359,14 @@ hierarchy nodes; the shared process log remains an evidence source rather than a
 owner. `resources.json` uses the strict standalone `metaproc:ResourcesDocument/0.1`
 contract and reports hierarchical metrics, exact `(provider, product, meter, unit)`
 quantities, coverage gaps, launch-time budget evaluations, and causal finalization
-state. Strict documents carrying the historical `metaproc.resources/v1` or
-`metaproc.resources/v2` tokens remain readable.
+state. Documents carrying earlier `metaproc.resources/v1` or `metaproc.resources/v2`
+tokens remain readable.
 List cost comes from the CLI’s reported cost or the `data/pricing.md` rate card.
 A token-bearing usage event whose model has no rate card adds its tokens but no list
 cost, so both documents name each such model with its invocation count in
 `unpriced_models`, and a list-cost total beside a nonempty list is a lower bound.
 
-The first `run-process` launch freezes the recursive process/step topology and
+The first `run-process` launch freezes the recursive process and step topology and
 normalized budgets under `.state/run-config.yaml:resources`; resume never rewrites it.
 Budgets are observational and do not refuse or terminate work.
 The terminal finalizer runs before lease release on success, failure, propagated
@@ -3163,8 +3376,8 @@ inactive, using local evidence and the frozen snapshot without provider calls or
 totals.
 
 `resource-usage-summary.md` stores all structured values in the `resource_usage`
-frontmatter envelope and carries the complete SoftSchema contract/schema/envelope/status
-description. Its Markdown body is explanatory only.
+frontmatter envelope and carries the complete SoftSchema contract, schema, envelope, and
+status description. Its Markdown body is explanatory only.
 `metaproc resource-report` and the Metabrowser resource view expose actual cost and list
 estimate separately, along with meters, coverage, budgets, and outcome.
 
@@ -3184,10 +3397,10 @@ or not the resource artifacts beside it also need recovering, and leaves an exis
 alone. `metaproc operations summary` and `metaproc operations rollup` read the same fold
 for finished runs.
 
-## 17. Run Pool and Process Management
+## Run Pool and Process Management
 
-The `run-parallel` command uses an adaptive, asyncio-based process pool
-(`metaproc.runpool`) that replaces the original fixed-batch-size polling loop.
+`run-parallel` and `run-process` use an adaptive, asyncio-based process pool
+(`metaproc.runpool`) for local agent subprocess management.
 
 For the full run pool design, including architecture, adaptive concurrency, per-process
 health monitoring, kill protocol, observability, and CLI commands, see
@@ -3195,78 +3408,84 @@ health monitoring, kill protocol, observability, and CLI commands, see
 
 Key capabilities:
 
-- **Adaptive concurrency**: dynamically grows/shrinks concurrent agent processes based
-  on real-time memory pressure, with hysteresis to prevent oscillation
-- **Per-process health monitoring**: tracks RSS (including child process trees), wall-
-  clock time, log file size, and descendant count; kills runaway processes
-- **Atomic status file**: externalizes pool state to `runpool-status.yaml` for
-  observability and CLI tools
-- **External control**: `metaproc kill` for graceful drain or force-kill via sentinel
-  protocol
-- **Drop-in integration**: `run-parallel` always uses RunPool for process management
+- **Adaptive concurrency:** Dynamically grows and shrinks concurrent agent processes
+  based on real-time memory pressure and provider rate limits, with hysteresis to
+  prevent oscillation.
+- **Per-process health monitoring:** Tracks RSS (including child process trees),
+  wall-clock time, log file size, and descendant count; kills runaway processes.
+- **Atomic status file:** Externalizes pool state to `runpool-status.yaml` for
+  observability and CLI tools.
+- **External control:** `metaproc kill` for graceful drain or force-kill via sentinel
+  protocol.
+- **Drop-in integration:** `run-parallel` always uses RunPool for process management.
 
-## 18. Run Status and Agent Orchestration Primitives
+## Run Status and Agent Orchestration Primitives
 
 The `status` and `wait` commands provide structured run monitoring and orchestration for
 multi-phase workflows.
 
-- **`metaproc status <run-dir>`**: reads `.state/process-status.yaml` and task status
+- **`metaproc status <run-dir>`:** Reads `.state/process-status.yaml` and task status
   files under `.state/tasks/...`, aggregates `ProgressCounts` (completed, running,
-  failed, pending, retrying), computes timing statistics and optionally system metrics
+  failed, pending, retrying), and computes timing statistics and optional system metrics
   (memory pressure, subprocess count).
   Supports text and JSON output.
   The process execution state is distinct from process definition freshness, and scalar
   code-step errors are projected from durable task state into process status and events.
-- **`metaproc status --check <condition>`**: programmatic check mode for agent
-  orchestration: asserts completion state via exit codes (0=passed, 1=failures,
-  2=still-running), replacing ad-hoc `--dry-run | grep` patterns.
-  `--check completed` accepts an inactive run with zero recorded tasks when no terminal
-  process failure is recorded.
+- **`metaproc status --check <condition>`:** Programmatic check mode for agent
+  orchestration: asserts completion state via exit codes (`0` passed, `1` failures, `2`
+  still running). `--check completed` accepts an inactive run with zero recorded tasks
+  when no terminal process failure is recorded.
   It does not prove that expected work or output exists; validate coverage and required
   artifacts as described in the
   [operator reference](metaproc-operator-reference.md#a-green-run-is-not-a-reviewed-run).
-- **`metaproc wait <run-dir>`**: blocks until a run reaches terminal state, then prints
+- **`metaproc wait <run-dir>`:** Blocks until a run reaches terminal state, then prints
   final status. A terminal process failure returns failure even when no fan-out item
-  records exist. Eliminates polling loops in multi-phase playbooks.
+  records exist.
 
-Architecture: core logic in `engine/run_status.py` as a Python API; CLI commands are
-thin wrappers. The `status` command reads `.state/` artifacts (the same ones
+Architecture: core logic lives in `engine/run_status.py` as a Python API; CLI commands
+are thin wrappers. The `status` command reads `.state/` artifacts (the same ones
 `run-parallel` writes), not JSONL logs.
 The `wait` command polls `scan_run_status()` at a configurable interval.
 
-The `runpool` subsystem (section 17) externalizes live process-level details (RSS,
-descendant count, kill reasons) via `runpool-status.yaml`. The two layers complement
-each other: `status` provides item-level progress; `runpool` provides process-level
-health. See [arch-runpool.md](arch-runpool.md) for full run pool design.
+The `runpool` subsystem
+([Run Pool and Process Management](#run-pool-and-process-management)) externalizes live
+process-level details (RSS, descendant count, kill reasons) via `runpool-status.yaml`.
+The two layers complement each other: `status` provides item-level progress; `runpool`
+provides process-level health.
+See [arch-runpool.md](arch-runpool.md) for full run pool design.
 
-## 19. Process Orchestration (`run-process`)
+## Process Orchestration (`run-process`)
 
 `run-process` is the primary user-facing command for executing a process spec.
 It walks the step dependency graph (DAG) in topological order, executing independent
 steps in parallel at each level.
 
-### 19.1 Execution Flow
+### Execution Flow
 
 1. Load `ProcessSpec` from the given `.process.md` file.
 2. Resolve the spec into a `Plan` via `build_plan()` (variable resolution, fan-out
    expansion, adapter config merges).
 3. Validate step references (`--skip`, `--from`, `--only`) against known step IDs.
-4. Compute the run directory, write or validate `.state/run-config.yaml`, acquire
-   `.state/orchestrator-lease.yaml`, and publish the exact root `.state/run-plan.yaml`.
+4. Compute the run directory, write or validate `.state/run-config.yaml` and
+   `.state/input-bindings.yaml`, acquire `.state/orchestrator-lease.yaml`, and publish
+   the exact root `.state/run-plan.yaml`.
 5. Compute the active subgraph: if `--from` is set, use `downstream()` to select the
    target step and its transitive dependents; if `--only` is set, restrict execution to
-   that single step. Otherwise all steps are active.
+   that single step (or nested path with `--only-scope-step`). Otherwise all steps are
+   active.
 6. Compute topological levels via `topo_sort()` restricted to active step IDs.
 7. Walk levels sequentially.
    Within each level, execute all runnable steps in parallel via `asyncio.gather()`.
-8. After each level, check results: for any failed step, compute `downstream()` and mark
-   those steps as `blocked`. If `--continue-on-error` is false, raise immediately on
-   first failure.
+8. After each level, check results: for any failed step, compute `propagate_failure()`
+   (respecting `on_failure: continue` and `require: finished` fan-in edges) and mark
+   affected dependents as `blocked`. `--continue-on-error` defaults to `True`, so
+   independent branches keep executing; pass `--no-continue-on-error` to fail fast on
+   the first step failure.
 9. Write `process-status.yaml` after each level and at completion.
 10. Write structured events to `process-events.jsonl` via `ProcessEventLogger` (see
-    section 9.6).
+    [`process-events.jsonl`](#process-eventsjsonl)).
 
-### 19.2 Step Dispatch
+### Step Dispatch
 
 Each step routes based on its mode:
 
@@ -3274,36 +3493,49 @@ Each step routes based on its mode:
 | --- | --- |
 | `code` | Execute `handler` (Python callable) or `command` (shell subprocess) |
 | `agent` (no fan-out) | Build prompt, launch adapter subprocess, validate outputs |
-| `agent` (with `for_each`) | Fan-out via backend (see 19.3) |
+| `agent` (with `for_each`) | Fan-out via backend (see [Fan-Out Backends](#fan-out-backends)) |
 | `composite` | Resolve `uses`, apply `with`, and recurse in-process under `{run_dir}/{step_id}/`; with `for_each`, create one child scope under `{run_dir}/{step_id}/{item_key}/` |
-| `manual` | Wait for `.state/manual-ack.yaml`, then validate outputs and publish completion |
+| `manual` | Wait for `{run_dir}/.state/tasks/{step_id}/manual-ack.yaml` (or `{run_dir}/.state/tasks/{step_id}/<item_key>/manual-ack.yaml` when mapped), then validate outputs and publish completion |
 
-Code step stdout/stderr is captured to `{run_dir}/.logs/{step_id}_{ts}.log`.
+Code step stdout and stderr are captured to
+`{run_dir}/.logs/tasks/{step_id}/process_<attempt_id>.log` (and
+`{run_dir}/.logs/tasks/{step_id}/<item_key>/process_<attempt_id>.log` for mapped code
+items).
 
-### 19.3 Fan-Out Backends
+### Fan-Out Backends
 
 Fan-out steps dispatch through one of two backends:
 
 | Backend | Flag | Mechanism |
 | --- | --- | --- |
 | `local` | `--backend local` (default) | `RunPool` subprocess pool via `run-parallel` |
-| `gcp-worker` | `--backend gcp-worker --cloud` | Submit the orchestrator, which partitions items across N worker VMs via GCP Batch (section 21) |
+| `gcp-worker` | `--backend gcp-worker --cloud` | Submit the orchestrator, which partitions items across N worker VMs via GCP Batch ([Cloud Execution Infrastructure](#cloud-execution-infrastructure)) |
 
 A local-backend process may itself be the one command submitted through `gcp run`. In
 that single-host cloud placement, `gcp run` owns one Batch task and source bootstrap;
 the nested `run-process` owns the DAG and the root execution context.
-This is the supported cloud placement for mapped composites until they gain a multi-host
-mapping contract.
+This is the supported cloud placement for mapped composites.
 
-Local agent fan-out uses RunPool (section 17) with step-scoped `.state/` and `.logs/`
-directories. One run execution context owns the optional semaphore shared by fan-out
-pools, scalar agent launches, and code work across composite scopes.
-For the initial single-profile topology, it also lazily owns one run-scoped RunPool for
-scalar agent leaves.
-Every scalar leaf reached through mapped child scopes submits a prepared launch to that
-pool, so adaptive pressure response, process-tree supervision, status, and events cover
-the whole run rather than one child at a time.
-Its run-owned executor supervises synchronous handlers, commands, and blocking
+Local agent fan-out uses RunPool
+([Run Pool and Process Management](#run-pool-and-process-management)) with step-scoped
+`.state/` and `.logs/` directories.
+One `RunExecutionContext` owns the optional semaphore shared by fan-out pools, scalar
+agent launches, and code work across composite scopes, and lazily owns one run-scoped
+`RunPool` through `RunPoolOwner`. Every scalar agent leaf reached through root or mapped
+child scopes submits a prepared launch to that pool, so adaptive pressure response,
+process-tree supervision, status, and events cover the whole run rather than one child
+at a time.
+
+`RunPoolOwner` supports multiple execution profiles sharing the run-owned pool as
+distinct status lanes: the first agent leaf sizes the pool from its execution profile’s
+`RunPoolResources` (`max_concurrency`, `host_max_concurrency`,
+`estimated_process_rss_bytes`, and `initial_memory_budget_fraction`), and each later
+profile joins as another registered lane when its resolved `RunPoolResources` match.
+If any sizing field differs between profiles, `RunPoolOwner` raises `CLIError` naming
+the differences, because the pool sizes its startup concurrency, ceiling, and host-slot
+limit once with no per-lane resource accounting.
+
+The context’s run-owned executor supervises synchronous handlers, commands, and blocking
 credential operations off the event loop.
 That executor defaults to 32 workers and grows to an explicit higher
 `--max-concurrency`, so executor capacity cannot silently reduce the authored run
@@ -3312,7 +3544,7 @@ started work before the orchestrator releases its run lease.
 A cancelled executor call is drained before its leaf slot is released; if credential
 acquisition returns a late lease, teardown completes first.
 
-Scalar agent launches reuse `LocalBackend` process-group lifecycle through the small
+Scalar agent launches reuse `LocalBackend` process-group lifecycle through the
 `launch_and_supervise` helper.
 Cancellation during launch drains any late handle.
 Completion, cancellation, and timeout all close the full process group, escalate
@@ -3323,118 +3555,127 @@ A code command owns its descendants only for the duration of the step; it
 must not daemonize intentional background work because any remaining group member is
 terminated when the command leader exits.
 Cleanup failure is logged and does not replace an already-observed exit-zero result.
-These paths do not add a second adaptive controller.
 The run context supplies the hard leaf ceiling, host admission supplies cross-run
 capacity, and the single run-owned RunPool adapts local scalar-agent concurrency.
-Command-backed code work retains its existing supervised executor path; moving it into
-RunPool requires separate contract evidence.
-A second execution profile in the same run is rejected by this first slice.
 
 **Note on backend abstraction:** `local` is a registered `LaunchBackend` implementation
-(section 21.8) in the backend registry (`runpool/registry.py`). `gcp-worker` is
-different -- it is a multi-VM dispatch mode handled directly in `run-process` via
-`dispatch_to_workers()`, not a `LaunchBackend`. It partitions items across N worker VMs,
-each of which runs `run-parallel --backend local` internally.
+in the backend registry (`runpool/registry.py`; see
+[arch-cloud-execution.md](arch-cloud-execution.md)). `gcp-worker` is different—it is a
+multi-VM dispatch mode handled directly in `run-process` via `dispatch_to_workers()`,
+not a `LaunchBackend`. It partitions items across N worker VMs, each of which runs
+`run-parallel --backend local` internally.
 The bare `--backend gcp-worker` form is accepted only inside the Batch orchestrator
 container and is rejected on an operator host.
-If a second cloud provider were added, a new worker dispatch implementation would
-register alongside `gcp-worker` in the `run-process` dispatch logic.
 
-`backend` and `placement` are different concepts.
-A backend controls subprocess execution inside one environment; placement controls where
-the orchestrator and its worker pool execute.
-The future public CLI therefore uses `--orchestrator` and `--worker`, while the internal
-`LaunchBackend` registry remains available to each selected environment.
-The first placement implementation uses one run-wide worker placement and resource
-profile; per-step worker-pool overrides are an additive extension.
-
-### 19.4 CLI Flags
+### CLI Flags
 
 | Flag | Purpose |
 | --- | --- |
 | `--var KEY=VALUE` | Parameter bindings (repeatable) |
-| `--backend` | Fan-out backend: `local`, or `gcp-worker` with `--cloud` outside Batch |
-| `--only <step>` | Run only this single step |
 | `--from <step>` | Start from this step (ancestors must be completed) |
+| `--only <step>` | Run only this single step (no downstream) |
+| `--only-scope-step <path>` | Within `--only STEP`, select a nested scope path and descendants (repeatable) |
+| `--scope-through-target` | With `--only-scope-step`, run the target and prerequisites, omitting downstream steps |
 | `--skip <step>` | Skip specific steps (repeatable) |
-| `--force` | Re-run steps even if already completed |
-| `--continue-on-error` | Continue executing independent branches on failure |
 | `--dry-run` | Show execution plan without running |
-| `--cloud` | Submit orchestrator to GCP Batch (section 21) |
+| `--backend` | Fan-out backend: `local` (default), or `gcp-worker` with `--cloud` outside Batch |
+| `--max-concurrency` | Local run-wide executable-leaf limit across fan-out pools, scalar steps, and composite scopes; per-worker ceiling for `gcp-worker` |
+| `--initial-concurrency` | Starting concurrency for fan-out RunPools (defaults to auto-estimation) |
 | `--num-workers` | Number of worker VMs for `gcp-worker` backend |
 | `--machine-type` | GCP machine type for workers |
-| `--spot / --no-spot` | Use Spot VMs for workers (default: spot) |
-| `--max-concurrency` | Local run-wide executable-leaf limit across fan-out pools, scalar steps, and composite scopes; per-worker ceiling for `gcp-worker` |
-| `--variant` | Override adapter variant |
+| `--spot / --no-spot` | Use Spot VMs for workers (default: `--spot`) |
+| `--variant` | Override adapter/variant for steps |
+| `--artifact-namespace` | Artifact namespace for output grouping (defaults to `--variant`) |
+| `--variant-file` / `--profile-file` | Additional execution-profile registry file (repeatable) |
+| `--step-variant STEP=PROFILE` | Execution-profile override for one non-composite top-level step (repeatable; recorded in `run-config.yaml`) |
 | `--adapter-config KEY=VALUE` | Adapter config overrides (repeatable) |
-| `--orchestrator-machine-type` | GCP machine type for orchestrator VM (with `--cloud`) |
-| `--max-duration` | Max runtime for orchestrator job (e.g., `8h`, `2h30m`, `3600s`) |
+| `--force` | Re-run steps even if already completed |
+| `--continue-on-error / --no-continue-on-error` | Continue executing independent branches on per-step failure (default: `--continue-on-error`; pass `--no-continue-on-error` to fail fast) |
+| `--continue-on-step-failure` | With `--no-continue-on-error`, keep composite scopes walking their own DAG on sub-step failure while the root fails fast |
+| `--cloud` | Submit orchestrator to GCP Batch ([Cloud Execution Infrastructure](#cloud-execution-infrastructure)) |
+| `--orchestrator-machine-type` | GCP machine type for orchestrator VM with `--cloud` (default: `e2-standard-4`) |
+| `--max-duration` | Max runtime for orchestrator Batch job with `--cloud` (default: `8h`, e.g., `2h30m`, `3600s`) |
+| `--auth-account` | Adapter type to lease pool credentials from (activates auth-pool dispatch) |
+| `--auth-backend` | Pool storage backend: `local` or `gcp-secret-manager` |
+| `--auth-fallback-policy` | Cross-adapter fallback policy: `none` (default), `same-provider`, `cross-provider`, or `both` |
+| `--auth-policy` | Label selection policy: `priority-order`, `round-robin`, or `least-active` |
+| `--auth-include-labels` | Restrict pool selection to listed labels (repeatable; mutually exclusive with `--auth-exclude-labels`) |
+| `--auth-exclude-labels` | Exclude listed labels from pool selection (repeatable) |
+| `--auth-cross-quota-group / --no-auth-cross-quota-group` | Expand 429 cooling across sibling labels sharing a quota group (default: true) |
+| `--auth-preflight-quota-guard` | Pre-fan-out quota gate posture: `off`, `warn` (default), or `refuse` |
+| `--max-spend-usd` | Cumulative cap on measured list cost in USD across the run’s life |
 
-These are the implemented flags.
-The planned replacement resolves `--orchestrator local|gcp` and `--worker colocated|gcp`
-into one immutable execution-topology value before planning or dispatch, then updates
-all callers and maintained documentation atomically.
-No compatibility alias is required unless a released external consumer that cannot
-migrate with Metaproc is identified.
-
-### 19.5 Completion and Resumability
+### Completion and Resumability
 
 `--force` invalidates a step and all its downstream dependents by renaming the relevant
-on-disk `status.yaml` files to `.yaml.stale` (via `_invalidate_downstream()`). This
-covers both the standard step directory and any output-derived item directories.
+on-disk `status.yaml` files to `status.yaml.stale` (via `_invalidate_downstream()`).
+This covers both the standard step directory and any output-derived item directories.
 The run-wide force policy descends into composite scopes, so their child tasks are
 invalidated rather than immediately reused.
 Root `--skip` selectors are not matched against child step IDs.
-Without `--force`, completed steps are detected via task status files under
-`.state/tasks/...` and skipped automatically.
-Fan-out step completion is determined by `_is_fan_out_completed()`: all items must have
-`state == "completed"` in `.state/tasks/{step_id}/{item_key}/status.yaml`. Failed items
-do not make the step reusable; only `completed` counts.
+
+Without `--force`, step completion is checked by `_is_step_completed()`: it reads
+`.state/tasks/{step_id}/status.yaml` first and falls back to
+`.state/process-status.yaml` (which is authoritative for fan-out steps, since they have
+no single step-level `status.yaml`), revalidates declared outputs for non-fan-out steps,
+and checks the step fingerprint against `recorded_step_hash`. For fan-out steps that do
+run or resume, per-item reuse is decided by `discover_items_from_source()` against each
+item’s `.state/tasks/{step_id}/{item_key}/status.yaml` (only `completed` and `cached`
+items with valid outputs are skipped; `failed` items remain actionable).
 
 `--from` and `--only` require that omitted ancestor steps have already completed
 (verified by `_verify_ancestors()`), unless `--force` is set.
 
-### 19.6 Process Status
+### Process Status
 
 `run-process` writes `{run_dir}/.state/process-status.yaml` after each level.
-The file records per-step state (`pending`, `running`, `completed`, `failed`, `skipped`,
-`blocked`) and a derived overall state (`running`, `failed`, `completed`).
+The file records per-step state (`pending`, `running`, `completed`, `failed`,
+`cancelled`, `skipped`, `blocked`) and a derived overall state (`running`, `failed`,
+`cancelled`, `completed`). Task-level `status.yaml` records may also carry `deferred`
+when a retry-later checkpoint is awaiting re-dispatch.
+When a spend cap or dispatch breaker halts a mapped step, the step and process remain
+`failed` (unfinished and resumable) and carry a structured `stopped` (`DispatchStop`)
+entry on the step and in the top-level `stopped` list.
 
-## 20. Dependency Graph (`engine/graph.py`)
+## Dependency Graph (`engine/graph.py`)
 
 The dependency graph module provides pure functions for DAG validation and traversal.
-No IO, no side effects -- it operates on resolved `ResolvedStep` objects after variable
+No IO, no side effects—it operates on resolved `ResolvedStep` objects after variable
 resolution and fan-out discovery.
 
-### 20.1 `needs` Field
+### `needs` Field
 
 Steps declare dependencies via the `needs` field (a list of step IDs).
 The `needs` field is propagated through `build_plan()` and validated by
 `validate_step_graph()`.
 
-### 20.2 Graph Functions
+### Graph Functions
 
 | Function | Signature | Purpose |
 | --- | --- | --- |
-| `validate_step_graph` | `(steps) -> list[str]` | Returns error strings for: duplicate IDs, dangling `needs` references, cycles |
+| `validate_step_graph` | `(steps) -> list[str]` | Returns error strings for duplicate IDs, dangling `needs` references, and cycles |
 | `detect_cycles` | `(steps) -> list[list[str]]` | DFS-based three-color cycle detection; returns list of cycles (each a list of step IDs) |
-| `downstream` | `(steps, root_id) -> list[str]` | BFS traversal returning all transitive dependents of `root_id` (not including `root_id` itself) |
+| `downstream` | `(steps, root_id) -> list[str]` | BFS traversal returning all transitive dependents of `root_id` (excluding `root_id`) |
+| `propagate_failure` | `(steps, failed_step_id) -> list[str]` | Returns transitive dependents of `failed_step_id` that should be blocked, excluding steps with `on_failure: continue` and consumers whose affected direct edges all declare `require: finished` |
 | `topo_sort` | `(steps, step_ids=None) -> list[list[str]]` | Kahn’s algorithm variant returning steps grouped into parallel **levels**; steps within a level have no inter-dependencies and can run concurrently |
+| `item_aligned_chains` | `(steps) -> list[list[str]]` | Returns maximal disjoint linear chains (length ≥ 2) of steps connected by `for_each.align: same_key` over the same resolved fan-out source |
 
 `topo_sort` accepts an optional `step_ids` filter to restrict the sort to a subgraph
 (used by `--only` and `--from`). Dependencies outside the active set are treated as
 already satisfied.
 Each level is sorted alphabetically for deterministic execution order.
 
-### 20.3 Integration
+### Integration
 
 - `build_plan()` calls `validate_step_graph()` on the resolved steps and raises on
   errors.
-- `run-process` calls `topo_sort()` to compute execution levels, then `downstream()` to
-  block dependents on failure and to compute the active subgraph for `--only`/`--from`.
+- `run-process` calls `topo_sort()` to compute execution levels, `item_aligned_chains()`
+  to identify item-scoped code chains, `propagate_failure()` to block dependents on
+  failure while honoring `on_failure: continue` and `require: finished`, and
+  `downstream()` to compute the active subgraph for `--only` and `--from`.
 - `--force` calls `downstream()` to invalidate a step and all its transitive dependents.
 
-## 21. Cloud Execution Infrastructure
+## Cloud Execution Infrastructure
 
 Metaproc runs a process on GCP Batch through
 `metaproc run-process <spec> --backend gcp-worker --cloud`, which submits the process

@@ -113,12 +113,8 @@ consumer. Use `--spot` only when the workflow tolerates preemption.
 The product of workers and per-worker concurrency is the maximum task concurrency,
 subject to runtime resource and provider limits.
 
-The current flags are implementation-facing and will be replaced together by explicit
-`--orchestrator` and `--worker` placement flags.
-Do not use those future names in executable commands yet.
-Local-orchestrator/cloud-worker execution is also planned, but is rejected until it has
-an explicit bidirectional state transport; a laptop path, SSHFS mount, or path alias is
-not that transport.
+Local-orchestrator/cloud-worker execution is not supported; a laptop path, SSHFS mount,
+or path alias is not a valid state transport.
 
 Filestore is scratch state for live execution and restart, not Metaproc’s terminal
 durability contract.
@@ -132,7 +128,7 @@ its own policy.
 Use it for a probe, diagnostic, publication task, or one complete local-backend process
 that must stay on one host.
 Mapped composites require this single-host placement because the `gcp-worker` backend
-does not yet support them.
+does not support them.
 Do not chain multiple `gcp run` calls to recreate process scheduling; the one nested
 `run-process` command owns the DAG.
 
@@ -270,7 +266,7 @@ that never reaches its console wrapper.
 plain console text. A mixed selection of file-console and Cloud Logging jobs uses Cloud
 Logging for the selection.
 
-### Live-copy access
+### Live-Copy Access
 
 The worker service account needs `storage.objects.create` and `storage.objects.delete`
 on its live prefix to replace these objects; Object Creator alone does not allow

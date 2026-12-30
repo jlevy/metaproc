@@ -18,8 +18,9 @@ prompts, handlers, and policies to downstream packages.
 - RunPool concurrency, retry, resource-pressure, credential-pool, and ledger-backed
   resource observability controls
 - Optional GCP Batch dispatch and Secret Manager integration
-- A packaged Metabrowser plugin for process specs, plans, traces, logs, and resource
-  reports
+- A packaged Metabrowser plugin (SDK 0.9) for process specs (Visual DAG, Data Flow
+  lineage, and Execution Timeline overlay), resource reports, structure reports, and
+  `runpool` and `process` logs
 - Self-documenting: bundled manuals via `metaproc help` and a generated portable Agent
   Skill installed by `metaproc skill`
 
@@ -32,7 +33,7 @@ Metaproc requires Python 3.14 or newer and uses [uv](https://docs.astral.sh/uv/)
 exact release without a persistent installation:
 
 ```shell
-uvx metaproc@0.2.1 --help
+uvx metaproc@0.8.0 --help
 ```
 
 For a persistent tool installation:
@@ -161,7 +162,7 @@ Step-by-step procedures for operating Metaproc:
 - **[Metaproc Execution Model](src/metaproc/docs/execution-model-design.md)**
   (`metaproc help execution-contracts`): the durable contracts under task-level
   scheduling and their rationale.
-- **[Model Pricing Reference](src/metaproc/data/pricing.md)**: per-model token and cache
+- **[Model Pricing Reference](src/metaproc/data/pricing.md):** per-model token and cache
   pricing for every provider the framework touches.
 - **[Process Framework Theory](src/metaproc/docs/process-framework-theory.md)**
   (`metaproc help framework`): background theory on the general execution model beneath
@@ -184,11 +185,11 @@ monitoring questions to commands.
 | Family | Representative commands | Purpose |
 | --- | --- | --- |
 | Run | `run-process`, `run-step`, `plan`, `deps`, `validate`, `override`, `kill` | Plan and walk process DAGs, execute or acknowledge single steps, unblock or stop runs |
-| Monitor | `status`, `wait`, `tail`, `pulse`, `stats`, `trace`, `resource-report`, `write-usage` | Run completion, health, logs, timing, cost, and resource reporting |
+| Monitor | `status`, `wait`, `tail`, `pulse`, `stats`, `trace`, `operations`, `resource-report`, `write-usage` | Run completion, health, logs, timing, operations summaries, cost, and resource reporting |
 | Artifacts | `softschema`, `structure-report`, `check-headers`, `compact-logs`, `gzip-text` | Schema inspection and validation, frontmatter checks, log compaction |
-| Credentials | `auth-check`, `auth push | list |
-| Pools | `pool status | events |
-| Cloud | `gcp run | status |
+| Credentials | `auth-check`, `auth` (`push`, `list`, `probe`, `status`, `doctor`, `quota`, `usage`) | Verify adapters and credentials, manage auth pools, probe live connectivity and quota |
+| Pools | `pool` (`status`, `events`, `host-slots`, `health`, `concurrency-timeline`, `rollup`, `override`) | Inspect RunPool status, events, host slots, health telemetry, and concurrency overrides |
+| Cloud | `gcp` (`run`, `status`, `scale`, `logs`, `cancel`, `runs`, `resources`, `filestore`, `cleanup`) | Submit single-task Batch jobs and monitor, scale, inspect, or clean up GCP Batch runs |
 | Self-docs | `help`, `skill`, `env --template` | Bundled manuals, Agent Skill generation, environment template |
 
 For compatible multi-VM fan-out, use
@@ -291,8 +292,10 @@ Repository runbooks, in [`docs/runbooks/`](docs/runbooks/):
 Project records, the material explaining how the project got where it is, live in
 [`docs/project/`](docs/project/README.md): implementation plans under
 [specs](docs/project/specs/), design records, revision histories, and per-document
-backlogs under [design](docs/project/design/), long-form release notes under
-[releases](docs/project/releases/), and the extraction record under
+backlogs under [design](docs/project/design/), evidence and benchmark records under
+[research](docs/project/research/README.md), recurring model-review policy in
+[model-catalog-maintenance](docs/project/model-catalog-maintenance.md), long-form
+release notes under [releases](docs/project/releases/), and the extraction record under
 [provenance](docs/project/provenance/).
 
 ## Compatibility

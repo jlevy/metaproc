@@ -1084,8 +1084,9 @@ def run_parallel(
                     if artifact_dir is not None and effective_outputs:
                         # Neither rewriting pass runs here. This is the mode:code
                         # branch, and repair and conform are both scoped to
-                        # agent-authored output: `metaproc-design.md` §14.6 for
-                        # why, `TestWhichExecutorsRewriteAgentOutput` for the guard.
+                        # agent-authored output: see `metaproc-design.md`
+                        # ("Agent-Artifact Repair Passes") for why and
+                        # `TestWhichExecutorsRewriteAgentOutput` for the guard.
                         output_failures = validate_item_outputs_detailed(
                             artifact_dir, effective_outputs, variables=item_vars
                         )

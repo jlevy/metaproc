@@ -24,7 +24,7 @@ Two rules follow:
   histories, and instructions for maintaining this repository belong in
   [`docs/project/`](docs/project/README.md).
   Where shipped prose dates something, it names a release, not an internal revision.
-- **A relative link in `src/metaproc/docs/` must resolve inside that directory.**
+- **A relative link in `src/metaproc/docs/` must resolve inside `src/metaproc/`.**
   Anything else is dead for a reader of the installed package, even though
   `devtools/check_links.py` resolves it against a checkout.
   `devtools/check_shipped_links.py` enforces this; link outside the package with an

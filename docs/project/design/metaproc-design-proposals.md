@@ -20,7 +20,9 @@ That includes:
   step
 - tool-use operational observability (per-call telemetry, failure-kind taxonomy,
   `cutoff_disc_pct`, partial native web-search closure via `native_web_search_configs`)
-  landed in `arch-metaproc-core.md §14.7` under the original design
+  landed in
+  [metaproc-design.md](../../../src/metaproc/docs/metaproc-design.md#tool-use-observability)
+  under the original design
 
 ## Categories
 
@@ -33,7 +35,12 @@ That includes:
 
 ## P1. `reduce` CLI Command
 
-**Category:** execution **Modifies:** sections 8.3, 11.4, 20 in `metaproc-design.md`
+**Category:** execution **Modifies:**
+[Command Semantics](../../../src/metaproc/docs/metaproc-design.md#command-semantics),
+[Fan-Out Lifecycle](../../../src/metaproc/docs/metaproc-design.md#fan-out-lifecycle),
+and
+[Dependency Graph](../../../src/metaproc/docs/metaproc-design.md#dependency-graph-enginegraphpy)
+in `metaproc-design.md`
 
 `needs` is now propagated and enforced by `run-process`, but there is still no command
 that says “start from this completed map step and run its downstream aggregations.”
@@ -80,7 +87,8 @@ Why it is still deferred:
 
 ## P3. Prepare / Map-Items Fan-Out Model
 
-**Category:** authored, future **Relates to:** section 6.7 (`for_each`)
+**Category:** authored, future **Relates to:**
+[`for_each`](../../../src/metaproc/docs/metaproc-design.md#for_each)
 
 The current `for_each` model is production-worthy and now cleaner than it was earlier in
 rev2. But the harness still owns roster parsing and item-context extraction.
@@ -101,12 +109,15 @@ Why it remains future work:
 
 ## P4. Workspace / Mutation Workflows Promotion
 
-**Category:** authored, future **Relates to:** section 16 (Optional workspace/state
-surface)
+**Category:** authored, future **Relates to:**
+[Optional Workspace/State Surface](backlog/metaproc-design-backlog.md#optional-workspacestate-surface-future)
+in `backlog/metaproc-design-backlog.md`
 
 Metaproc’s mainline use today is still file-artifact production, not code mutation
 inside isolated workspaces.
-The design doc keeps workspace semantics as an optional future surface.
+Workspace semantics were moved from `metaproc-design.md` into
+[`backlog/metaproc-design-backlog.md`](backlog/metaproc-design-backlog.md) as an
+optional future surface.
 
 Proposal:
 
@@ -124,7 +135,8 @@ Why it remains future work:
 
 ## P5. Subagent Adapter (In-Process Step Execution)
 
-**Category:** execution, future **Relates to:** section 12 (Adapter contract)
+**Category:** execution, future **Relates to:**
+[Adapter Contract](../../../src/metaproc/docs/metaproc-design.md#adapter-contract)
 
 All current adapters are subprocess adapters.
 That preserves strong harness boundaries, but it can be heavyweight for very small
@@ -146,7 +158,11 @@ Open questions:
 
 ## P6. Declarative Run Source
 
-**Category:** authored, future **Relates to:** sections 6, 11 in `metaproc-design.md`
+**Category:** authored, future **Relates to:**
+[Authored Process Model](../../../src/metaproc/docs/metaproc-design.md#authored-process-model)
+and
+[Fan-Out and Items Files](../../../src/metaproc/docs/metaproc-design.md#fan-out-and-items-files)
+in `metaproc-design.md`
 
 The operational problem from early rev2 is mostly gone: production mine runs no longer
 require a manual roster-prep command because `setup-roster` is now an ordinary in-DAG
@@ -173,8 +189,8 @@ Why it is still future work:
 **Category:** authored, future **Relates to:** the Type A and Type C optimization loops
 in `metaproc-concepts.md` §5
 
-The concepts doc names three composition primitives over runs — sweep, ensemble,
-experiment — that mechanize the Type A and Type C optimization loops.
+The concepts doc names three composition primitives over runs—sweep, ensemble,
+experiment—that mechanize the Type A and Type C optimization loops.
 None are first-class harness primitives today.
 The pattern exists in domain code (see “Grounding example” below); the proposal is to
 promote it to the framework once it has recurred enough across domains to earn the
@@ -213,16 +229,16 @@ These two design constraints are load-bearing for the primitives once they exist
   axes. Anything below that (one-off reruns) is a debugging convenience, not a research
   primitive.
 - **Experiment surface is defined like a dataset.** Sweep axes, item sets, output
-  tables, cross-tabs, and validation metrics are declared up front — the same discipline
-  a data scientist brings to an experiment.
+  tables, cross-tabs, and validation metrics are declared up front—the same discipline a
+  data scientist brings to an experiment.
 
 ### Grounding example: example_plugin experiment process
 
 A downstream `example_plugin/process/experiment/` tree is a working domain
 implementation of this pattern, manually orchestrated:
 
-- The **manifest** (`experiments/{name}/manifest.md`) is the experiment entity —
-  hypothesis, arms, run IDs, dates, metrics, conclusion.
+- The **manifest** (`experiments/{name}/manifest.md`) is the experiment
+  entity—hypothesis, arms, run IDs, dates, metrics, conclusion.
   A downstream `experiment.template.md` defines the manifest shape.
 - **Arms** are sweep variants.
   Each arm has a `variant` metaparameter (model or prompt version) and a list of
@@ -235,7 +251,7 @@ implementation of this pattern, manually orchestrated:
 What promoting this to a framework primitive would mean:
 
 - A declared `*.experiment.md` shape that the harness understands.
-- Harness-managed sweep dispatch — one CLI invocation launches all arms.
+- Harness-managed sweep dispatch—one CLI invocation launches all arms.
 - Reuse-key awareness so re-running an arm with identical metaparameters short-circuits.
 - Aggregation primitives that emit the declared output tables.
 
@@ -250,10 +266,10 @@ Why it remains future work:
 
 ## P8. Mode Selects an Invoker, Not an Execution Path
 
-**Category:** execution, partially implemented **Relates to:** section 6.3 (step modes),
-section 11 (`for_each`),
-[process-framework-theory.md](../../../src/metaproc/docs/process-framework-theory.md) §
-Core Objects
+**Category:** execution, partially implemented **Relates to:**
+[Step Modes](../../../src/metaproc/docs/metaproc-design.md#step-modes),
+[Fan-Out and Items Files](../../../src/metaproc/docs/metaproc-design.md#fan-out-and-items-files),
+[process-framework-theory.md](../../../src/metaproc/docs/process-framework-theory.md#core-objects)
 
 `_execute_step` forks on all four modes and each branch owns its own execution path, so
 a capability exists wherever someone implemented it rather than wherever it applies.

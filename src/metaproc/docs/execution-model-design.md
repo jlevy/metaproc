@@ -1,3 +1,7 @@
+---
+title: Metaproc Execution Model
+description: Durable contracts beneath task-level scheduling—dependency clauses, expansion closure, attempt fencing, input policies, admission, and outcomes—and their rationale.
+---
 # Metaproc Execution Model
 
 > **This document owns the *contracts*.** What an edge means, when a roster is complete,
@@ -9,8 +13,6 @@
 
 The design decisions beneath task-level scheduling: what an edge means, when a roster is
 complete, which attempt owns a result, and what a status file is allowed to claim.
-These are the contracts that are expensive to change once process specs depend on them,
-so they are settled here, deliberately, before the production scheduler grows into them.
 [Process Framework Theory](process-framework-theory.md) supplies the vocabulary and the
 design tests this instantiates; [arch-execution-model.md](arch-execution-model.md)
 covers the executable reference model that implements these decisions in
@@ -20,29 +22,34 @@ covers the executable reference model that implements these decisions in
 
 Metaproc executes a process by walking topological *levels* of the step graph: every
 step in level *k* finishes before level *k+1* starts.
-Within one fan-out step it does something better, running a streaming ready-set over
-items. The gap between those two schedulers is where every fan-out workaround lives.
-Closing it means making the task the scheduled unit, and that is not one change: it
-requires durable, unambiguous answers to four questions, because an event-driven
-scheduler loses the implicit guarantees the level walk provides today.
+Within one fan-out step it runs a streaming ready-set over items.
+The gap between those two schedulers is where fan-out workarounds live.
+Closing it makes the task the scheduled unit, which requires durable, unambiguous
+answers to four questions because an event-driven scheduler lacks the implicit
+guarantees of a level walk.
 
 Eight decisions follow, each with its rationale.
 Everything here is engine-internal unless a section says “authored”.
-The authored surface grows by a handful of optional fields; the compiler lowers
-shorthand into explicit persisted records.
+Where a section shows authored YAML such as `process_semantics: metaproc/process/0.7`,
+`from:`, `map:`, or `after:`, that snippet is **target contract notation** for the
+task-level model, not currently parsed `.process.md` syntax; shipped `.process.md` files
+use `needs:`, `for_each.align: same_key`, `collect:`, and
+`require: succeeded | finished` (see
+[Authored Process Model](metaproc-design.md#authored-process-model)).
 
 ## Process-Semantics Versioning
 
-A spec declares the semantics version its edges are written against:
+In the target contract, a spec declares the semantics version its edges are written
+against (contract notation, not yet parsed by the shipped `.process.md` loader):
 
 ```yaml
 process_semantics: metaproc/process/0.7
 ```
 
-Absent the field, a spec means what it means today: `needs` is a step-scoped barrier.
-This is the compatibility floor and it never expires.
+Absent the field—the case for all current `.process.md` files—a spec keeps step-scoped
+barrier semantics for `needs`. This compatibility floor never expires.
 
-The rule, from the concepts doc’s design test 16:
+The rule, from the theory doc’s design test 16:
 
 > A framework upgrade must never silently change what an existing spec’s edges mean.
 
@@ -66,10 +73,10 @@ A child task inside a composite scope instantiated for item `k` of step `prelim`
 scope path `prelim[k]`, giving keys like `prelim[k]/fetch`. Hierarchy is what lets a
 composite be a scope rather than a task holding a resource slot.
 
-A key is meaningless without the identity domain it belongs to, so the framework records
-a **key-space identifier** alongside every roster and enforces uniqueness within it.
+A key is meaningless without the identity domain it belongs to, so the model records a
+**key-space identifier** alongside every roster and enforces uniqueness within it.
 Two rosters may both contain the string `ACME` while meaning different things: an entity
-versus one of its listed identifiers, a current name versus a name as of a date, an
+versus one of its listed identifiers, a current name versus a name as of a date, or an
 entity versus an entity-scenario pair whose display key was flattened.
 Logical keys are structured data; the filesystem path is a rendering.
 
@@ -97,7 +104,7 @@ DependencyClause = (upstream, mapping, requirement, cardinality, binding)
    artifact per aligned task, a typed collection of references with outcome descriptors,
    or an ordered group.
 
-The first implementation exposes `same_key`, `broadcast`, and `collect_all`, with `all`
+The reference model implements `same_key`, `broadcast`, and `collect_all`, with `all`
 cardinality and `succeeded | finished` requirements.
 The internal model keeps all four axes separate regardless, because collapsing them is
 what forces the next migration.
@@ -111,10 +118,13 @@ success in others, so it is avoided.
 closed expansion contributes an outcome descriptor, so a consumer can tell a successful
 artifact from a failure, a cancellation, and a skip.
 
-Clauses derive from typed inputs rather than a second, richer `needs` language, which
-would create two sources of truth:
+In the target authored contract, clauses derive from typed inputs rather than a second,
+richer `needs` language, which would create two sources of truth (target contract
+notation; shipped `.process.md` specs currently spell this with `needs:`, `ref:`,
+`for_each.align: same_key`, and `collect:` / `require:`):
 
 ```yaml
+# Target contract notation (not currently accepted by the .process.md parser)
 steps:
   - id: interpret
     for_each: {over: deps.roster, bind: item}
@@ -125,19 +135,19 @@ steps:
         require: succeeded
 ```
 
-`needs: [measure]` remains as sugar and lowers to an explicit clause when the mapping is
-unambiguous. A control-only edge with no data binding uses `after:`. A fan-in consumer
-receives a typed collection, and never rediscovers upstream state by walking
-directories.
+Under that contract, `needs: [measure]` remains as sugar and lowers to an explicit
+clause when the mapping is unambiguous, and a control-only edge with no data binding
+uses `after:`. A fan-in consumer receives a typed collection and never rediscovers
+upstream state by walking directories.
 
 Two stability rules complete the model.
 `same_key` may be inferred only from proven lineage: both steps expand from the same
 expansion generation, or one roster declares itself derived from the other in the same
 key space with subset membership validated.
 Matching key strings across unrelated rosters is coincidence.
-And operator flags never alter clause satisfaction: `--continue-on-error` governs
-whether the scheduler abandons unrelated work and what verdict the run reports, never
-whether a dependency is satisfied.
+Operator flags never alter clause satisfaction: `--continue-on-error` governs whether
+the scheduler abandons unrelated work and what verdict the run reports, never whether a
+dependency is satisfied.
 
 ## Expansions and Closure
 
@@ -208,21 +218,18 @@ A changed input can mean three different things, and the authored contract names
 
 `record` and `new_run` are implemented: a scope’s bound inputs are recorded in
 `input-bindings.yaml` when it is first entered and compared at every entry
-(`metaproc help design`, §9.8). `rerun` is not shipped until it changes reuse behavior;
-today a value bound through `with:` or read by a handler at runtime is outside the step
-fingerprint, and the operator’s remedy is `--from <step> --force`. The target is that a
-`rerun` input becomes a fingerprint input of every task that consumes it, so a changed
-value increments those tasks’ generations exactly as far as the data reaches.
-Making it the default for declared inputs is a migration, not a flip.
+([input-bindings.yaml](metaproc-design.md#input-bindingsyaml)). `rerun` is part of the
+contract model and is not implemented in the shipped engine; a value bound through
+`with:` or read by a handler at runtime sits outside the step fingerprint, and
+`--from <step> --force` re-executes affected steps.
 
-All three policies keep provenance.
-The target evidence chain is per attempt: each attempt references the launch context
-actually dispatched to it and its effective input bindings; each commit references its
-producing attempt and the upstream commits it consumed.
-Mixing versions inside one run is then legitimate, and old output is never relabeled
-with the latest config.
-Today’s attempt records preserve lifecycle facts and a step hash; the launch context and
-the effective bindings are the next facts to attach.
+All three policies preserve provenance.
+In the contract model, each attempt references the launch context dispatched to it and
+its effective input bindings, and each commit references its producing attempt and the
+upstream commits it consumed, so mixing versions inside one run stays legible and old
+output is never relabeled with the latest config.
+Shipped `TaskAttemptRecord` files record lifecycle facts, dispositions, failure classes,
+and step hashes.
 
 ## Admission
 
@@ -230,8 +237,8 @@ Readiness is a dependency fact: every clause is satisfied.
 Admission is a resource fact: some authority granted capacity, here, now.
 They are answered by different components and must not be conflated.
 
-A request is a **claim**, vector-valued from the start even though the first
-implementation honors only concurrency and estimated resident memory.
+A request is a **claim**, vector-valued from the start even though the local executor
+honors concurrency and estimated resident memory.
 Each ceiling is scoped to the truth it tracks: host memory per host, shared across every
 run on it; provider concurrency and rate per provider-account-model namespace;
 politeness per declared resource key; step maxima per authored scope; run budgets as a
@@ -246,8 +253,8 @@ A composite scope holds no slot: child tasks compile under the scope path and en
 same scheduler and authorities, and only executable child attempts consume capacity.
 The alternative, a parent task holding one slot while running a child scheduler,
 deadlocks once the pool fills with parents.
-Fairness is deterministic: retries first, aging, fair rotation across scopes, optional
-per-step maxima; minimum-slot reservations are not offered until a workload demonstrates
+Fairness is deterministic: retries first, aging, fair rotation across scopes, and
+optional per-step maxima; minimum-slot reservations are omitted without demonstrated
 starvation.
 
 ## The Resolved Plan
@@ -269,33 +276,36 @@ makes `partial` mean two different things at two altitudes.
 Operational labels such as `ready` and `admission_wait` are projections derived from
 durable facts, never stored as truth.
 
-## Deliberately Left Open
+## Scope Boundaries
 
-- **Quota-namespace defaults.** How provider, account, and model or region compose into
+Three contract boundaries are intentionally unspecified in this revision:
+
+- **Quota-namespace defaults:** How provider, account, and model or region compose into
   a default namespace key per adapter.
-  Keyed only by execution profile is likely wrong in both directions: two profiles can
-  share one account quota, one profile can span regional quotas.
-- **Scale envelope, durable side.** The in-memory envelope is confirmed and guarded (see
-  the [architecture doc](arch-execution-model.md)); filesystem metadata load, per-task
-  status writes, event-log volume, and resume time at the same envelope are unmeasured.
-- **Threshold cardinality and `group_by`.** Modeled, not implemented, until a workload
-  needs them.
+  Keying solely by execution profile fails in both directions: two profiles can share
+  one account quota, and one profile can span regional quotas.
+- **Durable-side scale envelope:** The in-memory envelope is confirmed and guarded in
+  [arch-execution-model.md](arch-execution-model.md#scale); filesystem metadata load,
+  per-task status writes, event-log volume, and resume time at that scale are outside
+  the reference model.
+- **Threshold cardinality and `group_by`:** Declared on the clause axes in the model and
+  not exercised by the reducer.
 
 ## What This Design Does Not Include
 
 Kept out on purpose, so the model stays small:
 
-- arbitrary runtime creation of step types or edges;
-- a general expression language for dependency predicates;
-- a database-backed workflow service;
-- speculative preemption or multidimensional bin packing;
-- any domain primitive in the engine;
-- minimum-slot reservations without demonstrated starvation;
-- a second durable scheduler inside the launch library;
-- opaque nested child runs with independent schedulers;
-- cross-roster alignment by string coincidence;
-- mutable roster generations;
-- status projections treated as truth.
+- arbitrary runtime creation of step types or edges
+- a general expression language for dependency predicates
+- a database-backed workflow service
+- speculative preemption or multidimensional bin packing
+- any domain primitive in the engine
+- minimum-slot reservations without demonstrated starvation
+- a second durable scheduler inside the launch library
+- opaque nested child runs with independent schedulers
+- cross-roster alignment by string coincidence
+- mutable roster generations
+- status projections treated as truth
 
 The model is small: templates, closed expansions, mapped dependency clauses, task
 generations, attempts, commits, admission claims, and effects.

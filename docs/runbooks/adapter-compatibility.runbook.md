@@ -1,7 +1,7 @@
 ---
 runbook:
   title: Adapter Compatibility
-  description: pi-cli API-path routing, Gemini 3 thought_signature, ADC on Batch, and the `derive_variant` cascade — durable adapter quirks every dispatch operator needs to know.
+  description: pi-cli API-path routing, Gemini 3 thought_signature, ADC on Batch, and the `derive_variant` cascade—durable adapter quirks every dispatch operator needs to know.
   category: metaproc
 ---
 # Adapter Compatibility
@@ -14,7 +14,7 @@ new step.
 Operational dispatch checklist lives in
 [`cloud-dispatch.runbook.md`](../../src/metaproc/docs/cloud-dispatch.runbook.md).
 
-## 1. pi-cli (pi-mono) API-path matrix
+## 1. pi-cli (pi-mono) API-Path Matrix
 
 `pi-mono` ships a matrix of API-type providers
 (`packages/ai/src/providers/register-builtins.ts`). Only some handle Vertex’s Gemini 3
@@ -22,8 +22,8 @@ Operational dispatch checklist lives in
 
 | API type | Module | Handles Gemini 3 thought_signature? |
 | --- | --- | --- |
-| `openai-completions` | `openai-completions.ts` | **No** — generic OpenAI wire; only knows `reasoning_details` / `reasoning.encrypted`, not Vertex’s `extra_content.google.thought_signature`. |
-| `google-vertex` | `google-vertex.ts` + `google-shared.ts` | **Yes** — uses `@google/genai` SDK directly; explicit Gemini 3 branch in `google-shared.ts:159`: *“Gemini 3 requires thoughtSignature on all function calls when thinking mode is enabled”*. |
+| `openai-completions` | `openai-completions.ts` | **No**—generic OpenAI wire; only knows `reasoning_details` / `reasoning.encrypted`, not Vertex’s `extra_content.google.thought_signature`. |
+| `google-vertex` | `google-vertex.ts` and `google-shared.ts` | **Yes**—uses `@google/genai` SDK directly; explicit Gemini 3 branch in `google-shared.ts:159`: *“Gemini 3 requires thoughtSignature on all function calls when thinking mode is enabled”*. |
 | `google-generative-ai` | `google.ts` | Yes (same google-shared path). |
 | `google-gemini-cli` | `google-gemini-cli.ts` | Yes. |
 
@@ -33,7 +33,7 @@ every second-turn tool call to drop `extra_content.google.thought_signature` on 
 out, and Vertex returns 400. This is the failure mode that retry-stormed the Gemini r5
 100-item baselines for 100 events each.
 
-## 2. Vertex multi-turn tool probe
+## 2. Vertex Multi-Turn Tool Probe
 
 The probe that catches the above before a retry storm.
 
@@ -62,12 +62,12 @@ Any 400/5xx cancels dispatch.
 This should eventually fold into `metaproc auth-check --live --catalog-matrix`; use the
 manual reproducer above until that lands.
 
-## 3. ADC on GCP Batch (no apiKey path)
+## 3. ADC on GCP Batch (No apiKey Path)
 
 `google-vertex.ts:372-400` has two code paths:
 
-- **With `apiKey`** — `new GoogleGenAI({vertexai: true, apiKey, apiVersion})`.
-- **Without `apiKey`** —
+- **With `apiKey`:** `new GoogleGenAI({vertexai: true, apiKey, apiVersion})`.
+- **Without `apiKey`:**
   `new GoogleGenAI({vertexai: true, project, location, apiVersion})`, which picks up
   Application Default Credentials automatically.
 
@@ -84,7 +84,7 @@ API. `@google/genai` with `location: "global"` resolves to
 `apiKey: "gcp-vertex-credentials"` sentinel in the provider block passes pi-cli’s
 `hasConfiguredAuth` gate while ADC actually drives auth.
 
-## 4. `derive_variant` cascade
+## 4. `derive_variant` Cascade
 
 Every step whose output path references `{{run.variant}}` must resolve to the same
 variant as the fan-out step it shares a directory with.
@@ -107,11 +107,11 @@ from metaproc.adapters.registry import derive_variant
 # pi-cli          + glm-5.2-maas → "pi-cli-glm-5.2-maas"
 ```
 
-## 5. Provider configuration shape
+## 5. Provider Configuration Shape
 
 `src/metaproc/data/pi-models.default.json` is the source of truth for which API each
 custom model uses. The `google-vertex` provider block must use the native API path, with
-naked model IDs (no `google/` prefix — the publisher path is baked into the
+naked model IDs (no `google/` prefix—the publisher path is baked into the
 `@google/genai` SDK). It lists only the Gemini models Pi does not ship; a `models[]`
 entry with a built-in ID would replace Pi’s definition wholesale.
 Pi 1.12.0 ships all four Gemini 4 models (`gemini-4-argon`, `gemini-4-carbon`,
@@ -134,10 +134,10 @@ The allowlist (`src/metaproc/settings.py:PI_VALID_MODELS`) is derived from
 built-in IDs in `src/metaproc/config/model_catalog.py`. The
 `test_pi_valid_models_catalog.py` regression test enforces parity.
 
-`vertex-maas` (GLM-5.2, DeepSeek V4.1 Flash) stays on `openai-completions` — those are
+`vertex-maas` (GLM-5.2, DeepSeek V4.1 Flash) stays on `openai-completions`—those are
 MaaS-hosted OpenAI-compat models that don’t go through Vertex’s native Gemini API.
 
-## 6. Tool-use attribution (post-hoc, from emitted data)
+## 6. Tool-Use Attribution (Post-Hoc, from Emitted Data)
 
 The `derive_variant` cascade (§4) and the provider-configuration shape (§5) together
 describe which adapter-path a variant **should** route through at dispatch time.
@@ -160,59 +160,62 @@ rate_limit_stats:
 ```
 
 If the provider string on a rate-limit event doesn’t match the provider the variant was
-*supposed* to route to, the variant silently routed somewhere else — usually because a
+*supposed* to route to, the variant silently routed somewhere else—usually because a
 local shell had a stray env var overriding the intended adapter path, or because the
 image shipped with a stale `derive_variant` cascade.
 Either way, the emitted stats make the mis-routing visible.
 
 Full contract:
-[`metaproc-design.md §14.7 Tool-use Observability`](../../src/metaproc/docs/metaproc-design.md).
+[Tool-Use Observability](../../src/metaproc/docs/metaproc-design.md#tool-use-observability).
 
-## 7. Endpoint-shape signals (incidental but useful)
+## 7. Endpoint-Shape Signals (Incidental but Useful)
 
 Probed against `gemini-3-flash-preview` on 2026-04-18:
 
 - `response_format: json_object` and `response_format: json_schema` (strict) both work.
 - `stream: true` works.
-- Native `tools: [{"type": "web_search"}]` is rejected — the OpenAI-compat surface only
+- Native `tools: [{"type": "web_search"}]` is rejected—the OpenAI-compat surface only
   accepts function tools.
   Native grounding runs through `web_search_options` or the native
   `streamGenerateContent` API.
 - `role: developer` messages are accepted (contrary to the
   `compat.supportsDeveloperRole: false` hint pi-cli’s MaaS-provider shape carries).
 
-## 8. Gemini smoke matrix (laptop coverage)
+## 8. Gemini Smoke Matrix (Laptop Coverage)
 
 The [Gemini smoke matrix](../../process/self-test/smoke-gemini-matrix.process.md) lists
 the model and harness combinations it checks for end-to-end tool use.
-Independent of the openai-completions blast radius covered above — this is the
-regression guard that catches it.
+Independent of the openai-completions blast radius covered above, this is the regression
+guard that catches it.
 
 The 2026-05-25 run covered the model and harness combinations below:
 
 | Harness | gemini-3.5-flash | gemini-3.1-pro-preview | gemini-3.1-flash-lite | gemini-3-flash-preview | gemini-3-pro-preview |
 | --- | --- | --- | --- | --- | --- |
 | `gemini-cli` | ✓ (12s) | ✓ (30s) | ✓ (9s) | ✓ (11s) | ✓ (15s) |
-| `pi-cli` (google-vertex) | ✓ (8s) | ✓ (15s) | ✓ (6s) | ✓ (9s) | — not in pi catalog |
+| `pi-cli` (google-vertex) | ✓ (8s) | ✓ (15s) | ✓ (6s) | ✓ (9s) | not in pi catalog |
 
 Each cell chains `auth-check --live --adapter <h> --model <m> --assert-model <m>` with
 `probe-tool-use --harness <h> --model <m>`. The probe writes a high-entropy sentinel to
 a tempfile under `.metaproc-probe/<hash>/` and verifies the model echoed it through a
-file-read tool round-trip — this catches a model that text-generates fine but cannot
+file-read tool round-trip—this catches a model that text-generates fine but cannot
 complete tool calls (e.g. Gemini-3 `thought_signature` regressions).
 
 To run:
 
 ```bash
-uv run metaproc run-process process/self-test/smoke-gemini-matrix.process.md \
+uv --config-file uv.toml run --frozen metaproc run-process \
+  process/self-test/smoke-gemini-matrix.process.md \
   --var RUNS_DIR=/tmp/metaproc-runs --var RUN_ID=gemini-matrix-$(date +%Y%m%dT%H%M%S)
 ```
 
 All nine cells passed on Vertex on 2026-05-25 (full matrix wall clock: 2m). The
-[November refresh evidence](../project/research/research-2026-11-18-model-and-harness-refresh.md)
-records later checks by model, harness, and credential route.
+[November 2026 refresh evidence](../project/research/research-2026-11-18-model-and-harness-refresh.md)
+and the
+[December 2026 refresh evidence](../project/research/research-2026-12-28-model-and-harness-refresh.md)
+record later checks by model, harness, and credential route.
 
-## 9. Execution-profile workflow smoke (operator-facing readiness)
+## 9. Execution-Profile Workflow Smoke (Operator-Facing Readiness)
 
 Cross-harness smoke that exercises selected shipped execution profiles via
 `metaproc probe-tool-use --execution-profile <name>`. Proves operator
@@ -240,12 +243,13 @@ The `pi-gemini-flash` profile still selects the exact 3.5 Flash model on Vertex.
 To run:
 
 ```bash
-uv run metaproc run-process process/self-test/smoke-execution-profiles.process.md \
+uv --config-file uv.toml run --frozen metaproc run-process \
+  process/self-test/smoke-execution-profiles.process.md \
   --var RUNS_DIR=/tmp/metaproc-runs --var RUN_ID=exec-profiles-$(date +%Y%m%dT%H%M%S)
 ```
 
-Last verified: 2026-05-25, with the profiles of that time — all 7 cells PASS (wall
-clock: 48s).
+Last verified: 2026-05-25, with the profiles of that time—all 7 cells PASS (wall clock:
+48s).
 
 The probe phrases its prompt as a declarative user question
 (`"What is the first line of file X? Read it..."`) rather than an imperative instruction
@@ -253,15 +257,14 @@ block, because claude-code-cli’s prompt-injection heuristic flags imperatives 
 `-p @<file>` as suspicious.
 The wording is otherwise harness-agnostic.
 
-## See also
+## See Also
 
-- [`cloud-dispatch.runbook.md`](../../src/metaproc/docs/cloud-dispatch.runbook.md) —
+- [`cloud-dispatch.runbook.md`](../../src/metaproc/docs/cloud-dispatch.runbook.md):
   pre-launch gates, required env, dispatch command shape.
-- [`credential-setup.runbook.md`](../../src/metaproc/docs/credential-setup.runbook.md) —
+- [`credential-setup.runbook.md`](../../src/metaproc/docs/credential-setup.runbook.md):
   per-adapter credential wiring.
-- [pi-mono source](https://github.com/mariozechner/pi): check out the external
-  repository when adapter internals need review via the `checkout-third-party-repo`
-  shortcut.
+- [pi source](https://github.com/earendil-works/pi): check out the external repository
+  when adapter internals need review via the `checkout-third-party-repo` shortcut.
 
 <!-- This document follows common-doc-guidelines.md.
 See github.com/jlevy/practical-prose and review guidelines before editing.

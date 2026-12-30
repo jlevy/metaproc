@@ -18,52 +18,68 @@ is a reason to prefer rewriting a link away over converting it to an absolute on
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
+
+from devtools.check_links import (
+    iter_markdown_links,
+    markdown_heading_slugs,
+    parse_local_link_target,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = ROOT / "src" / "metaproc"
 SHIPPED_DIR = PACKAGE_DIR / "docs"
 
-# Markdown inline links: [text](target). Matches check_links.py's pattern so the
-# two gates agree on what counts as a link.
-LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-
-
-def _is_relative_link(target: str) -> bool:
-    """Return True for a target that resolves against the containing file."""
-    if target.startswith(("#", "mailto:")):
-        return False
-    return "://" not in target
-
 
 def check_shipped_links(
     shipped_dir: Path = SHIPPED_DIR, package_dir: Path = PACKAGE_DIR
 ) -> list[str]:
-    """Return one finding per relative link that escapes ``package_dir``."""
+    """Return one finding per link that escapes ``package_dir``, is missing, or breaks an anchor."""
     findings: list[str] = []
     resolved_dir = package_dir.resolve()
     # Report paths relative to the repository root the package sits in, so findings
     # read the same under the real tree and under a test fixture.
-    display_root = package_dir.resolve().parents[1]
+    parents = resolved_dir.parents
+    display_root = parents[1] if len(parents) > 1 else resolved_dir.parent
+    slug_cache: dict[Path, frozenset[str]] = {}
+
+    def _slugs_for(path: Path) -> frozenset[str]:
+        if path not in slug_cache:
+            slug_cache[path] = markdown_heading_slugs(path.read_text("utf-8"))
+        return slug_cache[path]
+
     for source in sorted(shipped_dir.glob("*.md")):
-        relative_source = source.resolve().relative_to(display_root)
-        for line_number, line in enumerate(source.read_text("utf-8").splitlines(), start=1):
-            for match in LINK_RE.finditer(line):
-                raw_target = match.group(1).strip()
-                if not _is_relative_link(raw_target):
-                    continue
-                target = (source.parent / raw_target.split("#", 1)[0]).resolve()
-                if not target.is_relative_to(resolved_dir):
+        resolved_source = source.resolve()
+        relative_source = resolved_source.relative_to(display_root)
+        text = source.read_text("utf-8")
+        for line_number, raw_target in iter_markdown_links(text):
+            parsed = parse_local_link_target(display_root, resolved_source, raw_target)
+            if parsed is None:
+                continue
+            target_path, fragment = parsed
+            target = target_path.resolve()
+            if target == resolved_source:
+                if fragment and fragment.lower() not in _slugs_for(resolved_source):
                     findings.append(
-                        f"{relative_source}:{line_number}: link escapes the package "
-                        f"(dead in the wheel): {raw_target}"
+                        f"{relative_source}:{line_number}: missing heading anchor "
+                        f"#{fragment}: {raw_target}"
                     )
-                elif not target.exists():
+                continue
+            if not target.is_relative_to(resolved_dir):
+                findings.append(
+                    f"{relative_source}:{line_number}: link escapes the package "
+                    f"(dead in the wheel): {raw_target}"
+                )
+            elif not target.exists():
+                findings.append(
+                    f"{relative_source}:{line_number}: missing in-package link target: {raw_target}"
+                )
+            elif fragment and target.is_file() and target.suffix.lower() == ".md":
+                if fragment.lower() not in _slugs_for(target):
                     findings.append(
-                        f"{relative_source}:{line_number}: missing in-package link "
-                        f"target: {raw_target}"
+                        f"{relative_source}:{line_number}: missing heading anchor "
+                        f"#{fragment} in {target.relative_to(display_root)}: {raw_target}"
                     )
     return findings
 

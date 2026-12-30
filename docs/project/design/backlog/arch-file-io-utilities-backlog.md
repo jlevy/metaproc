@@ -26,3 +26,7 @@ Where it might go is a project record and lives here.
   [artifact compression design record](../artifact-compression.md).
 - Switch `DEFAULT_WRITE_CODEC` to Zstandard once Metabrowser reads `.zst` and that
   release is adopted here; the gates are listed in the design record.
+
+<!-- This document follows common-doc-guidelines.md.
+See github.com/jlevy/practical-prose and review guidelines before editing.
+-->

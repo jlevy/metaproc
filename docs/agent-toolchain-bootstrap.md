@@ -7,9 +7,9 @@ has neither. Until the toolchain is installed, every Make target, `uv` command, 
 session start, and it installs the pinned toolchain when what is present does not
 satisfy the pins.
 
-The general pattern — when it fits, when a provisioned image or an existing version
+The general pattern—when it fits, when a provisioned image or an existing version
 manager is the better answer, the install rules, and the traps that make a bootstrap
-fail silently — is `tbd guidelines agent-session-bootstrap`. This document records only
+fail silently—is `tbd guidelines agent-session-bootstrap`. This document records only
 what is specific to this repository.
 For the setup path a human follows, see
 [environment-bootstrap](runbooks/environment-bootstrap.runbook.md); for the policy the
@@ -41,7 +41,7 @@ third-party source distributions.
 Node is pinned rather than tracked, and the reason is specific here: a newer Node major
 ships npm 12, outside the `>=11.10.0 <12` range in `package.json`, which
 `engine-strict=true` turns into a hard `npm ci` failure.
-The pinned Node carries npm 11.16.0, inside the range.
+The pinned Node carries npm 11.17.0, inside the range.
 
 ## Where It Is Wired
 

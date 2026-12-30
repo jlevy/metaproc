@@ -70,7 +70,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "design",
         "metaproc-design",
         "How Metaproc is built: spec format, runtime artifacts, adapters, robustness.",
-        23000,
+        25800,
     ),
     Topic(
         "framework",
@@ -112,7 +112,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "credentials",
         "credential-setup.runbook",
         "Configuring credentials for each adapter: Claude, Codex, Gemini, pi, GCP.",
-        3300,
+        3600,
     ),
     Topic(
         "cloud-dispatch",
@@ -124,7 +124,7 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "arch-auth",
         "arch-authentication",
         "Architecture: credential pools, adapter auth modes, and secret handling.",
-        9700,
+        6800,
     ),
     Topic(
         "arch-cloud",
@@ -142,19 +142,19 @@ TOPIC_REGISTRY: tuple[Topic, ...] = (
         "arch-harness",
         "arch-claude-code-harness",
         "Architecture: the Claude Code adapter harness and its wire format.",
-        2900,
+        2650,
     ),
     Topic(
         "arch-execution",
         "arch-execution-model",
         "Architecture: the executable reference model for scheduling, as implemented.",
-        2600,
+        2250,
     ),
     Topic(
         "arch-testing",
         "arch-testing",
         "Architecture: the test tiers, when to use each, and per-adapter credentials.",
-        1300,
+        1550,
     ),
     Topic(
         "arch-file-io",
