@@ -5,12 +5,13 @@ title: Make gzip-text staging exclusive and its metadata policy explicit
 kind: bug
 status: open
 priority: 2
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:41:21.303Z
-updated_at: 2026-09-22T17:41:21.303Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `commands/gzip_text.py` is otherwise the reference implementation of atomic publication
 in this repository — temp file in the destination directory, full write, `os.fsync` (so

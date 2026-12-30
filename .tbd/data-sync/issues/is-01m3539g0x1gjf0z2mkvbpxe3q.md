@@ -5,12 +5,13 @@ title: Stop deleting a failed attempt output when its archive failed
 kind: bug
 status: open
 priority: 1
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:40:49.821Z
-updated_at: 2026-09-22T17:40:49.821Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `commands/run_parallel.py:1390-1416` archives a failed attempt's output before a retry
 wipes it. When the archive fails, the wipe happens anyway.

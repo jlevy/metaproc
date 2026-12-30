@@ -5,8 +5,8 @@ title: Replace HelpTopics with a topic registry
 kind: task
 status: closed
 priority: 1
-version: 4
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 6
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies:
@@ -16,7 +16,7 @@ dependencies:
     target: is-01m10z8ydpwg284vkt3p18d4kk
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-27T06:42:15.523Z
-updated_at: 2026-08-27T15:07:47.642Z
+updated_at: 2026-12-30T15:35:10.763Z
 closed_at: 2026-08-27T15:07:47.641Z
 close_reason: Implemented in the documentation reorganization (phases 1-6).
 resolution: null

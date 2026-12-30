@@ -3,13 +3,18 @@ type: is
 id: is-01m2kjp1t7a750zjdww5e5jj0j
 title: Adopt SoftSchema 0.9 validation execution evidence for built-in contracts
 kind: task
-status: open
+status: closed
 priority: 3
-version: 1
+version: 2
 labels: []
 dependencies: []
+review: null
 created_at: 2026-09-15T22:23:30.118Z
-updated_at: 2026-09-15T22:23:30.118Z
+updated_at: 2026-12-30T15:34:35.723Z
+closed_at: 2026-12-30T15:34:35.723Z
+close_reason: "Completed in commit c5448ba (chore: adopt Softschema 0.9 and frontmatter-format 0.5) and upgraded to softschema>=0.11.0,<0.12 in PR #158 (v0.8.1); all 52 tests in tests/test_builtin_contract_evidence.py pass with zero skips and metaproc-operator-reference.md documents execution/skipped_reason fields"
+resolution: null
+duplicate_of: null
 ---
 When metaproc moves its softschema pin past 0.8 (pyproject.toml softschema>=0.8.0,<0.9), adopt the 0.9 execution-evidence API for built-in contract reports.
 

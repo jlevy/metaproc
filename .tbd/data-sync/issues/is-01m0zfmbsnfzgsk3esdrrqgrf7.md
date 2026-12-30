@@ -5,14 +5,14 @@ title: Move the architecture index into docs/project/README.md
 kind: task
 status: closed
 priority: 2
-version: 3
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 5
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies: []
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-26T16:49:38.613Z
-updated_at: 2026-08-27T15:07:49.774Z
+updated_at: 2026-12-30T15:36:09.632Z
 closed_at: 2026-08-27T15:07:49.773Z
 close_reason: Implemented in the documentation reorganization (phases 1-6).
 resolution: null

@@ -5,12 +5,12 @@ title: Preserve inherited variables in nested resource snapshots
 kind: bug
 status: open
 priority: 2
-version: 1
+version: 2
 spec_path: docs/project/specs/active/plan-2026-09-10-model-catalog-followups.md
 labels: []
 dependencies: []
-parent_id: is-01m7p3pwxkys2pdd65g2kagg7b
+parent_id: is-01m26342tjmj8qh22599bhd3sn
 created_at: 2026-11-21T19:26:18.294Z
-updated_at: 2026-11-21T19:26:18.294Z
+updated_at: 2026-12-30T15:34:56.396Z
 ---
 Snapshot recursion passes raw step.with_ and can omit a grandchild topology/budget when its process path uses an inherited variable. Runtime copies ancestor variables and resolves with bindings. Align snapshot parameter inheritance with execution and cover a templated nested process path.

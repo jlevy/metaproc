@@ -5,12 +5,13 @@ title: Make the atomic-write rule enforceable with a project check
 kind: task
 status: closed
 priority: 1
-version: 2
+version: 3
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:42:24.013Z
-updated_at: 2026-09-22T18:03:00.833Z
+updated_at: 2026-12-30T15:34:37.266Z
 closed_at: 2026-09-22T18:03:00.833Z
 close_reason: null
 resolution: null

@@ -5,13 +5,13 @@ title: Regroup the developer guide as a user doc, not a contributor doc
 kind: task
 status: closed
 priority: 1
-version: 2
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 3
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies: []
 created_at: 2026-08-27T20:43:17.883Z
-updated_at: 2026-08-27T20:48:35.874Z
+updated_at: 2026-12-30T15:36:03.139Z
 closed_at: 2026-08-27T20:48:35.874Z
 close_reason: Fixed. Developer guide returns to Essential Docs beside the operator reference, split stated by task. Architecture is its own contributor section, anchors repointed. The guide's Purpose line, which caused the miscategorization, now names workflow developers. make verify green.
 resolution: null

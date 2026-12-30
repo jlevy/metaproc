@@ -5,8 +5,8 @@ title: Extract Future Considerations from the design doc and the seven arch docs
 kind: task
 status: closed
 priority: 1
-version: 3
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 5
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies:
@@ -14,7 +14,7 @@ dependencies:
     target: is-01m10zav5m1qxns81taqs7m9d8
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-27T06:42:58.552Z
-updated_at: 2026-08-27T15:07:50.842Z
+updated_at: 2026-12-30T15:35:33.253Z
 closed_at: 2026-08-27T15:07:50.842Z
 close_reason: Implemented in the documentation reorganization (phases 1-6).
 resolution: null

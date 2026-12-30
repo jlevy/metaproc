@@ -5,8 +5,8 @@ title: "Alpha stabilization: green CI, organized docs, agent-skill packaging"
 kind: epic
 status: closed
 priority: 1
-version: 12
-spec_path: docs/releases/v0.2.1.md
+version: 13
+spec_path: docs/project/releases/v0.2.1.md
 labels: []
 dependencies: []
 child_order_hints:
@@ -16,7 +16,7 @@ child_order_hints:
   - is-01kzkwt9ddwj9sfvjwzt7ma027
   - is-01kzkxx9rxha6mkaswemn192sb
 created_at: 2026-07-28T00:14:48.230Z
-updated_at: 2026-08-14T02:40:41.352Z
+updated_at: 2026-12-30T15:36:30.066Z
 closed_at: 2026-08-14T02:40:37.931Z
 close_reason: "PR #2 merged into main (92c0651) after an owner-side review cycle: branch was rebuilt as one clean commit (83b894d) on then-current main, keeping the docs reorganization, skill conformance + dogfooded drift test, and extraction-residue repairs; the interim email allowlist was superseded by main's narrower Git-metadata trailer normalization. CI green; v0.2.1 has since been released on top."
 ---

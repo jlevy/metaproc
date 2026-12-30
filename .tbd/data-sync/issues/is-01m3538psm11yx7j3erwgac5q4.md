@@ -5,12 +5,13 @@ title: Decide where probe.stderr goes; today it is written after teardown
 kind: bug
 status: open
 priority: 2
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:40:23.988Z
-updated_at: 2026-09-22T17:40:23.988Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `dispatch/pool_dispatch.py:667-671` writes a forensic artifact into a directory that has
 already been deleted:

@@ -5,12 +5,13 @@ title: Bound and stop following symlinks when validating output directories
 kind: bug
 status: open
 priority: 2
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:41:53.705Z
-updated_at: 2026-09-22T17:41:53.705Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `engine/validation.py:194-202` — `_directory_has_content` recurses on `child.is_dir()`,
 which **follows symlinks**, with no depth bound and no cycle detection.

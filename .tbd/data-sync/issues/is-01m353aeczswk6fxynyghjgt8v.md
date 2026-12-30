@@ -5,12 +5,13 @@ title: Stop log compaction from silently truncating a live log
 kind: bug
 status: open
 priority: 1
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:41:20.927Z
-updated_at: 2026-09-22T17:41:20.927Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `logutil/compaction.py` reads a log, transforms it, and republishes it with
 `atomic_output_file` (`:275`, `:329-330`). The publication is atomic. The cycle around it

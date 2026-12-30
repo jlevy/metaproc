@@ -5,12 +5,13 @@ title: Sort every traversal whose order is observable
 kind: bug
 status: closed
 priority: 2
-version: 2
+version: 3
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:42:56.520Z
-updated_at: 2026-09-22T18:03:00.858Z
+updated_at: 2026-12-30T15:34:37.266Z
 closed_at: 2026-09-22T18:03:00.858Z
 close_reason: null
 resolution: null

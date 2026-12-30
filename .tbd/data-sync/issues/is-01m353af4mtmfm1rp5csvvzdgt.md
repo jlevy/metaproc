@@ -5,12 +5,13 @@ title: Make compact-logs --dry-run render the plan the executor runs
 kind: bug
 status: open
 priority: 2
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:41:21.684Z
-updated_at: 2026-09-22T17:41:21.684Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `commands/compact_logs.py:55-59` renders `--dry-run` from one traversal and executes from
 a different one.

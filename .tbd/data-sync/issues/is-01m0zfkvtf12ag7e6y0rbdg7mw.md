@@ -5,8 +5,8 @@ title: "Documentation organization: project docs, design doc, concepts reconcili
 kind: epic
 status: closed
 priority: 1
-version: 45
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 46
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies: []
@@ -53,7 +53,7 @@ child_order_hints:
   - is-01m10zav5m1qxns81taqs7m9d8
   - is-01m10zavekbtk3qf7944msf7xr
 created_at: 2026-08-26T16:49:22.254Z
-updated_at: 2026-08-27T17:39:01.830Z
+updated_at: 2026-12-30T15:35:03.057Z
 closed_at: 2026-08-27T17:39:01.830Z
 close_reason: "All 41 children closed. Documentation reorganization complete: 17 metaproc help topics (75,024 words, was 3 and 13,742), two new CI gates, project-internal material separated under docs/project/, concepts vocabularies reconciled."
 resolution: null

@@ -5,8 +5,8 @@ title: Cut the design doc section 21 / arch-cloud-execution duplication
 kind: task
 status: closed
 priority: 2
-version: 3
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 5
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies:
@@ -14,7 +14,7 @@ dependencies:
     target: is-01m10zav5m1qxns81taqs7m9d8
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-27T06:43:17.725Z
-updated_at: 2026-08-27T15:07:54.396Z
+updated_at: 2026-12-30T15:36:20.284Z
 closed_at: 2026-08-27T15:07:54.395Z
 close_reason: Implemented in the documentation reorganization (phases 1-6).
 resolution: null

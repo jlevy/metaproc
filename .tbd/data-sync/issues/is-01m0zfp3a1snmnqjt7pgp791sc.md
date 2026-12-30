@@ -5,14 +5,14 @@ title: tbd review-github-pr shortcut points at a docs/project/reviews/ directory
 kind: chore
 status: closed
 priority: 3
-version: 2
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 4
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies: []
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-26T16:50:35.457Z
-updated_at: 2026-08-27T17:38:40.908Z
+updated_at: 2026-12-30T15:36:23.830Z
 closed_at: 2026-08-27T17:38:40.907Z
 close_reason: "Noted in AGENTS.md, placed outside the generated TBD INTEGRATION block so tbd setup cannot overwrite it: reviews go on the PR, and docs/project/reviews/ is not to be recreated."
 resolution: null

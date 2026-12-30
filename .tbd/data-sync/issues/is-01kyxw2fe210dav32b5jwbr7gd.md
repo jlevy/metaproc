@@ -5,15 +5,15 @@ title: Expose metaproc CLI version output
 kind: task
 status: closed
 priority: 3
-version: 3
-spec_path: docs/releases/v0.2.1.md
+version: 4
+spec_path: docs/project/releases/v0.2.1.md
 labels:
   - cli
   - release
 dependencies: []
 parent_id: is-01kzkxx9rxha6mkaswemn192sb
 created_at: 2026-08-01T05:17:11.490Z
-updated_at: 2026-08-09T19:19:19.981Z
+updated_at: 2026-12-30T15:36:32.959Z
 closed_at: 2026-08-09T19:19:19.980Z
 close_reason: Added eager metaproc --version from installed distribution metadata, covered installed and unavailable-metadata paths, and extended isolated wheel smoke; final make verify passed.
 ---

@@ -5,7 +5,8 @@ title: "[epic] Atomic file publication and filesystem-rules compliance"
 kind: epic
 status: open
 priority: 1
-version: 21
+version: 22
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 child_order_hints:
@@ -29,7 +30,7 @@ child_order_hints:
   - is-01m353dbbtcnx5ft2achfvzy2s
   - is-01m353dbr89c9fm5bcfc1a5r66
 created_at: 2026-09-22T17:32:05.913Z
-updated_at: 2026-09-22T18:03:27.189Z
+updated_at: 2026-12-30T15:34:36.434Z
 ---
 Metaproc writes run state, reports, manifests, leases, and artifacts to disk from many
 modules. Most of that already goes through Strif's `atomic_output_file`, but the rule was
@@ -69,47 +70,4 @@ reason, the exception list is written down, and the check fails on a new violati
 
 ## Notes
 
-## Landed
-
-Six children are closed. What shipped:
-
-- **mp-9ii5** — `devtools/check_atomic_writes.py`, wired into `devtools/lint.py`, so
-  `make lint-check` and CI enforce it with no workflow change. The package now has
-  **zero** unnamed truncating writes: every one either publishes atomically or carries
-  a `# write-contract:` marker with a reason.
-- **mp-op97** — every violation fixed. Nine credential sites moved off write-then-chmod
-  onto `metaproc.io.write_secret_text`, which creates the staged file at `0o600` before
-  the first byte lands. `~/.pi/agent/models.json` had no `chmod` at all.
-- **mp-buz2** — `metaproc.io` gained a named helper per contract, and roughly
-  twenty-five mkdir-then-stage sites collapsed onto `atomic_write_text(..., make_parents=True)`.
-- **mp-9lm5** — `PLW1514` enabled through `explicit-preview-rules`, 120 sites fixed.
-- **mp-bx26** — the two atomicity tests that could not fail replaced with failure
-  injection.
-- **mp-fk8o** — nine traversals sorted where the order was observable.
-
-## Worth knowing for the remaining children
-
-The atomicity test in mp-bx26 taught something that applies to the rest of this epic.
-The first version injected `data[: len(data) // 2]`, and it **passed against a
-deliberately non-atomic writer**. The rebuild appends a second item's events, so the
-first half of the new file is byte-identical to the old one: a truncated destination
-looked exactly unchanged. The fix was to inject a sentinel rather than a prefix.
-
-Any test written for the remaining beads should be mutation-checked the same way —
-break the implementation on purpose and confirm the test fails. Several of the open
-children (mp-xhr6, mp-f588, mp-32zk) are concurrency bugs where a test that cannot
-fail is the likeliest outcome.
-
-## What is left
-
-Thirteen children, none of them mechanical. Each changes behaviour and wants an
-owner's decision rather than a sweep:
-
-- Two reclaim races that break mutual exclusion (mp-xhr6, mp-f588).
-- One path with two contracts on it, where the atomic writer unlinks the inode a live
-  appender holds open (mp-32zk).
-- Three places that report success over a failure: a deleted post-mortem (mp-r16j), a
-  write-boundary check that passes when it could not run (mp-l96t), and batch commands
-  exiting zero after partial failure (mp-2rmg).
-- Log compaction against a live log (mp-t7c2) and the gzip staging collision (mp-rzoe).
-- The rest are smaller: mp-uy5y, mp-0hkt, mp-n0fg, mp-k29g, mp-a3mr.
+2026-12-30 reconciliation (post-v0.8.1): 9 of 19 children closed (including mp-xhr6, mp-f588, and mp-n0fg via xflock directory locking, slots.lock + atomic slots.json, and serialized state-file writes in v0.8.0/v0.8.1); 10 behavioral follow-ups remain open (mp-32zk, mp-r16j, mp-l96t, mp-t7c2, mp-uy5y, mp-rzoe, mp-0hkt, mp-k29g, mp-2rmg, mp-a3mr). Linked to governing Write Contracts doc and indexed in TODO.md.

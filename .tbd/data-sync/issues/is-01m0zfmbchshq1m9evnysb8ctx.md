@@ -5,14 +5,14 @@ title: Move the remaining repo-internal docs under docs/project
 kind: task
 status: closed
 priority: 2
-version: 3
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 5
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies: []
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-26T16:49:38.193Z
-updated_at: 2026-08-27T15:07:57.427Z
+updated_at: 2026-12-30T15:36:08.679Z
 closed_at: 2026-08-27T15:07:57.427Z
 close_reason: Superseded. Once the framework docs moved into the package, docs/ held only repository documentation, which is a coherent category; only releases/ moved to docs/project/. Recorded in the spec's Outcome.
 resolution: null

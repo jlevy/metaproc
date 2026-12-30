@@ -5,12 +5,13 @@ title: Clean up the wheel and workspace temp directories gcp-run leaves behind
 kind: bug
 status: open
 priority: 2
-version: 1
+version: 2
+spec_path: src/metaproc/docs/arch-file-io-utilities.md
 labels: []
 dependencies: []
 parent_id: is-01m352sgcsjsxpwnprykp8rpsv
 created_at: 2026-09-22T17:41:54.571Z
-updated_at: 2026-09-22T17:41:54.571Z
+updated_at: 2026-12-30T15:34:37.266Z
 ---
 `cloud/gcp/dispatch_artifacts.py:89` and `:244` each call `tempfile.mkdtemp(...)` with no
 registered cleanup.

@@ -5,8 +5,8 @@ title: Move the core documentation set into src/metaproc/docs
 kind: task
 status: closed
 priority: 1
-version: 16
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 18
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies:
@@ -38,7 +38,7 @@ dependencies:
     target: is-01m0zfmbchshq1m9evnysb8ctx
 parent_id: is-01m0zfkvtf12ag7e6y0rbdg7mw
 created_at: 2026-08-26T16:49:37.339Z
-updated_at: 2026-08-27T15:07:47.387Z
+updated_at: 2026-12-30T15:35:06.236Z
 closed_at: 2026-08-27T15:07:47.386Z
 close_reason: Implemented in the documentation reorganization (phases 1-6).
 resolution: null

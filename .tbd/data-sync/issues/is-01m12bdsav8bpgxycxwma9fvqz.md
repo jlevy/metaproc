@@ -5,13 +5,13 @@ title: Polish the README doc index and rename the concepts docs
 kind: task
 status: closed
 priority: 1
-version: 3
-spec_path: docs/project/specs/active/plan-2026-08-26-documentation-organization.md
+version: 4
+spec_path: docs/project/specs/done/plan-2026-08-26-documentation-organization.md
 labels:
   - docs
 dependencies: []
 created_at: 2026-08-27T19:33:52.090Z
-updated_at: 2026-08-27T19:39:55.729Z
+updated_at: 2026-12-30T15:35:48.877Z
 closed_at: 2026-08-27T19:39:55.728Z
 close_reason: "Done. Renames via repren (2 files, all references swept), README regrouped per review: Essential four docs in reading order, Architecture adjacent, Operator Runbooks, theory under Reference as background. Bold real titles for main docs, slugs elsewhere, pipe separators in Commands, em dashes removed. make verify green (4,449 passed)."
 resolution: null
