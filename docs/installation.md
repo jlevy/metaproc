@@ -23,7 +23,7 @@ uv python install 3.14
 Run an exact version without a persistent installation:
 
 ```shell
-uvx metaproc@0.8.0 --help
+uvx metaproc@0.8.1 --help
 ```
 
 For a persistent global tool installation:
@@ -36,7 +36,7 @@ metaproc --help
 Upgrade deliberately by naming the reviewed release:
 
 ```shell
-uv tool install --upgrade metaproc==0.8.0
+uv tool install --upgrade metaproc==0.8.1
 ```
 
 Optional extras isolate browser and Google Cloud dependencies:

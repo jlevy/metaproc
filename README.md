@@ -33,7 +33,7 @@ Metaproc requires Python 3.14 or newer and uses [uv](https://docs.astral.sh/uv/)
 exact release without a persistent installation:
 
 ```shell
-uvx metaproc@0.8.0 --help
+uvx metaproc@0.8.1 --help
 ```
 
 For a persistent tool installation:

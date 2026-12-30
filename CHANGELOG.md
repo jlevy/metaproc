@@ -7,6 +7,8 @@ development series.
 
 ## [Unreleased][unreleased]
 
+## [0.8.1][] - 2026-12-30
+
 ### Added
 
 - **First-class external data sources, flowing artifacts, merge hubs, and Data Flow
@@ -16,8 +18,8 @@ development series.
   `VizModel` projects data sources, step-to-step and public-output artifacts, and
   per-step `fan_in_count` merge-hub metrics into both the interactive **Visual** DAG
   (with a `Sources` toggle, `combines N streams` pills, `"How Data Combines"` side-panel
-  callout, and clickable `https://` source links) and a new **`Data Flow`** tab
-  summarizing inputs, stage-by-stage joins, and flowing/published artifacts.
+  callout, and clickable `http://`/`https://` source links) and a new **`Data Flow`**
+  tab summarizing inputs, stage-by-stage joins, and flowing/published artifacts.
 - **Wall-clock operational run overlay on process topology.** Passing `?run_dir=...` to
   the `process-spec` Visual view overlays live `NodeProgress` badges (including on
   collapsed composite step headers) and a clickable **Execution Timeline** bar strip
@@ -44,8 +46,15 @@ development series.
 - **Metabrowser plugin upgraded to Plugin SDK 0.9 (`metabrowser==0.19.0`).** Migrated
   the Metaproc Metabrowser plugin manifest and entry point from SDK 0.5 to SDK 0.9
   (`requires = ["markdown", "agents"]`, `mb.plugins.load(...)`), updated the `browser`
-  extra to `metabrowser==0.19.0` and `softschema>=0.11.0,<0.12`, and added plugin-owned
-  Lucide fallback icons for Metaproc node kinds.
+  extra to `metabrowser==0.19.0`, raised the core `softschema` floor to
+  `>=0.11.0,<0.12`, and added plugin-owned Lucide fallback icons for Metaproc node
+  kinds.
+- **Shipped manuals and bundled Agent Skill audited and restructured.** Restructured
+  `metaproc-design.md` (`metaproc help design`) with semantic headings, promoted
+  `arch-auth` (`arch-authentication.md`) and `arch-execution`
+  (`arch-execution-model.md`) to Approved, aligned all 18 shipped manuals and the
+  bundled Agent Skill with the v0.8 runtime, and restored the `README.md` Commands
+  table.
 
 ## [0.8.0][] - 2026-12-29
 
@@ -1757,7 +1766,8 @@ These documentation changes altered no runtime behavior, artifact shape, or CLI 
   implicitly. Schemas consumed through Metaproc must be self-contained: use local `$defs`
   references or a registered Pydantic model instead of network-resolved references.
 
-[unreleased]: https://github.com/jlevy/metaproc/compare/v0.8.0...HEAD
+[unreleased]: https://github.com/jlevy/metaproc/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/jlevy/metaproc/releases/tag/v0.8.1
 [0.8.0]: https://github.com/jlevy/metaproc/releases/tag/v0.8.0
 [0.7.0]: https://github.com/jlevy/metaproc/releases/tag/v0.7.0
 [0.6.1]: https://github.com/jlevy/metaproc/releases/tag/v0.6.1
