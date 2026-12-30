@@ -10,7 +10,7 @@ exclude-newer-span = "P14D"
 flowmark-rs = "2026-07-16T00:00:00Z"
 frontmatter-format = "2026-10-26T06:27:00Z"
 metabrowser = "2026-12-28T05:15:00Z"
-xflock = "2026-12-28T15:08:00Z"
+xflock = "2026-12-30T06:57:00Z"
 
 [[package]]
 name = "annotated-doc"
@@ -1030,7 +1030,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.24.1" },
     { name = "uvicorn", marker = "extra == 'browser'", specifier = ">=0.44.0" },
     { name = "watchfiles", marker = "extra == 'browser'", specifier = ">=1.1.1" },
-    { name = "xflock", specifier = ">=0.2.0" },
+    { name = "xflock", specifier = ">=0.3.0" },
 ]
 provides-extras = ["browser", "gcp", "gcp-batch"]
 
@@ -1789,9 +1789,9 @@ wheels = [
 
 [[package]]
 name = "xflock"
-version = "0.2.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ad/3c/b30e7101741fe34ce0a2cbdf698fc4b1170b8efab78dbe9e3e3cae3e000a/xflock-0.2.0.tar.gz", hash = "sha256:d9128b25c2b80e3095ec6f4f7c9f349b75650ac7ae7d1baf7f5623579ed2029e", size = 171622, upload-time = "2026-12-28T15:06:27.109Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/01/a44e69ab0a8d1975f941445ad9ff1df41208cff9404d8316289f6872d3b8/xflock-0.3.0.tar.gz", hash = "sha256:0219f4d520f800bfee8fd9d4dfa91dab4470e96cc2674aef9415556009f62cea", size = 209788, upload-time = "2026-12-30T06:55:16.207Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/70/f1/018f253ba09f290262fcb57f16f3bd670a68fc896887c522592165776b8e/xflock-0.2.0-py3-none-any.whl", hash = "sha256:9ebf4bfe893dc882ced56ef896692893636a5806986bea04a45e714b3b831d85", size = 67087, upload-time = "2026-12-28T15:06:26.311Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/83/78229669eddd22820d357c94e02bdd8cfa61aaf272fdabb12b4e8041f0d8/xflock-0.3.0-py3-none-any.whl", hash = "sha256:894ff677455fdae8b077521244c2a9cea20da99ac756245d36bd30126bdeafe9", size = 85259, upload-time = "2026-12-30T06:55:15.283Z" },
 ]

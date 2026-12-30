@@ -23,7 +23,6 @@ from __future__ import annotations
 import json as _json
 import logging
 import os
-import shlex
 import subprocess
 import sys
 import time
@@ -34,7 +33,7 @@ from typing import Any
 import typer
 from strif import atomic_output_file
 from xflock import (
-    ForeignEntriesLeftoverError,
+    InvalidLockContainerError,
     LockTimeoutError,
     XfLock,
     XfLockError,
@@ -74,16 +73,7 @@ def _release_checkpoint_lock(
 ) -> bool:
     """Release *lock_lease*; return True when done or False to retry on transient OSError."""
     try:
-        released = lock_lease.release()
-    except ForeignEntriesLeftoverError as exc:
-        log.warning(
-            "resume-daemon: released lock %s (token %s), foreign entries remain (%s); "
-            "remove them so the next scan can acquire it",
-            lock_path,
-            lock_lease.token,
-            ", ".join(exc.entries),
-        )
-        return True
+        released = lock_lease.release(on_foreign_entries="warn")
     except (XfLockError, OSError) as exc:
         retryable = isinstance(exc, OSError)
         if retrying and retryable:
@@ -92,11 +82,10 @@ def _release_checkpoint_lock(
         suffix = " (will retry on next scan)" if retryable else ""
         log.warning(
             "resume-daemon: failed to release lock %s%s; if it remains stuck after "
-            "confirming no re-dispatch is active, run: xflock release --token %s -- %s",
+            "confirming no re-dispatch is active, run: %s",
             lock_path,
             suffix,
-            shlex.quote(lock_lease.token),
-            shlex.quote(str(lock_path)),
+            lock_lease.release_command(),
             exc_info=True,
         )
         return not retryable
@@ -235,6 +224,24 @@ def resume_daemon_cmd(
                         "resume-daemon: skipping %s until its lock is free (holder_state=%s): %s",
                         checkpoint_path,
                         exc.holder_state,
+                        exc,
+                    )
+                continue
+            except InvalidLockContainerError as exc:
+                state_key = (exc.record_token, f"invalid_container:{exc.reason}")
+                if stuck_locks.get(lock_path) == state_key:
+                    log.debug(
+                        "resume-daemon: skipping %s (still invalid container: %s)",
+                        checkpoint_path,
+                        exc.reason,
+                    )
+                else:
+                    stuck_locks[lock_path] = state_key
+                    log.warning(
+                        "resume-daemon: skipping %s until its lock is free "
+                        "(invalid container: %s): %s",
+                        checkpoint_path,
+                        exc.reason,
                         exc,
                     )
                 continue

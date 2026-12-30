@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from xflock import xflock
+from xflock import inspect_xflock, xflock
 
 from metaproc.io.claimed_items import (
     CLAIM_LOCK_DIR,
@@ -65,7 +65,7 @@ class TestStepClaimLock:
 
     def test_claim_releases_lock_directory(self, tmp_path: Path) -> None:
         assert claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL") is True
-        assert not self._lock_path(tmp_path, "generate-record").exists()
+        assert inspect_xflock(self._lock_path(tmp_path, "generate-record")).status == "unlocked"
 
     def test_stale_lock_is_reclaimed(self, tmp_path: Path) -> None:
         lock_path = self._lock_path(tmp_path, "generate-record")
@@ -74,7 +74,7 @@ class TestStepClaimLock:
             check=True,
             timeout=15.0,
         )
-        assert lock_path.is_dir()
+        assert inspect_xflock(lock_path).status == "locked"
 
         assert claim_item(tmp_path, "generate-record", worker_id="0", item="AAPL") is True
 

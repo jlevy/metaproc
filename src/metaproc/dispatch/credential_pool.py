@@ -942,7 +942,9 @@ class LocalFilesystemBackend:
 
         validate_operator_label(label)
         self._ensure_private_parent_dir()
-        with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=False):
+        with xflock(
+            self._lock_path, timeout=self._lock_timeout_s, make_parents=False, private=True
+        ):
             current_etag = self._compute_etag()
             if expected_etag is not None and current_etag != expected_etag:
                 msg = (
@@ -1021,7 +1023,9 @@ class LocalFilesystemBackend:
 
     def delete_entry(self, adapter: str, label: str) -> None:
         try:
-            with xflock(self._lock_path, timeout=self._lock_timeout_s, make_parents=False):
+            with xflock(
+                self._lock_path, timeout=self._lock_timeout_s, make_parents=False, private=True
+            ):
                 doc = self._load_document()
                 adapters = doc.get("adapters")
                 if not isinstance(adapters, dict):

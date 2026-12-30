@@ -25,6 +25,7 @@ from typing import cast
 from strif import atomic_write_text
 from xflock import (
     ForeignEntriesLeftoverError,
+    LockCancelledError,
     LockLostError,
     LockTimeoutError,
     XfLockError,
@@ -229,7 +230,12 @@ class HostAdmissionGate:
     def release(self, lease: HostAdmissionLease) -> None:
         """Release *lease* if this process still owns its token."""
         try:
-            with xflock(self._lock_path, timeout=_LOCK_OP_TIMEOUT_S, make_parents=False):
+            with xflock(
+                self._lock_path,
+                timeout=_LOCK_OP_TIMEOUT_S,
+                make_parents=False,
+                on_foreign_entries="warn",
+            ):
                 slots = _read_slots_map(self._state_path)
                 key = str(lease.slot_id)
                 current = slots.get(key)
@@ -262,7 +268,12 @@ class HostAdmissionGate:
     ) -> None:
         """Stamp the launched child identity onto an acquired lease."""
         try:
-            with xflock(self._lock_path, timeout=_LOCK_OP_TIMEOUT_S, make_parents=False):
+            with xflock(
+                self._lock_path,
+                timeout=_LOCK_OP_TIMEOUT_S,
+                make_parents=False,
+                on_foreign_entries="warn",
+            ):
                 slots = _read_slots_map(self._state_path)
                 key = str(lease.slot_id)
                 current = slots.get(key)
@@ -313,7 +324,12 @@ class HostAdmissionGate:
     ) -> HostAdmissionLease | None:
         lease: HostAdmissionLease | None = None
         try:
-            with xflock(self._lock_path, timeout=lock_timeout_s, make_parents=True):
+            with xflock(
+                self._lock_path,
+                timeout=lock_timeout_s,
+                make_parents=True,
+                cancel_event=cancelled,
+            ):
                 if cancelled is not None and cancelled.is_set():
                     return None
                 slots = _read_slots_map(self._state_path)
@@ -364,7 +380,7 @@ class HostAdmissionGate:
                     )
                     break
             return lease
-        except LockTimeoutError:
+        except LockTimeoutError, LockCancelledError:
             return None
         except ForeignEntriesLeftoverError as exc:
             log.warning(

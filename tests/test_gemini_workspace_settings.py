@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from xflock import inspect_xflock
 
 from metaproc.adapters.gemini_cli import GeminiCliAdapter
 from metaproc.io import write_secret_text
@@ -106,11 +107,14 @@ def test_workspace_settings_refuse_file_created_during_publication(
         )
     assert settings_path.read_text(encoding="utf-8") == original
     names = sorted(path.name for path in settings_path.parent.iterdir())
-    assert set(names) <= {"settings.json", ".metaproc-settings.lock.locktmp"}
+    assert set(names) <= {"settings.json", ".metaproc-settings.lock"}
     assert "settings.json" in names
-    sidecar = settings_path.parent / ".metaproc-settings.lock.locktmp"
-    if sidecar.exists():
-        assert list(sidecar.iterdir()) == []
+    assert not (settings_path.parent / ".metaproc-settings.lock.locktmp").exists()
+    lock_dir = settings_path.parent / ".metaproc-settings.lock"
+    assert lock_dir.is_dir()
+    assert inspect_xflock(lock_dir).status == "unlocked"
+    assert stat.S_IMODE(lock_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((lock_dir / ".xflock-f02").stat().st_mode) == 0o600
 
 
 # What v0.6.1 wrote for a workspace-scope step whose native_settings set `tools.core`,

@@ -172,26 +172,36 @@ destination is briefly absent, and `status.yaml`, `process-status.yaml`,
 
 Shared-filesystem mutual exclusion uses [`xflock`](https://github.com/jlevy/xflock)
 (`xflock.xflock` for scoped critical sections, `xflock.acquire_xflock` for leases held
-across calls, `xflock.inspect_xflock` for read-only inspection, and
-`xflock.is_valid_lock_name` for validating lock filenames; lock errors inherit from
-`xflock.XfLockError`). Do not use `flock(2)`, `fcntl`, `filelock`, or `portalocker`:
-kernel-held advisory locks do not fail closed or remain inspectable across NFS,
-Filestore, and SMB.
+across calls, `xflock.inspect_xflock` for read-only inspection, `xflock.clean_xflock`
+for offline container cleanup, and `xflock.is_valid_lock_name` for validating lock
+filenames; lock errors inherit from `xflock.XfLockError`, including
+`InvalidLockContainerError` and `LockCancelledError`). Do not use `flock(2)`, `fcntl`,
+`filelock`, or `portalocker`: kernel-held advisory locks do not fail closed or remain
+inspectable across NFS, Filestore, and SMB.
 
-Each lock is a directory `<path>` containing an `owner-<token>.json` record, paired with
-a sibling staging directory (`<parent>/.<name>.locktmp/`, or `<parent>/<name>.locktmp/`
-when `<name>` already starts with `.`) used during atomic acquisition and reclamation.
+Each lock is a persistent, self-contained directory `<path>/` (`f02` format) marked by
+an immutable zero-byte `<path>/.xflock-f02` file, holding active owner metadata at
+`<path>/held/owner-<token>.json` with transient staging and retirement state inside
+`<path>/` and no sibling `.locktmp/` directories.
+Because idle `<path>/` containers remain on disk after release, check lock state with
+`inspect_xflock(path)` rather than `path.exists()`, and remove idle containers offline
+with `clean_xflock` or `xflock clean`. Pass `private=True` for owner-only credential and
+settings locks (`0o700`/`0o600` on POSIX) and `cancel_event` when an async caller needs
+cooperative cancellation while contending for a lock.
 `xflock` reclaims locks automatically only when the recorded owner is on the same host,
 boot, and PID namespace and its process is proven dead; remote locks or directories with
-unrecognized entries stay held rather than being evicted by age.
-Upgrading from v0.7.0 is non-rolling because v0.7.0 created empty lock directories that
-POSIX `rename(2)` can replace; stop active runs before upgrading.
+unrecognized entries stay held rather than being evicted by age, and legacy `f01` or
+non-lock directories fail fast with `InvalidLockContainerError`. Upgrading from Metaproc
+v0.8.0 (`xflock` 0.2.x `f01`) is non-rolling because `f01` and `f02` callers cannot
+share a lock path concurrently: stop active runs and remove any leftover legacy `f01`
+lock directories (from crashed v0.8.0 runs) and `*.locktmp/` directories before
+upgrading, and run `xflock clean` before rolling back.
 When a lock is left behind by a dead remote host, inspect and release it with the
 `xflock` CLI procedure in
 [Clearing Stuck Locks](metaproc-operator-reference.md#clearing-stuck-locks).
 For full protocol and CLI details, see the
-[xflock reference](https://github.com/jlevy/xflock/blob/v0.2.0/docs/xflock-reference.md)
-and [xflock CLI guide](https://github.com/jlevy/xflock/blob/v0.2.0/docs/xflock-cli.md).
+[xflock reference](https://github.com/jlevy/xflock/blob/v0.3.0/docs/xflock-reference.md)
+and [xflock CLI guide](https://github.com/jlevy/xflock/blob/v0.3.0/docs/xflock-cli.md).
 
 ## Compressed Artifacts
 

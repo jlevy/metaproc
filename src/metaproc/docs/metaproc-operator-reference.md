@@ -1488,17 +1488,27 @@ owner token, then release that exact token:
 ```bash
 uv --config-file uv.toml run --frozen xflock inspect -- '/path/to/lock.lock'
 uv --config-file uv.toml run --frozen xflock release --token '<owner-token>' -- '/path/to/lock.lock'
+uv --config-file uv.toml run --frozen xflock clean -- '/path/to/lock.lock'
 ```
 
-Pass `--json` to either command for machine-readable output.
-Outside a Metaproc checkout, run `uvx --from 'xflock==0.2.0' xflock ...` (or pass
-`--no-build --exclude-newer-package 'xflock=2026-12-28T15:08:00Z'` if your uv
+Pass `--json` to any command for machine-readable output.
+Outside a Metaproc checkout, run `uvx --from 'xflock==0.3.0' xflock ...` (or pass
+`--no-build --exclude-newer-package 'xflock=2026-12-30T06:57:00Z'` if your uv
 configuration enforces a cool-off window).
 
-`xflock release` returns exit code `0` when the token was retired and the lock directory
+`xflock release` returns exit code `0` when the token was retired and `<lock>/held/`
 removed, `1` if the lock was already free or held by a different token, and `73` if the
-token was retired but unexpected foreign files remain inside the lock directory; confirm
-no process is using those files and remove them before removing the lock directory.
+token was retired but unexpected foreign files remain inside `<lock>/held/`; confirm no
+process is using those files and remove them from `<lock>/held/` so subsequent
+acquisitions can proceed.
+Idle `xflock` containers remain on disk holding only `.xflock-f02`, so directory
+existence does not mean a lock is held—always check with `xflock inspect`, and use
+`xflock clean` offline when no process is touching the path to remove an idle container.
+
+Upgrading from Metaproc v0.8.0 (`xflock` 0.2.x `f01`) to `xflock` 0.3.0 (`f02`) is
+non-rolling: stop active runs and remove any leftover legacy `f01` lock directories
+(from crashed v0.8.0 runs) and `*.locktmp/` directories before starting processes on
+0.3.0, and run `xflock clean` on idle containers before rolling back.
 
 ### Spend Cap and Breaker Stops
 

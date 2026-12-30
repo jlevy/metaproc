@@ -18,7 +18,15 @@ from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
-from xflock import LockWrongProcessError, XfLock, acquire_xflock, xflock
+from xflock import (
+    ForeignEntriesPolicy,
+    LockTimeoutError,
+    LockWrongProcessError,
+    XfLock,
+    acquire_xflock,
+    inspect_xflock,
+    xflock,
+)
 
 from metaproc.cli import app
 from metaproc.commands.resume_daemon import _find_pending_checkpoints
@@ -275,9 +283,9 @@ class TestResumeDaemon:
                 ],
             )
             assert result.exit_code == 0
-            # Checkpoint + lock still there.
+            # Checkpoint + lock still held.
             assert pending[0].exists()
-            assert lock.exists()
+            assert inspect_xflock(lock).status == "locked"
 
     def test_max_iters_limit_honored(self, tmp_path, runner):
         # Fresh runs dir with NO checkpoints → daemon just polls and
@@ -296,13 +304,25 @@ class TestResumeDaemon:
         )
         assert result.exit_code == 0
 
+    @pytest.mark.parametrize(
+        ("entry_name", "expected_reason"),
+        [
+            ("foreign.txt", "not_a_lock"),
+            ("owner-20261228T000000Z-000001-abcdef0123456789abcd.json", "legacy_f01_lock"),
+        ],
+    )
     def test_stuck_lock_warning_deduped_across_scans(
-        self, tmp_path: Path, runner: CliRunner, caplog: pytest.LogCaptureFixture
+        self,
+        tmp_path: Path,
+        runner: CliRunner,
+        caplog: pytest.LogCaptureFixture,
+        entry_name: str,
+        expected_reason: str,
     ) -> None:
         cp_path = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
         lock = cp_path.with_suffix(".yaml.lock")
         lock.mkdir()
-        (lock / "foreign.txt").write_text("stuck", encoding="utf-8")  # holder_state="invalid"
+        (lock / entry_name).write_text("{}", encoding="utf-8")
 
         with caplog.at_level(logging.WARNING, logger="metaproc.commands.resume_daemon"):
             result = runner.invoke(
@@ -321,6 +341,40 @@ class TestResumeDaemon:
         assert result.exit_code == 0
         stuck_warnings = [r for r in caplog.records if "until its lock is free" in r.getMessage()]
         assert len(stuck_warnings) == 1
+        assert f"invalid container: {expected_reason}" in stuck_warnings[0].getMessage()
+
+    def test_remote_lock_timeout_warning_deduped_across_scans(
+        self, tmp_path: Path, runner: CliRunner, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cp_path = self._write_checkpoint(tmp_path, "r1", "predict", cooling_until_ts=0)
+        lock = cp_path.with_suffix(".yaml.lock")
+        err = LockTimeoutError(
+            "held on remote host",
+            lock_path=lock,
+            holder_token="20261228T000000Z-000001-abcdef0123456789abcd",
+            holder_state="unknown",
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="metaproc.commands.resume_daemon"),
+            patch("metaproc.commands.resume_daemon.acquire_xflock", side_effect=err),
+        ):
+            result = runner.invoke(
+                app,
+                [
+                    "resume-daemon",
+                    "--runs-dir",
+                    str(tmp_path),
+                    "--max-iters",
+                    "3",
+                    "--poll-interval-s",
+                    "0",
+                    "--dry-run",
+                ],
+            )
+        assert result.exit_code == 0
+        stuck_warnings = [r for r in caplog.records if "until its lock is free" in r.getMessage()]
+        assert len(stuck_warnings) == 1
+        assert "holder_state=unknown" in stuck_warnings[0].getMessage()
 
     def test_pending_release_retries_on_next_scan(self, tmp_path: Path, runner: CliRunner) -> None:
         cp_path = self._write_checkpoint(
@@ -335,11 +389,14 @@ class TestResumeDaemon:
                 self._inner = inner
                 self.token = inner.token
 
-            def release(self) -> bool:
+            def release_command(self) -> str:
+                return self._inner.release_command()
+
+            def release(self, *, on_foreign_entries: ForeignEntriesPolicy = "raise") -> bool:
                 attempts["release"] += 1
                 if attempts["release"] == 1:
                     raise OSError("transient NFS EIO")
-                return self._inner.release()
+                return self._inner.release(on_foreign_entries=on_foreign_entries)
 
         def flaky_acquire(path: Path, **kwargs: Any) -> _FlakyLease:
             return _FlakyLease(real_acquire(path, **kwargs))
@@ -361,7 +418,7 @@ class TestResumeDaemon:
         assert result.exit_code == 0
         # Iter 1: failed release (#1); iter 2: retry succeeds (#2) + fresh scan acquires/releases (#3).
         assert attempts["release"] == 3
-        assert not lock.exists()
+        assert inspect_xflock(lock).status == "unlocked"
 
     def test_xflock_error_release_hint_uses_shell_quoting_and_does_not_retry(
         self, tmp_path: Path, runner: CliRunner, caplog: pytest.LogCaptureFixture
@@ -377,13 +434,18 @@ class TestResumeDaemon:
             lease = acquire_xflock(path, **kwargs)
             held.append(lease)
 
-            def fail_release() -> bool:
+            def fail_release(*, on_foreign_entries: ForeignEntriesPolicy = "raise") -> bool:
+                del on_foreign_entries
                 attempts["release"] += 1
                 raise LockWrongProcessError(
                     "wrong pid", lock_path=lock, token=lease.token, owner_pid=1, current_pid=2
                 )
 
-            return SimpleNamespace(token=lease.token, release=fail_release)
+            return SimpleNamespace(
+                token=lease.token,
+                release=fail_release,
+                release_command=lease.release_command,
+            )
 
         try:
             with (

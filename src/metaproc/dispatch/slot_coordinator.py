@@ -50,7 +50,6 @@ from typing import TYPE_CHECKING, Any
 
 from strif import atomic_output_file
 from xflock import (
-    ForeignEntriesLeftoverError,
     LockTimeoutError,
     XfLock,
     XfLockError,
@@ -256,7 +255,7 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> XfLock:
     timeout_s = _vehicle_b_lock_timeout_s()
     _ensure_private_lock_parent(lock_path)
     try:
-        return acquire_xflock(lock_path, timeout=timeout_s, make_parents=False)
+        return acquire_xflock(lock_path, timeout=timeout_s, make_parents=False, private=True)
     except LockTimeoutError as exc:
         msg = f"V-B safe-mode: {exc}"
         if exc.holder_state in ("running", "contended"):
@@ -275,6 +274,7 @@ def _acquire_vehicle_b_label_lock(lock_path: Path) -> XfLock:
             lock_path=exc.lock_path,
             holder_token=exc.holder_token,
             holder_state=exc.holder_state,
+            holder_owner=exc.holder_owner,
         ) from exc
 
 
@@ -283,21 +283,14 @@ def _release_vehicle_b_label_lock(lock_lease: XfLock) -> None:
     if lock_lease.released:
         return
     try:
-        released = lock_lease.release()
-    except ForeignEntriesLeftoverError as exc:
-        log.warning(
-            "V-B safe-mode: released per-label lock %s (token %s), but foreign entries "
-            "remain (%s); remove them before the next acquisition",
-            lock_lease.lock_path,
-            lock_lease.token,
-            ", ".join(exc.entries),
-        )
-        return
+        released = lock_lease.release(on_foreign_entries="warn")
     except XfLockError, OSError:
         log.warning(
-            "V-B safe-mode: failed to release per-label lock %s (token %s)",
+            "V-B safe-mode: failed to release per-label lock %s (token %s); if it remains stuck "
+            "after confirming no dispatch is active, run: %s",
             lock_lease.lock_path,
             lock_lease.token,
+            lock_lease.release_command(),
             exc_info=True,
         )
         return

@@ -123,7 +123,7 @@ class TestAcquireLease:
             assert info.status == "locked"
             assert info.token is not None
 
-        assert not lock_path.exists()
+        assert inspect_xflock(lock_path).status == "unlocked"
 
     def test_lease_write_lock_raises_lock_lost_when_released_externally(
         self, tmp_path: Path
@@ -136,7 +136,7 @@ class TestAcquireLease:
                 assert info.token is not None
                 assert release_xflock(lock_path, token=info.token) is True
 
-        assert not lock_path.exists()
+        assert inspect_xflock(lock_path).status == "unlocked"
 
     def test_lease_write_lock_reclaims_dead_same_host_owner(self, tmp_path: Path) -> None:
         lock_path = _lease_lock_path(tmp_path)
@@ -145,12 +145,12 @@ class TestAcquireLease:
             check=True,
             timeout=15.0,
         )
-        assert lock_path.is_dir()
+        assert inspect_xflock(lock_path).status == "locked"
 
         with _lease_write_lock(tmp_path):
-            assert lock_path.is_dir()
+            assert inspect_xflock(lock_path).status == "locked"
 
-        assert not lock_path.exists()
+        assert inspect_xflock(lock_path).status == "unlocked"
 
     def test_lease_write_lock_does_not_reclaim_live_same_host_owner_by_age(
         self, tmp_path: Path
@@ -159,6 +159,7 @@ class TestAcquireLease:
         lease = acquire_xflock(lock_path, timeout=1.0, make_parents=True)
         try:
             old = time.time() - 3600
+            os.utime(lock_path / "held", (old, old))
             os.utime(lock_path, (old, old))
 
             with (
@@ -170,9 +171,33 @@ class TestAcquireLease:
                     pass
             assert lease.token in str(exc_info.value)
 
-            assert lock_path.is_dir()
+            assert inspect_xflock(lock_path).token == lease.token
         finally:
             assert lease.release() is True
+
+    @pytest.mark.parametrize(
+        "entry_name",
+        [
+            "foreign.txt",
+            "owner-20261228T000000Z-000001-abcdef0123456789abcd.json",
+        ],
+    )
+    def test_invalid_lock_container_raises_cli_error_and_release_degrades_gracefully(
+        self, tmp_path: Path, entry_name: str
+    ) -> None:
+        lease_path = acquire_lease(tmp_path)
+        lock_path = _lease_lock_path(tmp_path)
+        # Replace idle f02 container with a foreign dir or legacy f01 lock dir.
+        (lock_path / ".xflock-f02").unlink()
+        (lock_path / entry_name).write_text("{}", encoding="utf-8")
+
+        with pytest.raises(CLIError, match="Invalid lease lock container"):
+            acquire_lease(tmp_path)
+
+        # Teardown / clear must warn and return cleanly rather than aborting cleanup.
+        assert clear_orchestrator_lease(tmp_path) is False
+        release_lease(tmp_path)
+        assert lease_path.exists()
 
 
 class TestUpdateHeartbeat:
@@ -312,12 +337,16 @@ class TestLeaseLiveness:
         with pytest.raises(CLIError, match="Another orchestrator holds the lease"):
             acquire_lease(tmp_path)
 
-        # Future ISO timestamp + old mtime -> stale, allow takeover.
+        # Future ISO timestamp + old mtime -> stale, allow takeover even when
+        # the persistent f02 lock container itself had an older idle mtime.
         remote["last_heartbeat_at"] = "2099-01-01T00:00:00"
         with atomic_output_file(lease_path) as tmp:
             Path(tmp).write_text(to_yaml_string(remote), encoding="utf-8")
         old_mtime = time.time() - 600
         os.utime(lease_path, (old_mtime, old_mtime))
+        lock_path = _lease_lock_path(tmp_path)
+        assert lock_path.is_dir()
+        os.utime(lock_path, (old_mtime - 600, old_mtime - 600))
 
         acquired = acquire_lease(tmp_path)
         assert read_yaml_file(acquired)["owner_pid"] == os.getpid()

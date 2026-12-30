@@ -449,3 +449,25 @@ def test_acquire_cancellation_mid_commit_does_not_leak_slot(
 
     asyncio.run(_run())
     assert list_host_admission_slots(root_dir=root) == []
+
+
+def test_acquire_cancellation_during_lock_contention_returns_promptly(tmp_path: Path) -> None:
+    from xflock import xflock  # noqa: PLC0415 -- test-only lock contention setup
+
+    root = tmp_path / "slots"
+    lock_path = root / "local-agents" / "slots.lock"
+    gate = HostAdmissionGate(root_dir=root, limit=1, poll_interval_s=0.05, acquire_timeout_s=30.0)
+
+    async def _run() -> float:
+        with xflock(lock_path, timeout=1.0, make_parents=True):
+            task = asyncio.create_task(gate.acquire(label="blocked", pool_id="p"))
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - started
+
+    elapsed = asyncio.run(_run())
+    assert elapsed < 1.0
+    assert list_host_admission_slots(root_dir=root) == []

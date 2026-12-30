@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import psutil
 import pytest
+from xflock import inspect_xflock
 
 from metaproc import paths as paths_mod
 from metaproc.adapters.base import AuthFailureClassification
@@ -1124,7 +1125,9 @@ def test_cancellation_during_scalar_credential_acquisition_releases_ownership(
         assert acquisition_finished.wait(timeout=2)
         assert not any(coordinator.active_counter.snapshot().values())
         assert active_counts_at_event == [0]
-        assert not vehicle_b_label_lock_path(adapter.adapter_type, "login").exists()
+        assert inspect_xflock(vehicle_b_label_lock_path(adapter.adapter_type, "login")).status == (
+            "unlocked"
+        )
         assert not list((runs_dir / run_id / ".state" / "auth").rglob("credential.txt"))
         assert context.leaf_semaphore is not None
         assert context.leaf_semaphore._value == 1  # noqa: SLF001 - ownership invariant

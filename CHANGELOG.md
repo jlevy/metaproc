@@ -25,6 +25,22 @@ development series.
 
 ### Changed
 
+- **Shared-filesystem locking upgraded to `xflock` 0.3.0 (`f02` container format).**
+  Upgraded `xflock` from `>=0.2.0` to `>=0.3.0`, moving directory locks to
+  self-contained persistent containers (`<lock>/.xflock-f02`,
+  `<lock>/held/owner-<token>.json`) with no sibling `.locktmp/` directories, fail-fast
+  `InvalidLockContainerError` on legacy `f01` or non-lock directories, and offline
+  `xflock clean` container removal.
+  Adopted `cancel_event` in `HostAdmissionGate` for immediate cancellation during lock
+  contention, `private=True` (`0o700`/`0o600`) on credential-pool, Vehicle B slot, and
+  Gemini workspace settings locks, `XfLock.release_command()` and
+  `InvalidLockContainerError` warning deduplication in `resume-daemon`,
+  `on_foreign_entries="warn"` on release paths, and `LockTimeoutError.holder_owner`
+  preservation in `SlotCoordinator`. **Non-rolling cutover from v0.8.0:** `xflock` 0.2.x
+  (`f01`) and 0.3.0 (`f02`) cannot share a lock path concurrently; stop active v0.8.0
+  runs and remove any leftover legacy `f01` lock directories (from crashed v0.8.0 runs)
+  and `*.locktmp/` directories before upgrading, and run `xflock clean` on idle
+  containers before rolling back.
 - **Metabrowser plugin upgraded to Plugin SDK 0.9 (`metabrowser==0.19.0`).** Migrated
   the Metaproc Metabrowser plugin manifest and entry point from SDK 0.5 to SDK 0.9
   (`requires = ["markdown", "agents"]`, `mb.plugins.load(...)`), updated the `browser`
