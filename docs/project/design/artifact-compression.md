@@ -69,7 +69,7 @@ writer that is offered a codec name outside the set is refused with the valid ch
 
 Zstandard comes from the standard library.
 That is why the package’s Python floor is 3.14: `compression.zstd` exists from that
-release, and the alternative — an optional third-party backend behind an import guard —
+release, and the alternative—an optional third-party backend behind an import guard—
 would have shipped a zstd that works only on the interpreters where the standard library
 already has it, with more code and a worse story.
 Raising the floor was the smaller change.

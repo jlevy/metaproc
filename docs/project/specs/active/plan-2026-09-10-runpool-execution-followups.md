@@ -8,17 +8,19 @@ tracking_bead: mp-7p3z
 ---
 # Plan: Execution Stability, Operator Diagnostics, and Flexibility
 
-**Date:** 2026-09-10 (last updated 2026-12-28)
+**Date:** 2026-09-10 (last updated 2026-12-30)
 
 **Status:** In review.
 F1–F3 are implemented in [pull request 75](https://github.com/jlevy/metaproc/pull/75);
 F6 (`mp-zmpo`) is resolved in
 [pull request 148](https://github.com/jlevy/metaproc/pull/148) (namespace-level
-`slots.lock` via `xflock` + atomic `slots.json`, with v0.8.0 non-rolling cutover); F4–F5
-and F7–F10 remain open.
-The pooled native-transcript preservation foundation for `mp-83g2` is implemented in
-[pull request 82](https://github.com/jlevy/metaproc/pull/82); direct-log discovery and
-drilldown remain open.
+`slots.lock` via `xflock` and atomic `slots.json`, upgraded to `xflock` 0.3.0 `f02` with
+cooperative `cancel_event` in
+[pull request 161](https://github.com/jlevy/metaproc/pull/161) / v0.8.1); F4–F5 and
+F7–F10 remain open.
+The pooled native-transcript preservation foundation for `mp-83g2` is
+implemented in [pull request 82](https://github.com/jlevy/metaproc/pull/82); direct-log
+discovery and drilldown remain open.
 
 ## Overview
 
@@ -52,7 +54,7 @@ finding.
 | --- | --- | --- | --- |
 | F4: run-level causes | `mp-4en5` | The same bead owns the bounded summary contract and its implementation. | This plan |
 | F5: host-safety rollout | `mp-p71a` | `mp-3c0g` produces broker and owned-launch behavior; `mp-g3si` integrates it under the retained RunPool. `mp-bd6v` remains the package epic. | [Host safety](plan-2026-09-01-runpool-host-safety.md) and [Safeproc](plan-2026-09-01-safeproc-local-incubation.md) |
-| F6: stale-slot replacement | `mp-zmpo` (closed) | Resolved in [pull request 148](https://github.com/jlevy/metaproc/pull/148) via namespace `slots.lock` (`xflock`) + atomic `slots.json` and v0.8.0 non-rolling cutover; future Safeproc broker mixed-client rollout stays under F5 (`mp-p71a`). | [Host safety](plan-2026-09-01-runpool-host-safety.md) |
+| F6: stale-slot replacement | `mp-zmpo` (closed) | Resolved in [pull request 148](https://github.com/jlevy/metaproc/pull/148) via namespace `slots.lock` (`xflock`) and atomic `slots.json` (upgraded to `xflock` 0.3.0 `f02` with `cancel_event` in [pull request 161](https://github.com/jlevy/metaproc/pull/161)); future Safeproc broker mixed-client rollout stays under F5 (`mp-p71a`). | [Host safety](plan-2026-09-01-runpool-host-safety.md) |
 | F7: durable publication and budgets | `mp-bawb` | `mp-82ls` owns `mp-rfnm`, `mp-2wtc`, `mp-c5wt`, `mp-g315`, and `mp-vu2v`. | This plan |
 | F8: admission waits and attempts | `mp-skoo` | `mp-ux0f` owns the correction. `mp-f5m5` is its duplicate; its exception-ordering and compatibility requirements are retained. | This plan |
 | F9: empty-run completion | `mp-q8xq` | The same bead owns the compatibility decision and implementation; `mp-rrfn` supplies broader recovery evidence. | This plan |
@@ -61,9 +63,9 @@ finding.
 F5, F7, F8, and F10 are acceptance gates for existing implementation work.
 Their blocking edges point to the relevant implementation beads.
 F6 closed with [pull request 148](https://github.com/jlevy/metaproc/pull/148)
-(`slots.lock` + atomic `slots.json` and deterministic concurrency tests), unblocking
-`mp-g3si`; future Safeproc broker mixed-client guarantees remain gated by F5
-(`mp-p71a`).
+(`slots.lock` and atomic `slots.json`, upgraded to `xflock` 0.3.0 `f02` in
+[pull request 161](https://github.com/jlevy/metaproc/pull/161)), unblocking `mp-g3si`;
+future Safeproc broker mixed-client guarantees remain gated by F5 (`mp-p71a`).
 
 ## Operator Diagnostics: No Unexplained Failure
 
@@ -190,51 +192,52 @@ available remain part of the unchecked acceptance criteria below.
 
 ## Implementation and Acceptance
 
-- [ ] **F4 — `mp-4en5`:** define a typed step outcome with bounded failure-class and
+- [ ] **F4 (`mp-4en5`):** define a typed step outcome with bounded failure-class and
   output-failure-kind counts plus durable source references.
   Reuse the existing fan-in collectors and expected rosters.
   Prove scalar, mapped, manual, and composite failures retain their causes in run
   summaries and process events, including items never reached.
   Review persisted reader compatibility before changing the summary shape.
-- [ ] **F5 — `mp-p71a`:** verify one coherent host budget, startup reservations and
+- [ ] **F5 (`mp-p71a`):** verify one coherent host budget, startup reservations and
   pacing, fail-closed admission on timeout and I/O errors, and independent containment.
   Cover scalar and mapped routes, mixed client versions and limits, broker failure,
   parent death with a surviving child, blocked-parent behavior, and unrelated host
   pressure. Retain RunPool as the queue and adaptive controller.
-- [x] **F6 — `mp-zmpo`:** resolved in
-  [pull request 148](https://github.com/jlevy/metaproc/pull/148) (`2c90186`).
+- [x] **F6 (`mp-zmpo`):** resolved in
+  [pull request 148](https://github.com/jlevy/metaproc/pull/148) (`2c90186`), with
+  `xflock` 0.3.0 (`f02`) and cooperative `cancel_event` adopted in
+  [pull request 161](https://github.com/jlevy/metaproc/pull/161) (v0.8.1).
   `host_admission.py` serializes all namespace slot mutations and stale reclamation
   under a single `xflock` (`slots.lock`) guarding an atomically written `slots.json`,
   eliminating per-slot `rmtree` replacement races, with deterministic concurrency and
-  mid-commit cancellation tests validated on macOS and Linux CI and v0.8.0 non-rolling
-  upgrade documented. Future Safeproc broker mixed-client rollout remains tracked under
-  F5 (`mp-p71a`).
-- [ ] **F7 — `mp-bawb`:** require current-generation commit acceptance (`mp-rfnm`),
+  mid-commit cancellation tests validated on macOS and Linux CI. Future Safeproc broker
+  mixed-client rollout remains tracked under F5 (`mp-p71a`).
+- [ ] **F7 (`mp-bawb`):** require current-generation commit acceptance (`mp-rfnm`),
   private output staging (`mp-2wtc`), and retry budgets derived across resumes
   (`mp-c5wt`). Cover force/resume while an old attempt finishes, rejected or superseded
   publication, partial output failure, and repeated resumes against one budget.
   Verify historical readers (`mp-g315`) and explicitly bound detached execution
   (`mp-vu2v`). Stored fence metadata and reference-reducer tests alone do not prove
   enforcement.
-- [ ] **F8 — `mp-skoo`:** use bounded, typed wait facts carrying gate, reason, elapsed
+- [ ] **F8 (`mp-skoo`):** use bounded, typed wait facts carrying gate, reason, elapsed
   time, identity, and release ownership.
   Catch `PoolSlotUnavailableError` before synthetic launch-failure records.
   Cover fail-fast, wait, and signal admission outcomes in scalar and fan-out paths.
   No prelaunch refusal may produce an execution attempt or consume its budget;
   production, replay, and resume must agree.
   Reuse the existing attempt boundary without introducing dormant retry-later policy.
-- [ ] **F9 — `mp-q8xq`:** distinguish an explicitly closed empty expansion from an
+- [ ] **F9 (`mp-q8xq`):** distinguish an explicitly closed empty expansion from an
   absent or unmaterialized roster.
   Decide whether completion needs an optional coverage/output requirement; preserve
   valid empty workflows and legacy runs.
   Test positive and negative CLI completion outcomes.
   Historical projection coverage tests do not establish this command-level contract.
-- [ ] **F10 — `mp-rrkw`:** verify one run-owned abort decision prevents new launches,
+- [ ] **F10 (`mp-rrkw`):** verify one run-owned abort decision prevents new launches,
   cancels and drains active siblings, and preserves the initiating cause and output
   evidence across nested scopes.
   Specify its interaction with tolerant fan-in and `continue_on_error` before closing
   `mp-cl0d` and the review finding.
-- [ ] **Remaining contract extensions — `mp-d019`:** complete plugin classifier
+- [ ] **Remaining contract extensions (`mp-d019`):** complete plugin classifier
   registration (`mp-3uaf`) and per-kind/label failure counts (`mp-m4vi`) against the
   [contract-failure design](../../design/contract-failure-primitives.md).
   Keep labels consumer-owned and preserve legacy records.

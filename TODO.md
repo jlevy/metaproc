@@ -13,11 +13,10 @@ listed on GitHub. See the [changelog](CHANGELOG.md) and
 - **Decide the Gemini `respectGitIgnore` default** (`mp-x1qh`): v0.4.0 shipped
   `respectGitIgnore: False`, so a Gemini step can read ignored files including `.env`.
   Disclosure has landed—the amended [v0.4.0 notes](docs/project/releases/v0.4.0.md)
-  carry it, the shipped design doc states it, and the
-  [v0.4.1](docs/project/releases/v0.4.1.md), [v0.5.0](docs/project/releases/v0.5.0.md),
-  and [v0.6.0](docs/project/releases/v0.6.0.md) notes repeat it as a standing caution—so
-  what remains is the behavior question disclosure does not settle: whether reading
-  ignored files should become opt-in per step or per profile.
+  carry it, the shipped design doc states it, and subsequent release notes through
+  [v0.8.1](docs/project/releases/v0.8.1.md) repeat it as a standing caution—so what
+  remains is the behavior question disclosure does not settle: whether reading ignored
+  files should become opt-in per step or per profile.
 
 ## Active Development
 
@@ -33,16 +32,29 @@ listed on GitHub. See the [changelog](CHANGELOG.md) and
 - **Execution stability, operator diagnostics, and flexibility** (`mp-7p3z`): the
   [active plan](docs/project/specs/active/plan-2026-09-10-runpool-execution-followups.md)
   puts prominent, actionable operator diagnostics first (`mp-5les`) and maps the
-  review’s seven open findings to implementation owners and acceptance evidence.
+  review’s six remaining open findings (F4–F5 and F7–F10; F6 closed via `xflock`
+  `slots.lock` and atomic `slots.json`, upgraded to `xflock` 0.3.0 `f02` with
+  cooperative cancellation in v0.8.1) to implementation owners and acceptance evidence.
   It also owns the mapped-scope follow-ons under `mp-82ls`, `mp-tibt`, and `mp-rrfn`;
   their existing pauses and evidence requirements remain in effect.
   Contract-failure extensions roll up through `mp-d019`: run-wide abort, plugin
   classifiers, and per-kind counts, with
   [design rationale](docs/project/design/contract-failure-primitives.md).
 
+- **Atomic file publication and filesystem-rules compliance** (`mp-ayff`):
+  write-contract enforcement (`devtools/check_atomic_writes.py`), `metaproc.io` helpers,
+  and lock and host-admission serialization shipped across nine closed children; ten
+  behavioral follow-ups remain (live-log compaction safety, `resource-events.jsonl`
+  append/replace collision, failed-attempt archive cleanup, symlink bounds, and
+  partial-failure exit codes), governed by
+  [Write Contracts](src/metaproc/docs/arch-file-io-utilities.md#write-contracts) (no
+  standalone plan spec).
+
 - **Model catalog compatibility** (`mp-qmr0`): the
   [follow-up plan](docs/project/specs/active/plan-2026-09-10-model-catalog-followups.md)
-  owns client upgrades, October Vertex retirements, and uncertain routes and pricing.
+  tracks remaining live route and pricing verification (`mp-jnws`) plus five
+  catalog-runtime follow-ups after the November and December refreshes closed client
+  compatibility (`mp-xgrd`) and retirement migrations (`mp-4w8q`).
   [Catalog maintenance](docs/project/model-catalog-maintenance.md) defines the recurring
   review procedure.
 
