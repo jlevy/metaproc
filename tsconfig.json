@@ -22,6 +22,7 @@
   "include": [
     "src/metaproc/metabrowser_plugin/plugin/**/*.js",
     "tests/dom/**/*.js",
+    "tests/fixtures/sample_plugin/**/*.js",
     "types/**/*.d.ts"
   ],
   "exclude": ["src/metaproc/metabrowser_plugin/plugin/elk.bundled.js"]

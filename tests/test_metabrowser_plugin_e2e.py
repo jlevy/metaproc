@@ -12,17 +12,19 @@ instead of jsdom — the SDK only needs ``window`` + a tiny ``document``
 stub at registration time, so a real DOM would add 150 MB of test deps
 for negligible gain.
 
-The test ALSO validates that --plugins-dir / METABROWSER_PLUGINS_DIRS
-plug into the same flow: a fixture plugin under tests/fixtures/sample_plugin/
-shows up in the loader's plugin list when passed as an extra dir.
+The directory fixture under tests/fixtures/sample_plugin/ must pass
+CLI discovery via METABROWSER_PLUGINS_DIRS and register its declared
+view through the SDK.
 """
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.resources
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -178,15 +180,24 @@ def test_namespace_rule_is_enforced(tmp_path: Path) -> None:
     )
 
 
-def test_extra_plugins_dir_is_loaded() -> None:
-    """A plugin directory passed as an extra arg goes through the same
-    discovery + index.js load path. Uses the existing sample_plugin
-    fixture which has its own registerView call."""
+def test_extra_plugins_dir_is_loaded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Check CLI discovery and the view registered by the directory plugin."""
     if not _has_node():
         pytest.skip("node not available")
     fixture_dir = Path(__file__).resolve().parent / "fixtures"
-    if not (fixture_dir / "sample_plugin" / "index.js").is_file():
-        pytest.skip("sample_plugin fixture missing")
+    # Load the console script from this interpreter, even if PATH has a different metab.
+    metab = importlib.metadata.distribution("metabrowser").entry_points["metab"].load()
+    monkeypatch.setenv("METABROWSER_PLUGINS_DIRS", str(fixture_dir))
+    monkeypatch.setattr(sys, "argv", ["metab", "plugins", "show", "sample_plugin", "--json"])
+    with pytest.raises(SystemExit) as exit_status:
+        metab()
+    captured = capsys.readouterr()
+    assert exit_status.value.code == 0, captured.err
+    plugin = json.loads(captured.out)["plugin"]
+    assert Path(plugin["static_root"]) == fixture_dir / "sample_plugin"
+
     result = subprocess.run(
         [
             "node",
@@ -208,9 +219,9 @@ def test_extra_plugins_dir_is_loaded() -> None:
     )
     assert result.returncode == 0, f"shim failed: {result.stderr!r}"
     payload = json.loads(result.stdout.strip().splitlines()[-1])
-    assert "sample_plugin" in payload["plugins"], (
-        f"sample_plugin fixture should load via extra-dir; got {payload['plugins']!r}"
-    )
+    assert payload["errors"] == []
+    assert "sample_plugin" in payload["plugins"]
+    assert {"kind": "sample-doc", "view": "preview", "registered": True} in payload["registrations"]
 
 
 def test_symlinked_plugin_roots_and_extra_dirs_load(tmp_path: Path) -> None:

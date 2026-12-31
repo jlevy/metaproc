@@ -6,6 +6,7 @@
       "package.json",
       "src/metaproc/metabrowser_plugin/plugin/**",
       "tests/dom/**",
+      "tests/fixtures/sample_plugin/**",
       "tsconfig.json",
       "!src/metaproc/metabrowser_plugin/plugin/elk.bundled.js",
       "!attic"

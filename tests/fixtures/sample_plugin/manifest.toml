@@ -1,0 +1,13 @@
+[plugin]
+name = "sample_plugin"
+sdk_version = "0.9"
+
+[[kind]]
+id = "sample-doc"
+match = { ext = ".sample" }
+
+[[view]]
+kind = "sample-doc"
+id = "preview"
+label = "Preview"
+default = true
