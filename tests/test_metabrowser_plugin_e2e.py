@@ -35,6 +35,7 @@ from tests.plugin_manifest_contract import manifest_contracts_json
 
 METABROWSER_PACKAGE_ROOT = Path(str(importlib.resources.files("metabrowser")))
 METAPROC_PLUGIN_ROOT = plugin_dir()
+EXTRA_PLUGINS_DIR = Path(__file__).resolve().parent / "fixtures"
 LOADER_JS = Path(__file__).resolve().parent / "dom" / "load_metabrowser_plugins.js"
 MANIFEST_CONTRACTS = manifest_contracts_json(
     METABROWSER_PACKAGE_ROOT,
@@ -180,24 +181,30 @@ def test_namespace_rule_is_enforced(tmp_path: Path) -> None:
     )
 
 
-def test_extra_plugins_dir_is_loaded(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_extra_plugins_dir_is_discovered_by_cli(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """Check CLI discovery and the view registered by the directory plugin."""
-    if not _has_node():
-        pytest.skip("node not available")
-    fixture_dir = Path(__file__).resolve().parent / "fixtures"
+    """Exercise the installed CLI even when Node is unavailable."""
+    monkeypatch.setenv("METABROWSER_CONFIG_DIR", str(tmp_path / "config"))
+    monkeypatch.setenv("METABROWSER_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("METABROWSER_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("METABROWSER_RECORD_RECENT", "0")
+    monkeypatch.setenv("METABROWSER_PLUGINS_DIRS", str(EXTRA_PLUGINS_DIR))
     # Load the console script from this interpreter, even if PATH has a different metab.
     metab = importlib.metadata.distribution("metabrowser").entry_points["metab"].load()
-    monkeypatch.setenv("METABROWSER_PLUGINS_DIRS", str(fixture_dir))
     monkeypatch.setattr(sys, "argv", ["metab", "plugins", "show", "sample_plugin", "--json"])
     with pytest.raises(SystemExit) as exit_status:
         metab()
     captured = capsys.readouterr()
-    assert exit_status.value.code == 0, captured.err
+    assert exit_status.value.code == 0, f"stdout={captured.out!r} stderr={captured.err!r}"
     plugin = json.loads(captured.out)["plugin"]
-    assert Path(plugin["static_root"]) == fixture_dir / "sample_plugin"
+    assert Path(plugin["static_root"]) == EXTRA_PLUGINS_DIR / "sample_plugin"
 
+
+def test_extra_plugins_dir_is_loaded() -> None:
+    """Check the view registered by the directory plugin in the JavaScript SDK."""
+    if not _has_node():
+        pytest.skip("node not available")
     result = subprocess.run(
         [
             "node",
@@ -208,16 +215,16 @@ def test_extra_plugins_dir_is_loaded(
             manifest_contracts_json(
                 METABROWSER_PACKAGE_ROOT,
                 METAPROC_PLUGIN_ROOT,
-                extra_dirs=(fixture_dir,),
+                extra_dirs=(EXTRA_PLUGINS_DIR,),
             ),
-            str(fixture_dir),
+            str(EXTRA_PLUGINS_DIR),
         ],
         capture_output=True,
         text=True,
         timeout=NODE_SUBPROCESS_TIMEOUT_SECONDS,
         check=False,
     )
-    assert result.returncode == 0, f"shim failed: {result.stderr!r}"
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     assert payload["errors"] == []
     assert "sample_plugin" in payload["plugins"]
