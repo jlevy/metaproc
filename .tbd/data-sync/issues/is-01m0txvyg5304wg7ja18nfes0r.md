@@ -3,14 +3,18 @@ type: is
 id: is-01m0txvyg5304wg7ja18nfes0r
 title: "Metabrowser extra-plugins-dir e2e test is permanently skipped: sample_plugin fixture absent"
 kind: bug
-status: open
+status: in_progress
 priority: 2
-version: 2
+version: 3
+delegate: codex@spud10.local
 labels:
   - testing,metabrowser
 dependencies: []
+hold: null
+hold_until: null
 created_at: 2026-08-24T22:22:15.044Z
-updated_at: 2026-09-01T06:10:18.220Z
+updated_at: 2026-12-31T04:53:16.529Z
+started_at: 2026-12-31T04:53:16.529Z
 ---
 ## Finding
 
