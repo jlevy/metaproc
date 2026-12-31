@@ -92,7 +92,7 @@ from pathlib import Path
 
 stage = Path(sys.argv[1])
 lock = tomllib.loads((stage / "host/uv.lock").read_text())
-packages = {f"{p['name']}=={p['version']}": p for p in lock["package"]}
+packages = {f"{p['name']}=={p['version']}": p for p in lock["package"] if "version" in p}
 with (stage / "runtime.txt").open("w") as out:
     for pin in ("kpress==0.4.0", "markdown-it-py==4.3.0", "mdit-py-plugins==0.7.0", "nh3==0.3.8"):
         hashes = ("--hash=" + w["hash"] for w in packages[pin]["wheels"])
