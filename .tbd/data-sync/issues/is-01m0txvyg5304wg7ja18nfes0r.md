@@ -5,7 +5,11 @@ title: "Metabrowser extra-plugins-dir e2e test is permanently skipped: sample_pl
 kind: bug
 status: in_progress
 priority: 2
-version: 3
+version: 4
+refs:
+  - kind: pr
+    url: https://github.com/jlevy/metaproc/pull/164
+    at: 2026-12-31T07:38:05.940Z
 delegate: codex@spud10.local
 labels:
   - testing,metabrowser
@@ -13,7 +17,7 @@ dependencies: []
 hold: null
 hold_until: null
 created_at: 2026-08-24T22:22:15.044Z
-updated_at: 2026-12-31T04:53:16.529Z
+updated_at: 2026-12-31T07:38:05.957Z
 started_at: 2026-12-31T04:53:16.529Z
 ---
 ## Finding
