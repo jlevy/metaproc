@@ -51,6 +51,24 @@ metaproc gcp --help
 The base installation remains independent of Metabrowser, Google Cloud packages, and
 cloud credentials.
 
+### Metabrowser Plugin Discovery
+
+The browser plugin in Metaproc 0.8.1 targets Metabrowser 0.19.0 and SDK 0.9. A
+separately installed `metab` command discovers plugins in its own Python environment.
+Keep the pinned environment when trying a newer host.
+An SDK 0.10 host rejects the SDK 0.9 manifest.
+From a [locked checkout](#run-a-source-checkout), check which plugin the local CLI
+loads.
+
+```shell
+uv --config-file uv.toml run --frozen metab plugins show metaproc --json
+```
+
+Expect `source` to be `entry-point:metaproc` and `sdk_version` to be `0.9`. An extra
+plugins directory supports JavaScript only.
+Metaproc’s data hooks require the installed
+[Python entry point](../src/metaproc/metabrowser_plugin/README.md#discovery-and-public-apis).
+
 ### Optional YAML C Extension
 
 Metaproc does not install `ruamel.yaml.clib`. When the extension is present, the

@@ -146,6 +146,10 @@ still repair malformed scalars.
 The reader compatibility boundary is documented in
 [installation](installation.md#optional-yaml-c-extension).
 
+For the SDK 0.10 migration, follow the
+[Metabrowser upgrade checks](project/metabrowser-sdk-upgrade.md) to test discovery, the
+process DAG, Data Flow, and live logs in a separate environment.
+
 The Metabrowser plugin is checked JavaScript validated by Biome and TypeScript.
 Biome does not provide static floating-promise analysis for JavaScript, so this project
 does not yet claim the shared promise-safety lint floor.

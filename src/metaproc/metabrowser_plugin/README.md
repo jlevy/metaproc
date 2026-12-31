@@ -54,7 +54,7 @@ repository-relative asset path.
 Python sidekicks import server helpers from the public `metabrowser` package root.
 Browser code uses the documented `window.metabrowser` SDK, including
 `fetchPluginData(...)`, `plugins.load(...)`, and `navigation.open(...)`. See the public
-[plugin authoring guide](https://github.com/jlevy/metabrowser/blob/main/docs/plugins.md)
+[SDK 0.9 reference](https://github.com/jlevy/metabrowser/blob/v0.19.0/docs/plugin-sdk-reference.md)
 for the supported manifest, Python, and browser contracts.
 
 The repository resolves the published `metabrowser==0.19.0` package from PyPI, whose
